@@ -42,6 +42,9 @@ pub enum Action {
     MoveDown(usize),
     JumpFirst,
     JumpLast,
+    PageDown,
+    PageUp,
+    SwitchFocus,
     SetMark(Mark),
     ToggleZoom,
     ToggleGrid,
@@ -212,6 +215,7 @@ impl KeyRouter {
             ("Normal", "k / Up", "Prev photo / grid up / pan up when zoomed"),
             ("Normal", "[count]<motion>", "Repeat motion N times (also scales zoom pan)"),
             ("Normal", "gg / G", "Jump to first / last photo"),
+            ("Normal", "Ctrl+d / Ctrl+u", "Page forward / backward"),
             ("Normal", "a / p", "Mark Keep"),
             ("Normal", "x", "Mark Reject"),
             ("Normal", "d", "Mark Trash"),
@@ -224,7 +228,9 @@ impl KeyRouter {
             ("Normal", "?", "Toggle help overlay"),
             ("Normal", "Esc", "Clear pending / exit zoom, sidebar focus, or mode"),
             ("Sidebar", "Tab", "Toggle focus between open sidebar and viewport"),
+            ("Sidebar", "Ctrl+w / Tab", "Switch focus between folder list and viewport"),
             ("Sidebar", "j / k / Up / Down", "Move cursor through online shoots"),
+            ("Sidebar", "Ctrl+d / Ctrl+u", "Page down / up in folder list"),
             ("Sidebar", "Enter / l / Right", "Open selected shoot & focus viewport"),
             ("Sidebar", "Esc / s / <leader>s", "Unfocus or close sidebar"),
             ("Leader", "<leader>x", "Execute file moves & exports"),
@@ -318,6 +324,9 @@ impl KeyRouter {
                 "k" | "Up" => Action::MoveUp(count),
                 "j" | "Down" => Action::MoveDown(count),
                 "G" => Action::JumpLast,
+                "C-d" => Action::PageDown,
+                "C-u" => Action::PageUp,
+                "C-w" => Action::SwitchFocus,
                 "a" | "p" => Action::SetMark(Mark::Keep),
                 "x" => Action::SetMark(Mark::Reject),
                 "d" => Action::SetMark(Mark::Trash),
@@ -516,7 +525,13 @@ fn normalize_leader_key(raw: &str) -> String {
 }
 
 fn normalize_event_key(ev: &KeyEvent) -> Option<String> {
-    if ev.ctrl || ev.alt || ev.key.is_empty() {
+    if ev.alt || ev.key.is_empty() {
+        return None;
+    }
+    if ev.ctrl {
+        if !ev.shift && ev.key.len() == 1 {
+            return Some(format!("C-{}", ev.key.to_ascii_lowercase()));
+        }
         return None;
     }
     if ev.shift && ev.key.len() == 1 {
@@ -799,6 +814,19 @@ mod tests {
 
         // Ctrl/Alt modifiers do not trigger plain single-key bindings
         assert!(r.handle_key(ctrl("x")).is_empty());
+
+        // Ctrl+d / Ctrl+u / Ctrl+w emit PageDown / PageUp / SwitchFocus in Normal mode
+        assert_eq!(r.handle_key(ctrl("d")), vec![Action::PageDown]);
+        assert_eq!(r.handle_key(ctrl("u")), vec![Action::PageUp]);
+        assert_eq!(r.handle_key(ctrl("w")), vec![Action::SwitchFocus]);
+
+        // Ctrl chords do not leak into Command mode buffer
+        assert_eq!(r.handle_key(key(":")), vec![Action::EnterCommand]);
+        assert!(r.handle_key(ctrl("d")).is_empty());
+        assert!(r.handle_key(ctrl("u")).is_empty());
+        assert!(r.handle_key(ctrl("w")).is_empty());
+        assert_eq!(r.command_buffer(), "");
+        assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
     }
 
     #[test]

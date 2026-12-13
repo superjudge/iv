@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::TryRecvError;
 use egui::{Align2, CentralPanel, Color32, Key, Modifiers, RichText};
-use rayon::prelude::*;
 
 use crate::config::{Config, load_or_init_config};
 use crate::decode::cache::DecodeCache;
@@ -268,6 +267,7 @@ pub struct IvApp {
     sidebar_focused: bool,
     sidebar_selected_path: Option<PathBuf>,
     scroll_sidebar_to_selected: bool,
+    last_sidebar_visible_rows: usize,
     help_open: bool,
     straighten_dragging: bool,
     last_edit_at: Option<Instant>,
@@ -414,6 +414,7 @@ impl IvApp {
             sidebar_focused,
             sidebar_selected_path: None,
             scroll_sidebar_to_selected: false,
+            last_sidebar_visible_rows: 20,
             help_open: false,
             straighten_dragging: false,
             last_edit_at: None,
@@ -597,6 +598,49 @@ impl IvApp {
                     self.jump_sidebar_selection(false);
                 } else {
                     self.jump_filtered(false);
+                }
+            }
+            Action::PageDown => {
+                let sidebar_page = (self.last_sidebar_visible_rows / 2).max(1) as isize;
+                if sidebar_nav {
+                    self.move_sidebar_selection(sidebar_page);
+                } else if !zoom_pan_active {
+                    let step = if self.grid_view {
+                        self.last_grid_cols.max(1) * 3
+                    } else {
+                        10
+                    } as isize;
+                    self.move_in_filtered(step);
+                }
+            }
+            Action::PageUp => {
+                let sidebar_page = (self.last_sidebar_visible_rows / 2).max(1) as isize;
+                if sidebar_nav {
+                    self.move_sidebar_selection(-sidebar_page);
+                } else if !zoom_pan_active {
+                    let step = if self.grid_view {
+                        self.last_grid_cols.max(1) * 3
+                    } else {
+                        10
+                    } as isize;
+                    self.move_in_filtered(-step);
+                }
+            }
+            Action::SwitchFocus => {
+                if self.sidebar_open {
+                    self.sidebar_focused = !self.sidebar_focused;
+                    if self.sidebar_focused {
+                        self.sync_sidebar_selection();
+                        self.scroll_sidebar_to_selected = true;
+                    }
+                } else {
+                    self.sidebar_open = true;
+                    self.sidebar_focused = true;
+                    self.sync_sidebar_selection();
+                    self.scroll_sidebar_to_selected = true;
+                    if self.drives.is_empty() && !self.config.library_roots.is_empty() {
+                        self.start_library_scan();
+                    }
                 }
             }
             Action::SetMark(mark) => self.mark_active_photo(mark),
@@ -1198,6 +1242,10 @@ impl IvApp {
                 let my_gen = self.exif_scan_generation.fetch_add(1, Ordering::Relaxed) + 1;
                 self.exif_scan_rx = None;
                 let shoot_root_clone = shoot.root.clone();
+                let switching_shoot = self
+                    .shoot
+                    .as_ref()
+                    .is_none_or(|s| s.root != shoot.root);
 
                 self.shoot = Some(shoot);
                 self.active_idx = selected_idx;
@@ -1210,6 +1258,9 @@ impl IvApp {
                 self.last_execute_summary = None;
                 self.last_execute_error = None;
                 self.decode_generation += 1;
+                if switching_shoot {
+                    self.decode_cache.clear_full_cache();
+                }
                 self.grid.clear();
                 self.viewport.reset_view();
                 self.sync_active_shoot_counts_into_drives();
@@ -1227,15 +1278,13 @@ impl IvApp {
                     let _ = std::thread::Builder::new()
                         .name("iv-exif-scan".to_string())
                         .spawn(move || {
-                            let headers: Vec<(String, ExifHeader)> = pending_exif
-                                .into_par_iter()
-                                .filter_map(|(key, path)| {
-                                    if gen_counter.load(Ordering::Relaxed) != my_gen {
-                                        return None;
-                                    }
-                                    Some((key, read_exif_header(&path)))
-                                })
-                                .collect();
+                            let mut headers = Vec::with_capacity(pending_exif.len());
+                            for (key, path) in pending_exif {
+                                if gen_counter.load(Ordering::Relaxed) != my_gen {
+                                    return;
+                                }
+                                headers.push((key, read_exif_header(&path)));
+                            }
                             if gen_counter.load(Ordering::Relaxed) == my_gen {
                                 let _ = tx.send((my_gen, shoot_root_clone, headers));
                                 if let Some(ctx) = ctx {
@@ -1581,11 +1630,21 @@ impl IvApp {
                 let consume_tab = self.key_router.mode() == Mode::Normal
                     && self.sidebar_open
                     && !self.help_open;
+                let consume_ctrl_nav = !in_cmd
+                    && self.key_router.mode() == Mode::Normal
+                    && !self.help_open;
                 ctx.input_mut(|i| {
                     i.events.retain(|ev| match ev {
                         egui::Event::Text(_) => false,
                         egui::Event::Key { key, modifiers, .. } => {
-                            if !in_cmd
+                            if consume_ctrl_nav
+                                && modifiers.ctrl
+                                && !modifiers.alt
+                                && !modifiers.shift
+                                && matches!(key, Key::D | Key::U | Key::W)
+                            {
+                                false
+                            } else if !in_cmd
                                 && (modifiers.ctrl
                                     || modifiers.alt
                                     || modifiers.command
@@ -1601,6 +1660,9 @@ impl IvApp {
                 });
             }
         }
+
+        self.last_sidebar_visible_rows =
+            ((ui.available_height() - 70.0) / 24.0).floor().max(2.0) as usize;
 
         self.sync_window_title(&ctx);
 
@@ -1710,6 +1772,17 @@ impl IvApp {
         let mut grid_pending_thumbs = 0usize;
 
         CentralPanel::no_frame().show(ui, |ui| {
+            let central_rect = ui.available_rect_before_wrap();
+            if self.sidebar_focused
+                && ui.input(|i| {
+                    i.pointer.primary_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|p| central_rect.contains(p))
+                })
+            {
+                self.sidebar_focused = false;
+            }
             if self.shoot.is_none() {
                 let rect = ui.available_rect_before_wrap();
                 ui.painter()
@@ -1775,6 +1848,7 @@ impl IvApp {
                 self.last_grid_cols = grid_out.cols.max(1);
                 grid_pending_thumbs = grid_out.pending_thumbnails;
                 if let Some(clicked_idx) = grid_out.clicked_photo_idx {
+                    self.sidebar_focused = false;
                     self.active_idx = Some(clicked_idx);
                     self.exit_edit_if_uneditable();
                     self.sync_router_aspect();
@@ -3075,5 +3149,100 @@ enabled = true
         });
         assert!(!app.sidebar_open());
         assert!(!app.sidebar_focused());
+    }
+
+    #[test]
+    fn ctrl_d_u_pages_sidebar_ctrl_w_switches_focus_and_enter_focuses_image_window() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("library");
+        for i in 0..25usize {
+            let shoot_dir = root.join(format!("shoot_{i:02}"));
+            std::fs::create_dir_all(&shoot_dir).unwrap();
+            let mut jpg = Vec::new();
+            Encoder::new(&mut jpg, 85)
+                .encode(&[100u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
+                .unwrap();
+            std::fs::write(shoot_dir.join("A.JPG"), &jpg).unwrap();
+            std::fs::write(shoot_dir.join("B.JPG"), &jpg).unwrap();
+        }
+
+        let mut cfg = Config::default();
+        cfg.library_roots = vec![crate::config::LibraryRoot {
+            name: "Lib".to_string(),
+            path: root.clone(),
+        }];
+
+        let mut app = IvApp::new_headless(None, cfg, None, dir.path().join("cache.json"));
+        assert!(app.sidebar_open());
+        assert!(app.sidebar_focused());
+        assert_eq!(app.online_shoot_paths().len(), 25);
+        // last_sidebar_visible_rows defaults to 20 -> half-page is 10
+        let first_path = app.sidebar_selected_path().unwrap().to_path_buf();
+        assert_eq!(first_path, app.online_shoot_paths()[0]);
+
+        let ctrl_key = |k: &str| KeyEvent {
+            key: k.to_string(),
+            ctrl: true,
+            shift: false,
+            alt: false,
+        };
+        let plain_key = |k: &str| KeyEvent {
+            key: k.to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        };
+
+        // Ctrl+d pages down by half a screen (10 rows) in the folder list
+        app.handle_key_event(ctrl_key("d"));
+        assert_eq!(
+            app.sidebar_selected_path(),
+            Some(app.online_shoot_paths()[10].as_path())
+        );
+        app.handle_key_event(ctrl_key("d"));
+        assert_eq!(
+            app.sidebar_selected_path(),
+            Some(app.online_shoot_paths()[20].as_path())
+        );
+
+        // Ctrl+u pages back up
+        app.handle_key_event(ctrl_key("u"));
+        assert_eq!(
+            app.sidebar_selected_path(),
+            Some(app.online_shoot_paths()[10].as_path())
+        );
+
+        // Enter opens the selected shoot and immediately switches focus to the image viewport
+        app.handle_key_event(plain_key("Enter"));
+        assert!(!app.sidebar_focused());
+        assert_eq!(
+            app.shoot().unwrap().root,
+            app.online_shoot_paths()[10]
+        );
+        assert_eq!(app.active_photo().unwrap().stem, "A");
+
+        // Next motion ('j' / 'l') immediately navigates images instead of moving the sidebar
+        app.handle_key_event(plain_key("j"));
+        assert_eq!(app.active_photo().unwrap().stem, "B");
+        assert_eq!(
+            app.sidebar_selected_path(),
+            Some(app.online_shoot_paths()[10].as_path())
+        );
+
+        // Ctrl+w switches focus back to the folder sidebar, and again back to the image viewport
+        app.handle_key_event(ctrl_key("w"));
+        assert!(app.sidebar_focused());
+        app.handle_key_event(ctrl_key("w"));
+        assert!(!app.sidebar_focused());
+
+        // If sidebar is closed ('s'), Ctrl+w opens and focuses it
+        app.handle_key_event(plain_key("s"));
+        assert!(!app.sidebar_open());
+        app.handle_key_event(ctrl_key("w"));
+        assert!(app.sidebar_open());
+        assert!(app.sidebar_focused());
     }
 }

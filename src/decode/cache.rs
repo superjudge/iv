@@ -126,6 +126,12 @@ impl<V> LruCache<V> {
         }
     }
 
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
@@ -346,6 +352,15 @@ impl DecodeCache {
         if !state.full_queue.is_empty() {
             self.shared.condvar.notify_all();
         }
+    }
+
+    /// Clears cached full-resolution frames and pending full-res queue (e.g. when switching shoots).
+    pub fn clear_full_cache(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.full_cache.clear();
+        state.full_queue.clear();
+        state.current_window_paths.clear();
+        state.active_path = None;
     }
 
     /// Ensures `path` is queued for full-resolution decode if missing from cache, failures,

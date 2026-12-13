@@ -35,7 +35,7 @@ pub fn truncate_text_to_width(
 
     let boundaries: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
     let mut lo = 0usize;
-    let mut hi = boundaries.len();
+    let mut hi = boundaries.len().saturating_sub(1);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         let candidate = if mid == 0 {
@@ -437,5 +437,39 @@ mod tests {
         assert!(truncated_val.ends_with('…'));
         assert!(truncated_val.len() < long_rel.len());
         assert!(measured_w <= 110.0 + 0.5);
+    }
+
+    #[test]
+    fn truncate_text_to_width_never_panics_on_tight_widths_and_short_strings() {
+        let ctx = egui::Context::default();
+        let font = egui::FontId::monospace(12.0);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(300.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                for s in ["a", "ab", "abc", "abcd", "abcde", "2026/2026-12-13_shoot"] {
+                    let full_w = ui
+                        .painter()
+                        .layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    for max_w in [0.0, 2.0, 6.0, 10.0, (full_w - 0.5).max(0.0), full_w, full_w + 10.0] {
+                        let res = truncate_text_to_width(ui.painter(), s, &font, max_w);
+                        let res_w = ui
+                            .painter()
+                            .layout_no_wrap(res, font.clone(), Color32::WHITE)
+                            .size()
+                            .x;
+                        assert!(res_w <= max_w + 0.5, "s={s} max_w={max_w} res_w={res_w}");
+                    }
+                }
+            },
+        );
+        out.textures_delta.clear();
     }
 }
