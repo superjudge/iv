@@ -155,6 +155,19 @@ pub struct ExifSummary {
 }
 
 impl ExifSummary {
+    /// Returns `true` when all EXIF summary fields are empty.
+    pub fn is_empty(&self) -> bool {
+        self.make.is_none()
+            && self.model.is_none()
+            && self.lens.is_none()
+            && self.focal_length_mm.is_none()
+            && self.aperture_f.is_none()
+            && self.exposure_time_sec.is_none()
+            && self.shutter.is_none()
+            && self.iso.is_none()
+            && self.copyright.is_none()
+    }
+
     /// Formats a clean camera display string from `make` and `model` without duplicating `make`.
     pub fn camera_display(&self) -> Option<String> {
         let make = self

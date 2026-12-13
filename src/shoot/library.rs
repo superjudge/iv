@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::LibraryRoot;
-use crate::shoot::{ShootCounts, count_shoot_fast, is_shoot_dir};
+use crate::shoot::{ShootCounts, count_shoot_fast, is_dir_entry_dir, is_shoot_dir};
 
 const LIBRARY_CACHE_VERSION: u32 = 1;
 const WORKFLOW_SUBDIRS: [&str; 4] = ["selected", "rejected", "trash", "exported"];
@@ -225,13 +225,7 @@ fn scan_root_recursive(
             continue;
         }
         let path = entry.path();
-        if entry.file_type().is_ok_and(|ft| {
-            if ft.is_symlink() {
-                path.is_dir()
-            } else {
-                ft.is_dir()
-            }
-        }) {
+        if is_dir_entry_dir(&entry) {
             subdirs.push(path);
         }
     }

@@ -2,7 +2,7 @@ pub mod execute;
 pub mod library;
 pub mod manifest;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 
@@ -10,8 +10,9 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{ExportFormat, ExportPreset};
+use crate::config::ExportPreset;
 use crate::decode::{is_jpeg_ext, is_raw_ext, is_supported_ext, read_exif_header};
+use crate::export::{compute_export_fingerprint, export_filename};
 use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
 
 use self::manifest::{
@@ -107,7 +108,7 @@ fn is_dir_entry_file(entry: &DirEntry) -> bool {
     })
 }
 
-fn is_dir_entry_dir(entry: &DirEntry) -> bool {
+pub(crate) fn is_dir_entry_dir(entry: &DirEntry) -> bool {
     entry.file_type().is_ok_and(|ft| {
         if ft.is_symlink() {
             entry.path().is_dir()
@@ -306,9 +307,9 @@ fn tracked_from_manifest(manifest: Manifest) -> BTreeMap<String, TrackedPhoto> {
                     mark: rec.mark,
                     last_executed_folder: rec.last_executed_folder,
                     mark_dirty: rec.mark_dirty,
-                    exif_checked: rec.capture_time.is_some(),
+                    exif_checked: rec.capture_time.is_some() || !rec.exif.is_empty(),
                     capture_time: rec.capture_time,
-                    exif: ExifSummary::default(),
+                    exif: rec.exif,
                     edit: rec.edit,
                     exports: rec.exports,
                 },
@@ -531,16 +532,6 @@ pub fn reconcile_shoot_in_place(shoot: &mut Shoot) -> Result<(), ShootError> {
     Ok(())
 }
 
-fn export_matches_format(filename: &str, format: ExportFormat) -> bool {
-    let Some(ext) = Path::new(filename).extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    match format {
-        ExportFormat::Jpeg => is_jpeg_ext(ext),
-        ExportFormat::Webp => ext.eq_ignore_ascii_case("webp"),
-    }
-}
-
 impl Shoot {
     /// Serializes current in-memory shoot state into a `Manifest`.
     pub fn to_manifest(&self) -> Manifest {
@@ -554,6 +545,7 @@ impl Shoot {
                     last_executed_folder: item.last_executed_folder,
                     mark_dirty: item.mark_dirty,
                     capture_time: item.capture_time,
+                    exif: item.exif.clone(),
                     edit: item.edit,
                     exports: item.exports.clone(),
                 },
@@ -584,8 +576,14 @@ impl Shoot {
 
     /// Counts pending execute work: pending moves, enabled presets needing export,
     /// and stale tracked exports queued for cleanup.
-    pub fn pending_change_count(&self, enabled_presets: &[ExportPreset]) -> usize {
+    pub fn pending_change_count(&self, presets: &[ExportPreset]) -> usize {
         let mut count = self.stale_exports_to_clean.len();
+
+        let mut seen_names = HashSet::new();
+        let enabled_presets: Vec<&ExportPreset> = presets
+            .iter()
+            .filter(|p| p.enabled && seen_names.insert(p.name.as_str()))
+            .collect();
 
         for photo in &self.photos {
             let target = photo.mark.target_folder();
@@ -598,17 +596,18 @@ impl Shoot {
                 count += 1;
             }
 
-            if photo.mark == Mark::Keep && photo.jpeg_path.is_some() {
-                for preset in enabled_presets.iter().filter(|p| p.enabled) {
+            if photo.mark == Mark::Keep
+                && let Some(src_jpeg) = photo.jpeg_path.as_deref()
+            {
+                for &preset in &enabled_presets {
+                    let expected_filename = export_filename(&photo.stem, preset.format);
+                    let out_dir = self.root.join("exported").join(&preset.name);
                     let is_up_to_date = photo.exports.get(&preset.name).is_some_and(|rec| {
                         !rec.fingerprint.is_empty()
-                            && export_matches_format(&rec.filename, preset.format)
-                            && self
-                                .root
-                                .join("exported")
-                                .join(&preset.name)
-                                .join(&rec.filename)
-                                .is_file()
+                            && rec.filename == expected_filename
+                            && compute_export_fingerprint(src_jpeg, &photo.edit, preset)
+                                .is_ok_and(|fp| rec.fingerprint == fp)
+                            && out_dir.join(&rec.filename).is_file()
                     });
                     if !is_up_to_date {
                         count += 1;
@@ -1064,7 +1063,9 @@ mod tests {
         write_jpeg(&dir.path().join("selected/C.JPG"), None);
         assert!(is_shoot_dir(dir.path()));
 
+        let presets = sample_presets();
         // Pretend C was already exported cleanly for `social`
+        let c_path = dir.path().join("selected/C.JPG");
         std::fs::create_dir_all(dir.path().join("exported/social")).unwrap();
         std::fs::write(dir.path().join("exported/social/C.jpg"), b"exported").unwrap();
         let mut c_exports = BTreeMap::new();
@@ -1072,7 +1073,8 @@ mod tests {
             "social".to_string(),
             ExportRecord {
                 filename: "C.jpg".to_string(),
-                fingerprint: "fp_c".to_string(),
+                fingerprint: compute_export_fingerprint(&c_path, &EditParams::default(), &presets[0])
+                    .unwrap(),
             },
         );
         let mut init_photos = BTreeMap::new();
@@ -1095,7 +1097,6 @@ mod tests {
         )
         .unwrap();
 
-        let presets = sample_presets();
         let mut shoot = open_shoot(dir.path()).unwrap();
         assert_eq!(
             shoot.counts(),
@@ -1225,5 +1226,111 @@ mod tests {
                     .unwrap()
             )
         );
+    }
+
+    #[test]
+    fn exif_summary_persists_across_save_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        let mut jpeg_bytes = Vec::new();
+        let encoder = Encoder::new(&mut jpeg_bytes, 85);
+        encoder
+            .encode(&[128u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
+            .unwrap();
+
+        let fields = vec![
+            Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"FUJIFILM".to_vec()]),
+            },
+            Field {
+                tag: Tag::Model,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"X-T5".to_vec()]),
+            },
+            Field {
+                tag: Tag::FocalLength,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![exif::Rational::from((35, 1))]),
+            },
+            Field {
+                tag: Tag::FNumber,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![exif::Rational::from((20, 10))]),
+            },
+            Field {
+                tag: Tag::ExposureTime,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![exif::Rational::from((1, 500))]),
+            },
+            Field {
+                tag: Tag::PhotographicSensitivity,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![320]),
+            },
+            Field {
+                tag: Tag::DateTimeOriginal,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"2026:12:13 10:00:00".to_vec()]),
+            },
+        ];
+        let mut writer = exif::experimental::Writer::new();
+        for f in &fields {
+            writer.push_field(f);
+        }
+        let mut exif_cur = std::io::Cursor::new(Vec::new());
+        writer.write(&mut exif_cur, true).unwrap();
+        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
+        jpeg.set_exif(Some(exif_cur.into_inner().into()));
+        let mut out = Vec::new();
+        jpeg.encoder().write_to(&mut out).unwrap();
+        std::fs::write(dir.path().join("IMG_EXIF.JPG"), out).unwrap();
+
+        let mut shoot = open_shoot(dir.path()).unwrap();
+        assert_eq!(shoot.photos[0].exif.make.as_deref(), Some("FUJIFILM"));
+        assert_eq!(shoot.photos[0].exif.model.as_deref(), Some("X-T5"));
+        assert_eq!(shoot.photos[0].exif.iso, Some(320));
+        shoot.set_mark(0, Mark::Keep);
+        shoot.save_if_dirty().unwrap();
+
+        let reopened = open_shoot(dir.path()).unwrap();
+        assert_eq!(reopened.photos[0].exif.make.as_deref(), Some("FUJIFILM"));
+        assert_eq!(reopened.photos[0].exif.model.as_deref(), Some("X-T5"));
+        assert_eq!(reopened.photos[0].exif.focal_length_mm, Some(35.0));
+        assert_eq!(reopened.photos[0].exif.aperture_f, Some(2.0));
+        assert_eq!(reopened.photos[0].exif.shutter.as_deref(), Some("1/500s"));
+        assert_eq!(reopened.photos[0].exif.iso, Some(320));
+    }
+
+    #[test]
+    fn pending_change_count_detects_preset_edits_and_deduplicates_presets() {
+        let dir = TempDir::new().unwrap();
+        let img_path = dir.path().join("selected/A.JPG");
+        write_jpeg(&img_path, None);
+
+        let mut presets = sample_presets();
+        // Add a duplicate enabled preset with the same name to verify deduplication
+        presets.push(presets[0].clone());
+
+        let mut shoot = open_shoot(dir.path()).unwrap();
+        shoot.set_mark(0, Mark::Keep);
+        shoot.save_if_dirty().unwrap();
+        crate::shoot::execute::execute_shoot(&mut shoot, &presets, None).unwrap();
+        assert_eq!(shoot.pending_change_count(&presets), 0);
+
+        // Editing quality or max_long_edge in config must invalidate the cached fingerprint
+        let mut quality_edited = presets.clone();
+        quality_edited[0].quality = 75;
+        assert!(shoot.pending_change_count(&quality_edited) > 0);
+
+        let mut size_edited = presets.clone();
+        size_edited[0].max_long_edge = 1024;
+        assert!(shoot.pending_change_count(&size_edited) > 0);
+
+        // Duplicate enabled preset names are deduplicated (matches run_exports)
+        let dup_dir = TempDir::new().unwrap();
+        write_jpeg(&dup_dir.path().join("selected/B.JPG"), None);
+        let dup_shoot = open_shoot(dup_dir.path()).unwrap();
+        assert_eq!(dup_shoot.pending_change_count(&presets), 1);
     }
 }

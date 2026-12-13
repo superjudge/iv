@@ -4,6 +4,7 @@ pub mod overlays;
 pub mod sidebar;
 pub mod viewport;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ use egui::{Align2, CentralPanel, Color32, Key, Modifiers, RichText};
 
 use crate::config::Config;
 use crate::decode::cache::DecodeCache;
+use crate::decode::read_exif_header;
 use crate::model::{
     AspectPreset, EditParams, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
 };
@@ -266,6 +268,8 @@ pub struct IvApp {
     execute_done_rx: Option<crossbeam_channel::Receiver<Result<(Shoot, ExecuteSummary), String>>>,
     last_execute_summary: Option<ExecuteSummary>,
     last_execute_error: Option<String>,
+    pending_execute_count: usize,
+    lazy_exif_checked: HashSet<String>,
     last_window_title: String,
     egui_ctx: Option<egui::Context>,
 }
@@ -374,6 +378,8 @@ impl IvApp {
             execute_done_rx: None,
             last_execute_summary: None,
             last_execute_error: None,
+            pending_execute_count: 0,
+            lazy_exif_checked: HashSet::new(),
             last_window_title: "iv".to_string(),
             egui_ctx,
         };
@@ -654,6 +660,7 @@ impl IvApp {
                     self.decode_generation += 1;
                     self.grid.clear();
                     self.sync_active_shoot_counts_into_drives();
+                    self.recompute_pending_count();
                     self.request_decode_window();
                     self.last_execute_summary = Some(summary);
                     self.last_execute_error = None;
@@ -699,12 +706,14 @@ impl IvApp {
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
             self.active_idx = None;
+            self.sync_router_aspect();
             return;
         }
         if self.active_idx.is_none_or(|idx| !filtered.contains(&idx)) {
             self.active_idx = Some(filtered[0]);
         }
         self.sync_router_aspect();
+        self.ensure_active_exif_populated();
     }
 
     fn sync_router_aspect(&mut self) {
@@ -712,6 +721,39 @@ impl IvApp {
             self.key_router.set_aspect(photo.edit.aspect);
         } else {
             self.key_router.set_aspect(AspectPreset::Free);
+        }
+    }
+
+    fn recompute_pending_count(&mut self) {
+        self.pending_execute_count = self
+            .shoot
+            .as_ref()
+            .map_or(0, |s| s.pending_change_count(&self.config.presets));
+    }
+
+    fn ensure_active_exif_populated(&mut self) {
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+        let Some(shoot) = &mut self.shoot else {
+            return;
+        };
+        let Some(photo) = shoot.photos.get_mut(idx) else {
+            return;
+        };
+        if !photo.exif.is_empty() || !self.lazy_exif_checked.insert(photo.key.clone()) {
+            return;
+        }
+        if let Some(path) = photo
+            .jpeg_path
+            .as_deref()
+            .or(photo.raw_path.as_deref())
+            .filter(|p| p.is_file())
+        {
+            let header = read_exif_header(path);
+            if !header.summary.is_empty() {
+                photo.exif = header.summary;
+            }
         }
     }
 
@@ -755,6 +797,7 @@ impl IvApp {
         self.viewport.reset_view();
         self.scroll_grid_to_active = true;
         self.sync_router_aspect();
+        self.ensure_active_exif_populated();
         self.request_decode_window();
     }
 
@@ -773,6 +816,7 @@ impl IvApp {
         self.viewport.reset_view();
         self.scroll_grid_to_active = true;
         self.sync_router_aspect();
+        self.ensure_active_exif_populated();
         self.request_decode_window();
     }
 
@@ -831,7 +875,9 @@ impl IvApp {
         }
 
         self.sync_active_shoot_counts_into_drives();
+        self.recompute_pending_count();
         self.sync_router_aspect();
+        self.ensure_active_exif_populated();
         self.request_decode_window();
     }
 
@@ -865,6 +911,7 @@ impl IvApp {
         if next != current {
             shoot.set_edit(idx, next);
             self.last_edit_at = Some(Instant::now());
+            self.recompute_pending_count();
         }
     }
 
@@ -886,6 +933,7 @@ impl IvApp {
             self.key_router.set_aspect(next.aspect);
             shoot.set_edit(idx, next);
             self.last_edit_at = Some(Instant::now());
+            self.recompute_pending_count();
         }
     }
 
@@ -938,6 +986,7 @@ impl IvApp {
 
                 self.shoot = Some(shoot);
                 self.active_idx = selected_idx;
+                self.lazy_exif_checked.clear();
                 self.exit_edit_mode();
                 self.filter = Filter::All;
                 self.grid_view = false;
@@ -948,7 +997,9 @@ impl IvApp {
                 self.grid.clear();
                 self.viewport.reset_view();
                 self.sync_active_shoot_counts_into_drives();
+                self.recompute_pending_count();
                 self.sync_router_aspect();
+                self.ensure_active_exif_populated();
                 self.request_decode_window();
             }
             Err(err) => {
@@ -963,6 +1014,7 @@ impl IvApp {
             return;
         }
         self.decode_cache.clear_failures();
+        self.lazy_exif_checked.clear();
         if let Some(shoot) = &mut self.shoot {
             let prev_key = self.active_idx.and_then(|i| shoot.photos.get(i)).map(|p| p.key.clone());
             match reconcile_shoot_in_place(shoot) {
@@ -978,6 +1030,7 @@ impl IvApp {
                     self.decode_generation += 1;
                     self.grid.clear();
                     self.sync_active_shoot_counts_into_drives();
+                    self.recompute_pending_count();
                     self.request_decode_window();
                     self.set_status("Shoot reloaded");
                 }
@@ -986,6 +1039,7 @@ impl IvApp {
                 }
             }
         }
+        self.recompute_pending_count();
         if !self.config.library_roots.is_empty() {
             self.start_library_scan();
         }
@@ -1215,10 +1269,7 @@ impl IvApp {
             .active_idx
             .and_then(|idx| filtered.iter().position(|&p| p == idx));
         let total_photos = self.shoot.as_ref().map_or(0, |s| s.photos.len());
-        let pending_exec = self
-            .shoot
-            .as_ref()
-            .map_or(0, |s| s.pending_change_count(&self.config.presets));
+        let pending_exec = self.pending_execute_count;
         let status_msg = self.status_message.as_ref().map(|(m, _)| m.as_str());
 
         let bar_action = show_status_bar(
@@ -1366,6 +1417,7 @@ impl IvApp {
                 if let Some(clicked_idx) = grid_out.clicked_photo_idx {
                     self.active_idx = Some(clicked_idx);
                     self.sync_router_aspect();
+                    self.ensure_active_exif_populated();
                     self.request_decode_window();
                 }
                 if grid_out.open_single {
@@ -1923,5 +1975,90 @@ mod tests {
             delay_grid > Duration::from_secs(1),
             "grid view kept spinning after thumb error: delay={delay_grid:?}"
         );
+    }
+
+    #[test]
+    fn legacy_manifest_lazily_populates_active_exif_without_dirtying_disk() {
+        use chrono::NaiveDate;
+        use exif::{Field, In, Rational, Tag, Value};
+        use img_parts::ImageEXIF;
+        use img_parts::jpeg::Jpeg;
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+
+        let mut jpeg_bytes = Vec::new();
+        Encoder::new(&mut jpeg_bytes, 85)
+            .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
+            .unwrap();
+        let fields = vec![
+            Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"RICOH".to_vec()]),
+            },
+            Field {
+                tag: Tag::Model,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"GR III".to_vec()]),
+            },
+            Field {
+                tag: Tag::FocalLength,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational::from((183, 10))]),
+            },
+            Field {
+                tag: Tag::PhotographicSensitivity,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![400]),
+            },
+        ];
+        let mut writer = exif::experimental::Writer::new();
+        for f in &fields {
+            writer.push_field(f);
+        }
+        let mut exif_cur = std::io::Cursor::new(Vec::new());
+        writer.write(&mut exif_cur, true).unwrap();
+        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
+        jpeg.set_exif(Some(exif_cur.into_inner().into()));
+        let mut out = Vec::new();
+        jpeg.encoder().write_to(&mut out).unwrap();
+        std::fs::write(shoot_dir.join("R0001.JPG"), out).unwrap();
+
+        // Simulate older .iv.json with capture_time: Some(...) and NO exif field
+        let legacy_json = r#"{
+  "version": 1,
+  "photos": {
+    "r0001": {
+      "stem": "R0001",
+      "mark": "Unmarked",
+      "last_executed_folder": "Root",
+      "mark_dirty": false,
+      "capture_time": "2026-12-13T10:00:00",
+      "edit": {},
+      "exports": {}
+    }
+  }
+}"#;
+        let manifest_path = shoot_dir.join(".iv.json");
+        std::fs::write(&manifest_path, legacy_json).unwrap();
+        let _ = NaiveDate::from_ymd_opt(2026, 12, 13);
+
+        let app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        let active = app.active_photo().unwrap();
+        assert_eq!(active.exif.make.as_deref(), Some("RICOH"));
+        assert_eq!(active.exif.model.as_deref(), Some("GR III"));
+        assert_eq!(active.exif.iso, Some(400));
+        assert!(!app.shoot().unwrap().manifest_dirty);
+        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), legacy_json);
     }
 }

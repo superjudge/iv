@@ -6,7 +6,7 @@ use std::path::Path;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{EditParams, FolderSlot, Mark};
+use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
 
 use super::ShootError;
 
@@ -36,6 +36,8 @@ pub struct PhotoRecord {
     pub last_executed_folder: Option<FolderSlot>,
     pub mark_dirty: bool,
     pub capture_time: Option<NaiveDateTime>,
+    #[serde(default)]
+    pub exif: ExifSummary,
     pub edit: EditParams,
     pub exports: BTreeMap<String, ExportRecord>,
 }
@@ -174,6 +176,12 @@ mod tests {
                 last_executed_folder: Some(FolderSlot::Selected),
                 mark_dirty: false,
                 capture_time: Some(dt),
+                exif: ExifSummary {
+                    make: Some("FUJIFILM".to_string()),
+                    model: Some("X-T5".to_string()),
+                    iso: Some(320),
+                    ..Default::default()
+                },
                 edit: EditParams {
                     rotate_90: 1,
                     exposure_ev: 0.5,
@@ -219,6 +227,7 @@ mod tests {
         assert_eq!(rec.last_executed_folder, None);
         assert!(!rec.mark_dirty);
         assert_eq!(rec.capture_time, None);
+        assert_eq!(rec.exif, ExifSummary::default());
         assert_eq!(rec.edit, EditParams::default());
         assert!(rec.exports.is_empty());
     }
