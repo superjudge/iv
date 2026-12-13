@@ -36,8 +36,8 @@ where
 /// Returns `true` when `iv` should re-exec itself detached from the terminal.
 ///
 /// Direct folder invocations detach by default unless `-f`/`--foreground` or
-/// the internal `--detached` flag is set. Bare `iv` (library mode) stays
-/// attached unless backgrounding is not requested.
+/// the internal `--detached` flag is set. Bare `iv` (library mode, with no
+/// folder) always stays attached.
 pub fn should_detach(args: &CliArgs) -> bool {
     args.folder.is_some() && !args.foreground && !args.detached
 }
@@ -47,6 +47,7 @@ pub fn build_detached_command(exe: &Path, args: &CliArgs) -> Command {
     let mut cmd = Command::new(exe);
     cmd.arg("--detached");
     if let Some(folder) = &args.folder {
+        cmd.arg("--");
         cmd.arg(folder);
     }
     cmd.stdin(Stdio::null())
@@ -123,8 +124,16 @@ mod tests {
             .get_args()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        assert!(argv.contains(&"--detached".to_string()));
-        assert!(argv.contains(&"/tmp/shoot".to_string()));
+        assert_eq!(argv, vec!["--detached", "--", "/tmp/shoot"]);
+
+        // Folder starting with '-' survives re-exec roundtrip cleanly
+        let dash_args = parse_args_from(["iv", "--", "-my-shoot"]).unwrap();
+        let dash_cmd = build_detached_command(Path::new("/usr/bin/iv"), &dash_args);
+        let mut child_argv = vec!["iv".to_string()];
+        child_argv.extend(dash_cmd.get_args().map(|s| s.to_string_lossy().into_owned()));
+        let reparsed = parse_args_from(child_argv).unwrap();
+        assert!(reparsed.detached);
+        assert_eq!(reparsed.folder, Some(PathBuf::from("-my-shoot")));
     }
 
     #[test]

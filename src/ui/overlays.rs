@@ -76,25 +76,31 @@ pub fn show_config_error_banner(
                 .inner_margin(Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("CONFIG WARNING:")
-                        .strong()
-                        .color(Color32::from_rgb(254, 243, 199)),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{error_msg} (using defaults; config path: {})",
-                        config_path.display()
-                    ))
-                    .color(Color32::from_rgb(254, 249, 195)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        RichText::new("CONFIG WARNING:")
+                            .strong()
+                            .color(Color32::from_rgb(254, 243, 199)),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!(
+                                "{error_msg} (using defaults; config path: {})",
+                                config_path.display()
+                            ))
+                            .color(Color32::from_rgb(254, 249, 195)),
+                        )
+                        .wrap(),
+                    );
+                },
+                |ui| {
                     if ui.small_button("Dismiss").clicked() {
                         dismissed = true;
                     }
-                });
-            });
+                },
+            );
         });
     dismissed
 }
@@ -215,6 +221,15 @@ pub fn show_execute_toast(
                                     RichText::new(err)
                                         .size(11.5)
                                         .color(Color32::from_rgb(248, 113, 113)),
+                                );
+                            }
+                            if summary.errors.len() > 4 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "…and {} more errors",
+                                        summary.errors.len() - 4
+                                    ))
+                                    .size(11.0),
                                 );
                             }
                         }
@@ -839,5 +854,85 @@ mod tests {
             assert!((-1e-4..=1.0 + 1e-4).contains(&su));
             assert!((-1e-4..=1.0 + 1e-4).contains(&sv));
         }
+    }
+
+    #[test]
+    fn config_banner_keeps_dismiss_visible_in_narrow_window_and_toast_caps_errors() {
+        fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        collect_shape_texts(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ctx1 = egui::Context::default();
+        let long_path = Path::new("/very/long/nested/config/directory/that/would/overflow/config.toml");
+        let mut out1 = egui::FullOutput::default();
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(320.0, 240.0),
+                )),
+                ..Default::default()
+            };
+            out1 = ctx1.run_ui(raw, |ui| {
+                let _ = show_config_error_banner(
+                    ui,
+                    "Failed to parse TOML near line 42 due to unclosed array",
+                    long_path,
+                );
+            });
+            out1.textures_delta.clear();
+        }
+
+        let has_dismiss_within_width = out1.shapes.iter().any(|clipped| {
+            matches!(
+                &clipped.shape,
+                egui::epaint::Shape::Text(ts)
+                    if ts.galley.text() == "Dismiss"
+                        && clipped.clip_rect.right() <= 320.5
+                        && ts.pos.x + ts.galley.rect.width() <= 320.5
+            )
+        });
+        assert!(
+            has_dismiss_within_width,
+            "Dismiss button clipped off narrow 320px window"
+        );
+
+        let ctx2 = egui::Context::default();
+        let summary = ExecuteSummary {
+            errors: (1..=6).map(|i| format!("error {i}")).collect(),
+            ..Default::default()
+        };
+        let mut out2 = egui::FullOutput::default();
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            out2 = ctx2.run_ui(raw, |ui| {
+                let _ = show_execute_toast(ui.ctx(), false, None, Some(&summary), None);
+            });
+            out2.textures_delta.clear();
+        }
+
+        let mut texts = Vec::new();
+        for clipped in &out2.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        let has_more_errors_label = texts.iter().any(|t| t.contains("2 more errors"));
+        assert!(
+            has_more_errors_label,
+            "expected '…and 2 more errors' in execute toast, got: {texts:?}"
+        );
     }
 }

@@ -35,9 +35,6 @@ pub enum ExportError {
     #[error("WebP encode error: {0}")]
     WebpEncode(String),
 
-    #[error("image resize error: {0}")]
-    Resize(String),
-
     #[error("image container error: {0}")]
     Container(#[from] img_parts::Error),
 
@@ -270,21 +267,24 @@ fn rational_from_f32(val: f32) -> Rational {
 }
 
 fn push_trimmed_ascii(fields: &mut Vec<Field>, tag: Tag, value: &Option<String>) {
-    if let Some(s) = value
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        fields.push(Field {
-            tag,
-            ifd_num: In::PRIMARY,
-            value: Value::Ascii(vec![s.as_bytes().to_vec()]),
-        });
+    if let Some(raw) = value.as_deref() {
+        let cleaned = raw.replace('\0', "");
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            fields.push(Field {
+                tag,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![trimmed.as_bytes().to_vec()]),
+            });
+        }
     }
 }
 
 /// Builds a clean little-endian TIFF/EXIF payload with `Orientation = 1`, no thumbnail, and no GPS.
-pub fn build_clean_standard_exif(header: &ExifHeader, strip_gps: bool) -> Vec<u8> {
+pub fn build_clean_standard_exif(
+    header: &ExifHeader,
+    strip_gps: bool,
+) -> Result<Vec<u8>, ExportError> {
     // ExifHeader intentionally carries no GPS coordinates; clean rebuilt EXIF never emits GPS tags.
     let _ = strip_gps;
 
@@ -367,8 +367,8 @@ pub fn build_clean_standard_exif(header: &ExifHeader, strip_gps: bool) -> Vec<u8
     let mut cursor = std::io::Cursor::new(Vec::new());
     writer
         .write(&mut cursor, true)
-        .expect("clean standard EXIF writer has valid primary IFD fields");
-    cursor.into_inner()
+        .map_err(|e| ExportError::ExifWrite(e.to_string()))?;
+    Ok(cursor.into_inner())
 }
 
 fn write_bytes_atomic(out_dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
@@ -432,7 +432,8 @@ pub fn export_photo_atomic(
 
     let exif_bytes = exif_header
         .as_ref()
-        .map(|h| build_clean_standard_exif(h, preset.strip_gps));
+        .map(|h| build_clean_standard_exif(h, preset.strip_gps))
+        .transpose()?;
 
     let encoded = match preset.format {
         ExportFormat::Jpeg => {
@@ -825,7 +826,7 @@ mod tests {
 
     #[test]
     fn build_clean_standard_exif_is_valid_little_endian_tiff_and_roundtrips() {
-        let empty = build_clean_standard_exif(&ExifHeader::default(), true);
+        let empty = build_clean_standard_exif(&ExifHeader::default(), true).unwrap();
         assert!(empty.starts_with(b"II\x2a\0"));
         let parsed_empty = Reader::new().read_raw(empty).unwrap();
         assert_eq!(
@@ -855,7 +856,7 @@ mod tests {
                 copyright: Some("Studio".to_string()),
             },
         };
-        let raw = build_clean_standard_exif(&full, false);
+        let raw = build_clean_standard_exif(&full, false).unwrap();
         let parsed = Reader::new().read_raw(raw).unwrap();
         assert_eq!(
             parsed
@@ -869,6 +870,27 @@ mod tests {
                 .and_then(|f| f.value.get_uint(0)),
             Some(102_400)
         );
+    }
+
+    #[test]
+    fn build_clean_standard_exif_strips_interior_nuls_and_returns_result() {
+        let header = ExifHeader {
+            orientation: 1,
+            capture_time: None,
+            summary: ExifSummary {
+                make: Some("FUJI\0FILM\0".to_string()),
+                model: Some("X-\0T5".to_string()),
+                copyright: Some("Jane\0Doe".to_string()),
+                lens: Some("XF\0 35mm".to_string()),
+                ..Default::default()
+            },
+        };
+        let raw = build_clean_standard_exif(&header, true).unwrap();
+        let parsed = Reader::new().read_raw(raw).unwrap();
+        let make = parsed
+            .get_field(Tag::Make, In::PRIMARY)
+            .map(|f| f.display_value().to_string());
+        assert_eq!(make.as_deref(), Some("\"FUJIFILM\""));
     }
 
     #[test]
