@@ -68,6 +68,8 @@ pub struct UxConfig {
     pub localleader: String,
     #[serde(default)]
     pub keymap: BTreeMap<String, String>,
+    #[serde(default)]
+    pub edit_keymap: BTreeMap<String, String>,
 }
 
 impl Default for UxConfig {
@@ -77,6 +79,7 @@ impl Default for UxConfig {
             leader: default_leader(),
             localleader: default_localleader(),
             keymap: BTreeMap::new(),
+            edit_keymap: BTreeMap::new(),
         }
     }
 }
@@ -148,9 +151,15 @@ auto_advance_on_mark = true
 leader = " "
 localleader = ","
 
-# Optional keymap overrides, e.g.:
+# Optional Normal-mode keymap overrides (supports <leader>, <localleader>, <C-...>, and "nop" to unbind):
 # [ux.keymap]
 # "n" = "next"
+# "<leader>q" = ":quit"
+# "<C-n>" = ":next 5"
+#
+# Optional Edit-mode keymap overrides:
+# [ux.edit_keymap]
+# "=" = "exposure +0.2"
 
 [[presets]]
 name = "social"

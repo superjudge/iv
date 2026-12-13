@@ -1,0 +1,984 @@
+use std::path::PathBuf;
+
+use crate::model::{AspectPreset, Mark};
+
+/// Active gallery filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Filter {
+    #[default]
+    All,
+    Unhandled,
+    Kept,
+    Rejected,
+    Trash,
+}
+
+impl Filter {
+    /// Canonical lowercase name used in `:filter <kind>`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Filter::All => "all",
+            Filter::Unhandled => "unhandled",
+            Filter::Kept => "kept",
+            Filter::Rejected => "rejected",
+            Filter::Trash => "trash",
+        }
+    }
+}
+
+/// High-level semantic action shared by keybindings, `:` commands, and UI buttons.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    MoveNext(usize),
+    MovePrev(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    JumpFirst,
+    JumpLast,
+    PageDown,
+    PageUp,
+    SwitchFocus,
+    ToggleSidebarFocus,
+    Confirm,
+    OpenSelectedShoot { hide_sidebar: bool },
+    SetMark(Mark),
+    ToggleZoom,
+    ToggleGrid,
+    ToggleSidebar,
+    ShowSidebar,
+    HideSidebar,
+    EnterEdit,
+    ExitToNormal,
+    EnterCommand,
+    ToggleHelp,
+    SetFilter(Filter),
+    CycleFilter,
+    RotateCw,
+    RotateCcw,
+    AdjustExposure(f32),
+    AdjustStraighten(f32),
+    SetAspect(AspectPreset),
+    CycleAspect,
+    FlipAspect,
+    ResetEdits,
+    Execute,
+    Reload,
+    OpenPath(PathBuf),
+    Quit,
+    Noop,
+    StatusMessage(String),
+}
+
+impl Action {
+    /// Canonical `:` command string representing this action (used in cheatsheet and serialization).
+    pub fn canonical_command(&self) -> String {
+        match self {
+            Action::MoveNext(1) => ":next".to_string(),
+            Action::MoveNext(n) => format!(":next {n}"),
+            Action::MovePrev(1) => ":prev".to_string(),
+            Action::MovePrev(n) => format!(":prev {n}"),
+            Action::MoveUp(1) => ":up".to_string(),
+            Action::MoveUp(n) => format!(":up {n}"),
+            Action::MoveDown(1) => ":down".to_string(),
+            Action::MoveDown(n) => format!(":down {n}"),
+            Action::JumpFirst => ":first".to_string(),
+            Action::JumpLast => ":last".to_string(),
+            Action::PageDown => ":page-down".to_string(),
+            Action::PageUp => ":page-up".to_string(),
+            Action::SwitchFocus => ":focus".to_string(),
+            Action::ToggleSidebarFocus => ":focus-toggle".to_string(),
+            Action::Confirm => ":confirm".to_string(),
+            Action::OpenSelectedShoot { hide_sidebar: true } => ":open-selected".to_string(),
+            Action::OpenSelectedShoot {
+                hide_sidebar: false,
+            } => ":open-selected keep-sidebar".to_string(),
+            Action::SetMark(Mark::Keep) => ":keep".to_string(),
+            Action::SetMark(Mark::Reject) => ":reject".to_string(),
+            Action::SetMark(Mark::Trash) => ":trash".to_string(),
+            Action::SetMark(Mark::Unmarked) => ":unmark".to_string(),
+            Action::ToggleZoom => ":zoom".to_string(),
+            Action::ToggleGrid => ":grid".to_string(),
+            Action::ToggleSidebar => ":sidebar".to_string(),
+            Action::ShowSidebar => ":sidebar show".to_string(),
+            Action::HideSidebar => ":sidebar hide".to_string(),
+            Action::EnterEdit => ":edit".to_string(),
+            Action::ExitToNormal => ":normal".to_string(),
+            Action::EnterCommand => ":command".to_string(),
+            Action::ToggleHelp => ":help".to_string(),
+            Action::SetFilter(f) => format!(":filter {}", f.as_str()),
+            Action::CycleFilter => ":filter cycle".to_string(),
+            Action::RotateCw => ":rotate cw".to_string(),
+            Action::RotateCcw => ":rotate ccw".to_string(),
+            Action::AdjustExposure(ev) => format!(":exposure {ev:+.1}"),
+            Action::AdjustStraighten(deg) => format!(":straighten {deg:+.1}"),
+            Action::SetAspect(preset) => format!(":aspect {}", aspect_arg(*preset)),
+            Action::CycleAspect => ":aspect next".to_string(),
+            Action::FlipAspect => ":aspect flip".to_string(),
+            Action::ResetEdits => ":reset".to_string(),
+            Action::Execute => ":execute".to_string(),
+            Action::Reload => ":reload".to_string(),
+            Action::OpenPath(p) => format!(":open {}", p.display()),
+            Action::Quit => ":quit".to_string(),
+            Action::Noop => ":nop".to_string(),
+            Action::StatusMessage(_) => ":status".to_string(),
+        }
+    }
+
+    /// Concise human-readable description for cheatsheets and command listings.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Action::MoveNext(_) => "Next photo / pan right when zoomed / open shoot",
+            Action::MovePrev(_) => "Previous photo / pan left when zoomed",
+            Action::MoveUp(_) => "Prev photo / grid up / sidebar up / pan up",
+            Action::MoveDown(_) => "Next photo / grid down / sidebar down / pan down",
+            Action::JumpFirst => "Jump to first photo or shoot",
+            Action::JumpLast => "Jump to last photo or shoot",
+            Action::PageDown => "Page forward / down in folder list",
+            Action::PageUp => "Page backward / up in folder list",
+            Action::SwitchFocus => "Switch focus between folder list and viewport",
+            Action::ToggleSidebarFocus => "Toggle focus when folder sidebar is open",
+            Action::Confirm => "Open selected shoot (& hide sidebar) or exit grid",
+            Action::OpenSelectedShoot { hide_sidebar: true } => {
+                "Open selected shoot & hide sidebar"
+            }
+            Action::OpenSelectedShoot {
+                hide_sidebar: false,
+            } => "Open selected shoot (keep sidebar open)",
+            Action::SetMark(Mark::Keep) => "Mark Keep",
+            Action::SetMark(Mark::Reject) => "Mark Reject",
+            Action::SetMark(Mark::Trash) => "Mark Trash",
+            Action::SetMark(Mark::Unmarked) => "Clear mark (Unmarked)",
+            Action::ToggleZoom => "Toggle 100% zoom",
+            Action::ToggleGrid => "Toggle grid view",
+            Action::ToggleSidebar => "Toggle folder sidebar",
+            Action::ShowSidebar => "Show & focus folder sidebar",
+            Action::HideSidebar => "Hide folder sidebar",
+            Action::EnterEdit => "Enter Edit mode (JPEG only)",
+            Action::ExitToNormal => "Exit zoom, sidebar focus, or current mode",
+            Action::EnterCommand => "Enter Command mode",
+            Action::ToggleHelp => "Toggle help overlay",
+            Action::SetFilter(Filter::All) => "Show all photos",
+            Action::SetFilter(Filter::Unhandled) => "Show unhandled photos",
+            Action::SetFilter(Filter::Kept) => "Show kept photos",
+            Action::SetFilter(Filter::Rejected) => "Show rejected photos",
+            Action::SetFilter(Filter::Trash) => "Show trashed photos",
+            Action::CycleFilter => "Cycle gallery filter",
+            Action::RotateCw => "Rotate 90° clockwise",
+            Action::RotateCcw => "Rotate 90° counter-clockwise",
+            Action::AdjustExposure(ev) if *ev >= 0.0 => "Increase exposure",
+            Action::AdjustExposure(_) => "Decrease exposure",
+            Action::AdjustStraighten(deg) if *deg >= 0.0 => "Straighten clockwise",
+            Action::AdjustStraighten(_) => "Straighten counter-clockwise",
+            Action::SetAspect(_) => "Set crop aspect ratio preset",
+            Action::CycleAspect => "Cycle crop aspect ratio preset",
+            Action::FlipAspect => "Flip crop aspect orientation",
+            Action::ResetEdits => "Reset all edits",
+            Action::Execute => "Execute file moves & exports",
+            Action::Reload => "Reload current shoot & config",
+            Action::OpenPath(_) => "Open shoot or image path",
+            Action::Quit => "Quit iv",
+            Action::Noop => "No operation (unbind key)",
+            Action::StatusMessage(_) => "Display status message",
+        }
+    }
+}
+
+/// Functional grouping for commands in the registry and cheatsheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandCategory {
+    Navigation,
+    Culling,
+    View,
+    Sidebar,
+    Edit,
+    Shoot,
+    App,
+}
+
+impl CommandCategory {
+    /// Section heading used in overlays.
+    pub const fn label(self) -> &'static str {
+        match self {
+            CommandCategory::Navigation => "Navigation",
+            CommandCategory::Culling => "Culling",
+            CommandCategory::View => "View",
+            CommandCategory::Sidebar => "Sidebar",
+            CommandCategory::Edit => "Edit",
+            CommandCategory::Shoot => "Shoot",
+            CommandCategory::App => "App",
+        }
+    }
+}
+
+/// Metadata entry describing an interactive `:` / mappable command in `iv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub usage: &'static str,
+    pub description: &'static str,
+    pub category: CommandCategory,
+    pub takes_count: bool,
+}
+
+/// Canonical registry of all user-facing commands in `iv`.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "next",
+        aliases: &["move-next", "move_next"],
+        usage: ":next [N]",
+        description: "Move forward N photos (or pan right / open shoot)",
+        category: CommandCategory::Navigation,
+        takes_count: true,
+    },
+    CommandSpec {
+        name: "prev",
+        aliases: &["previous", "move-prev", "move_prev"],
+        usage: ":prev [N]",
+        description: "Move backward N photos (or pan left)",
+        category: CommandCategory::Navigation,
+        takes_count: true,
+    },
+    CommandSpec {
+        name: "up",
+        aliases: &["move-up", "move_up"],
+        usage: ":up [N]",
+        description: "Move up in sidebar/grid or previous photo",
+        category: CommandCategory::Navigation,
+        takes_count: true,
+    },
+    CommandSpec {
+        name: "down",
+        aliases: &["move-down", "move_down"],
+        usage: ":down [N]",
+        description: "Move down in sidebar/grid or next photo",
+        category: CommandCategory::Navigation,
+        takes_count: true,
+    },
+    CommandSpec {
+        name: "first",
+        aliases: &["jump-first", "jump_first"],
+        usage: ":first",
+        description: "Jump to first photo or shoot",
+        category: CommandCategory::Navigation,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "last",
+        aliases: &["jump-last", "jump_last"],
+        usage: ":last",
+        description: "Jump to last photo or shoot",
+        category: CommandCategory::Navigation,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "page-down",
+        aliases: &["page_down", "pgdn"],
+        usage: ":page-down",
+        description: "Page forward or down in folder list",
+        category: CommandCategory::Navigation,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "page-up",
+        aliases: &["page_up", "pgup"],
+        usage: ":page-up",
+        description: "Page backward or up in folder list",
+        category: CommandCategory::Navigation,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "keep",
+        aliases: &["mark-keep"],
+        usage: ":keep",
+        description: "Mark current photo as Keep",
+        category: CommandCategory::Culling,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "reject",
+        aliases: &["mark-reject"],
+        usage: ":reject",
+        description: "Mark current photo as Reject",
+        category: CommandCategory::Culling,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "trash",
+        aliases: &["mark-trash"],
+        usage: ":trash",
+        description: "Mark current photo as Trash",
+        category: CommandCategory::Culling,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "unmark",
+        aliases: &["unmarked", "clear-mark"],
+        usage: ":unmark",
+        description: "Clear culling mark on current photo",
+        category: CommandCategory::Culling,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "filter",
+        aliases: &[],
+        usage: ":filter <all|unhandled|kept|rejected|trash|cycle>",
+        description: "Set or cycle gallery filter",
+        category: CommandCategory::Culling,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "zoom",
+        aliases: &["toggle-zoom", "toggle_zoom"],
+        usage: ":zoom",
+        description: "Toggle 100% zoom",
+        category: CommandCategory::View,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "grid",
+        aliases: &["toggle-grid", "toggle_grid"],
+        usage: ":grid",
+        description: "Toggle grid view",
+        category: CommandCategory::View,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "edit",
+        aliases: &["enter-edit", "enter_edit"],
+        usage: ":edit",
+        description: "Enter Edit mode (JPEG only)",
+        category: CommandCategory::View,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "normal",
+        aliases: &["exit-mode", "escape"],
+        usage: ":normal",
+        description: "Return to Normal mode / unfocus",
+        category: CommandCategory::View,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "command",
+        aliases: &["enter-command", "enter_command"],
+        usage: ":command",
+        description: "Enter Command mode",
+        category: CommandCategory::View,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "help",
+        aliases: &["toggle-help", "toggle_help"],
+        usage: ":help",
+        description: "Toggle keyboard & command cheatsheet",
+        category: CommandCategory::View,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "sidebar",
+        aliases: &["toggle-sidebar", "toggle_sidebar"],
+        usage: ":sidebar [toggle|show|hide]",
+        description: "Toggle, show, or hide the folder sidebar",
+        category: CommandCategory::Sidebar,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "focus",
+        aliases: &["switch-focus", "switch_focus"],
+        usage: ":focus",
+        description: "Switch focus between folder sidebar and viewport (opens sidebar if hidden)",
+        category: CommandCategory::Sidebar,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "focus-toggle",
+        aliases: &["toggle-sidebar-focus", "toggle_sidebar_focus"],
+        usage: ":focus-toggle",
+        description: "Toggle focus when folder sidebar is already open",
+        category: CommandCategory::Sidebar,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "confirm",
+        aliases: &[],
+        usage: ":confirm",
+        description: "Open focused shoot (& hide sidebar) or exit grid view",
+        category: CommandCategory::Sidebar,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "open-selected",
+        aliases: &["open_selected"],
+        usage: ":open-selected [keep-sidebar]",
+        description: "Open the shoot currently highlighted in the sidebar",
+        category: CommandCategory::Sidebar,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "rotate",
+        aliases: &[],
+        usage: ":rotate <cw|ccw>",
+        description: "Rotate active JPEG 90° clockwise or counter-clockwise",
+        category: CommandCategory::Edit,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "exposure",
+        aliases: &[],
+        usage: ":exposure <±EV>",
+        description: "Adjust exposure compensation in EV stops",
+        category: CommandCategory::Edit,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "straighten",
+        aliases: &[],
+        usage: ":straighten <±deg>",
+        description: "Adjust horizon straighten angle in degrees",
+        category: CommandCategory::Edit,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "aspect",
+        aliases: &[],
+        usage: ":aspect <next|free|original|4:5|1:1|3:2|16:9|flip>",
+        description: "Set, cycle, or flip crop aspect ratio preset",
+        category: CommandCategory::Edit,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "reset",
+        aliases: &["reset-edits", "reset_edits"],
+        usage: ":reset",
+        description: "Reset all edits on the active photo",
+        category: CommandCategory::Edit,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "execute",
+        aliases: &["w", "exec"],
+        usage: ":execute",
+        description: "Execute file moves and exports",
+        category: CommandCategory::Shoot,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "reload",
+        aliases: &[],
+        usage: ":reload",
+        description: "Reload current shoot and config.toml",
+        category: CommandCategory::Shoot,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "open",
+        aliases: &[],
+        usage: ":open <path>",
+        description: "Open a shoot directory or image file",
+        category: CommandCategory::Shoot,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "quit",
+        aliases: &["q"],
+        usage: ":quit",
+        description: "Quit iv",
+        category: CommandCategory::App,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "nop",
+        aliases: &["noop", "unbind"],
+        usage: ":nop",
+        description: "No operation (useful for unbinding a default key)",
+        category: CommandCategory::App,
+        takes_count: false,
+    },
+];
+
+fn aspect_arg(preset: AspectPreset) -> &'static str {
+    match preset {
+        AspectPreset::Free => "free",
+        AspectPreset::Original => "original",
+        AspectPreset::Ratio4x5 => "4:5",
+        AspectPreset::Ratio1x1 => "1:1",
+        AspectPreset::Ratio3x2 => "3:2",
+        AspectPreset::Ratio16x9 => "16:9",
+    }
+}
+
+fn reject_extra_args(verb: &str, rest: &str) -> Result<(), String> {
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Unexpected arguments for :{verb}"))
+    }
+}
+
+fn parse_optional_count(verb: &str, rest: &str) -> Result<usize, String> {
+    if rest.is_empty() {
+        return Ok(1);
+    }
+    let n: usize = rest
+        .parse()
+        .map_err(|_| format!("Invalid count for :{verb}: {rest}"))?;
+    if (1..=10_000).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!("Count for :{verb} must be between 1 and 10000"))
+    }
+}
+
+fn parse_finite_range(verb: &str, rest: &str, min: f32, max: f32) -> Result<f32, String> {
+    if rest.is_empty() {
+        return Err(format!("Usage: :{verb} <value>"));
+    }
+    let val: f32 = rest
+        .parse()
+        .map_err(|_| format!("Invalid number for :{verb}: {rest}"))?;
+    if val.is_finite() && (min..=max).contains(&val) {
+        Ok(val)
+    } else {
+        Err(format!(":{verb} value must be between {min} and {max}"))
+    }
+}
+
+/// Parses an interactive `:` command or keymap target string into an `Action`.
+pub fn parse_command(cmd: &str) -> Result<Action, String> {
+    let trimmed = cmd.trim();
+    let trimmed = trimmed.strip_prefix(':').unwrap_or(trimmed).trim();
+    if trimmed.is_empty() {
+        return Err("Empty command".to_string());
+    }
+
+    let (raw_verb, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((v, r)) => (v, r.trim()),
+        None => (trimmed, ""),
+    };
+    let verb = raw_verb.to_ascii_lowercase();
+
+    match verb.as_str() {
+        "next" | "move-next" | "move_next" => {
+            Ok(Action::MoveNext(parse_optional_count(&verb, rest)?))
+        }
+        "prev" | "previous" | "move-prev" | "move_prev" => {
+            Ok(Action::MovePrev(parse_optional_count(&verb, rest)?))
+        }
+        "up" | "move-up" | "move_up" => Ok(Action::MoveUp(parse_optional_count(&verb, rest)?)),
+        "down" | "move-down" | "move_down" => {
+            Ok(Action::MoveDown(parse_optional_count(&verb, rest)?))
+        }
+        "first" | "jump-first" | "jump_first" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::JumpFirst)
+        }
+        "last" | "jump-last" | "jump_last" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::JumpLast)
+        }
+        "page-down" | "page_down" | "pgdn" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::PageDown)
+        }
+        "page-up" | "page_up" | "pgup" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::PageUp)
+        }
+        "keep" | "mark-keep" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::SetMark(Mark::Keep))
+        }
+        "reject" | "mark-reject" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::SetMark(Mark::Reject))
+        }
+        "trash" | "mark-trash" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::SetMark(Mark::Trash))
+        }
+        "unmark" | "unmarked" | "clear-mark" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::SetMark(Mark::Unmarked))
+        }
+        "filter" => {
+            if rest.is_empty() {
+                return Err(
+                    "Usage: filter <all|unhandled|kept|rejected|trash|cycle>".to_string()
+                );
+            }
+            match rest.to_ascii_lowercase().as_str() {
+                "all" => Ok(Action::SetFilter(Filter::All)),
+                "unhandled" => Ok(Action::SetFilter(Filter::Unhandled)),
+                "kept" => Ok(Action::SetFilter(Filter::Kept)),
+                "rejected" => Ok(Action::SetFilter(Filter::Rejected)),
+                "trash" => Ok(Action::SetFilter(Filter::Trash)),
+                "cycle" => Ok(Action::CycleFilter),
+                other => Err(format!("Unknown filter: {other}")),
+            }
+        }
+        "zoom" | "toggle-zoom" | "toggle_zoom" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::ToggleZoom)
+        }
+        "grid" | "toggle-grid" | "toggle_grid" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::ToggleGrid)
+        }
+        "edit" | "enter-edit" | "enter_edit" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::EnterEdit)
+        }
+        "normal" | "exit-mode" | "escape" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::ExitToNormal)
+        }
+        "command" | "enter-command" | "enter_command" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::EnterCommand)
+        }
+        "help" | "toggle-help" | "toggle_help" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::ToggleHelp)
+        }
+        "sidebar" | "toggle-sidebar" | "toggle_sidebar" => {
+            if rest.is_empty() {
+                return Ok(Action::ToggleSidebar);
+            }
+            match rest.to_ascii_lowercase().as_str() {
+                "toggle" => Ok(Action::ToggleSidebar),
+                "show" => Ok(Action::ShowSidebar),
+                "hide" => Ok(Action::HideSidebar),
+                _ => Err("Unexpected arguments for :sidebar".to_string()),
+            }
+        }
+        "focus" | "switch-focus" | "switch_focus" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::SwitchFocus)
+        }
+        "focus-toggle" | "toggle-sidebar-focus" | "toggle_sidebar_focus" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::ToggleSidebarFocus)
+        }
+        "confirm" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::Confirm)
+        }
+        "open-selected" | "open_selected" => {
+            if rest.is_empty() {
+                Ok(Action::OpenSelectedShoot { hide_sidebar: true })
+            } else if rest.eq_ignore_ascii_case("keep-sidebar") {
+                Ok(Action::OpenSelectedShoot {
+                    hide_sidebar: false,
+                })
+            } else {
+                Err("Usage: open-selected [keep-sidebar]".to_string())
+            }
+        }
+        "rotate" => match rest.to_ascii_lowercase().as_str() {
+            "cw" => Ok(Action::RotateCw),
+            "ccw" => Ok(Action::RotateCcw),
+            _ => Err("Usage: rotate <cw|ccw>".to_string()),
+        },
+        "rotate-cw" | "rotate_cw" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::RotateCw)
+        }
+        "rotate-ccw" | "rotate_ccw" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::RotateCcw)
+        }
+        "exposure" => Ok(Action::AdjustExposure(parse_finite_range(
+            "exposure", rest, -4.0, 4.0,
+        )?)),
+        "straighten" => Ok(Action::AdjustStraighten(parse_finite_range(
+            "straighten",
+            rest,
+            -30.0,
+            30.0,
+        )?)),
+        "aspect" => match rest.to_ascii_lowercase().as_str() {
+            "next" => Ok(Action::CycleAspect),
+            "free" => Ok(Action::SetAspect(AspectPreset::Free)),
+            "original" | "orig" => Ok(Action::SetAspect(AspectPreset::Original)),
+            "4:5" => Ok(Action::SetAspect(AspectPreset::Ratio4x5)),
+            "1:1" => Ok(Action::SetAspect(AspectPreset::Ratio1x1)),
+            "3:2" => Ok(Action::SetAspect(AspectPreset::Ratio3x2)),
+            "16:9" => Ok(Action::SetAspect(AspectPreset::Ratio16x9)),
+            "flip" => Ok(Action::FlipAspect),
+            _ => Err("Usage: aspect <next|free|original|4:5|1:1|3:2|16:9|flip>".to_string()),
+        },
+        "aspect-next" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::CycleAspect)
+        }
+        "flip-aspect" | "flip_aspect" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::FlipAspect)
+        }
+        "reset" | "reset-edits" | "reset_edits" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::ResetEdits)
+        }
+        "w" | "exec" | "execute" => {
+            reject_extra_args(raw_verb, rest)?;
+            Ok(Action::Execute)
+        }
+        "reload" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::Reload)
+        }
+        "open" => {
+            if rest.is_empty() {
+                return Err("Usage: open <path>".to_string());
+            }
+            Ok(Action::OpenPath(PathBuf::from(rest)))
+        }
+        "q" | "quit" => {
+            reject_extra_args(raw_verb, rest)?;
+            Ok(Action::Quit)
+        }
+        "nop" | "noop" | "unbind" => {
+            reject_extra_args(&verb, rest)?;
+            Ok(Action::Noop)
+        }
+        _ => Err(format!("Unknown command: {raw_verb}")),
+    }
+}
+
+/// Returns whether `name` expects a required argument (used to append a trailing space on Tab).
+pub fn command_requires_arg(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "filter" | "open" | "rotate" | "exposure" | "straighten" | "aspect"
+    )
+}
+
+/// Returns sorted command or command+argument completions matching `prefix` (without leading `:`).
+pub fn complete_command(prefix: &str) -> Vec<String> {
+    let trimmed = prefix.trim_start();
+    let trimmed = trimmed.strip_prefix(':').unwrap_or(trimmed);
+
+    if let Some((verb_raw, arg_raw)) = trimmed.split_once(char::is_whitespace) {
+        let verb = verb_raw.to_ascii_lowercase();
+        let arg_prefix = arg_raw.trim_start().to_ascii_lowercase();
+        let (canonical_verb, options): (&str, &[&str]) = match verb.as_str() {
+            "filter" => (
+                "filter",
+                &["all", "cycle", "kept", "rejected", "trash", "unhandled"],
+            ),
+            "sidebar" | "toggle-sidebar" | "toggle_sidebar" => {
+                ("sidebar", &["hide", "show", "toggle"])
+            }
+            "rotate" => ("rotate", &["ccw", "cw"]),
+            "aspect" => (
+                "aspect",
+                &["1:1", "16:9", "3:2", "4:5", "flip", "free", "next", "original"],
+            ),
+            "open-selected" | "open_selected" => ("open-selected", &["keep-sidebar"]),
+            _ => return Vec::new(),
+        };
+        let mut out: Vec<String> = options
+            .iter()
+            .filter(|opt| opt.starts_with(&arg_prefix))
+            .map(|opt| format!("{canonical_verb} {opt}"))
+            .collect();
+        out.sort();
+        return out;
+    }
+
+    let verb_prefix = trimmed.to_ascii_lowercase();
+    let mut matches: Vec<String> = COMMANDS
+        .iter()
+        .filter(|spec| spec.name.starts_with(&verb_prefix))
+        .map(|spec| spec.name.to_string())
+        .collect();
+    matches.sort();
+    matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_command_categories_and_aliases() {
+        assert_eq!(parse_command("next"), Ok(Action::MoveNext(1)));
+        assert_eq!(parse_command(":next 5"), Ok(Action::MoveNext(5)));
+        assert_eq!(parse_command("prev 2"), Ok(Action::MovePrev(2)));
+        assert_eq!(parse_command("up"), Ok(Action::MoveUp(1)));
+        assert_eq!(parse_command("down"), Ok(Action::MoveDown(1)));
+        assert_eq!(parse_command("first"), Ok(Action::JumpFirst));
+        assert_eq!(parse_command("last"), Ok(Action::JumpLast));
+        assert_eq!(parse_command("page-down"), Ok(Action::PageDown));
+        assert_eq!(parse_command("pgup"), Ok(Action::PageUp));
+
+        assert_eq!(parse_command(":keep"), Ok(Action::SetMark(Mark::Keep)));
+        assert_eq!(parse_command("reject"), Ok(Action::SetMark(Mark::Reject)));
+        assert_eq!(parse_command("trash"), Ok(Action::SetMark(Mark::Trash)));
+        assert_eq!(
+            parse_command("unmark"),
+            Ok(Action::SetMark(Mark::Unmarked))
+        );
+        assert_eq!(
+            parse_command("filter kept"),
+            Ok(Action::SetFilter(Filter::Kept))
+        );
+        assert_eq!(parse_command("filter cycle"), Ok(Action::CycleFilter));
+
+        assert_eq!(parse_command("zoom"), Ok(Action::ToggleZoom));
+        assert_eq!(parse_command("grid"), Ok(Action::ToggleGrid));
+        assert_eq!(parse_command("edit"), Ok(Action::EnterEdit));
+        assert_eq!(parse_command("normal"), Ok(Action::ExitToNormal));
+        assert_eq!(parse_command("command"), Ok(Action::EnterCommand));
+        assert_eq!(parse_command("help"), Ok(Action::ToggleHelp));
+
+        assert_eq!(parse_command("sidebar"), Ok(Action::ToggleSidebar));
+        assert_eq!(parse_command("sidebar toggle"), Ok(Action::ToggleSidebar));
+        assert_eq!(parse_command("sidebar show"), Ok(Action::ShowSidebar));
+        assert_eq!(parse_command("sidebar hide"), Ok(Action::HideSidebar));
+        assert_eq!(parse_command("focus"), Ok(Action::SwitchFocus));
+        assert_eq!(
+            parse_command("focus-toggle"),
+            Ok(Action::ToggleSidebarFocus)
+        );
+        assert_eq!(parse_command("confirm"), Ok(Action::Confirm));
+        assert_eq!(
+            parse_command("open-selected"),
+            Ok(Action::OpenSelectedShoot { hide_sidebar: true })
+        );
+        assert_eq!(
+            parse_command("open-selected keep-sidebar"),
+            Ok(Action::OpenSelectedShoot {
+                hide_sidebar: false
+            })
+        );
+
+        assert_eq!(parse_command("rotate cw"), Ok(Action::RotateCw));
+        assert_eq!(parse_command("rotate-ccw"), Ok(Action::RotateCcw));
+        assert_eq!(
+            parse_command("exposure +0.25"),
+            Ok(Action::AdjustExposure(0.25))
+        );
+        assert_eq!(
+            parse_command("straighten -1.5"),
+            Ok(Action::AdjustStraighten(-1.5))
+        );
+        assert_eq!(
+            parse_command("aspect 4:5"),
+            Ok(Action::SetAspect(AspectPreset::Ratio4x5))
+        );
+        assert_eq!(parse_command("aspect next"), Ok(Action::CycleAspect));
+        assert_eq!(parse_command("aspect flip"), Ok(Action::FlipAspect));
+        assert_eq!(parse_command("reset"), Ok(Action::ResetEdits));
+
+        assert_eq!(parse_command("w"), Ok(Action::Execute));
+        assert_eq!(parse_command("execute"), Ok(Action::Execute));
+        assert_eq!(parse_command("reload"), Ok(Action::Reload));
+        assert_eq!(
+            parse_command("open /tmp/MyShoot"),
+            Ok(Action::OpenPath(PathBuf::from("/tmp/MyShoot")))
+        );
+        assert_eq!(parse_command("q"), Ok(Action::Quit));
+        assert_eq!(parse_command("nop"), Ok(Action::Noop));
+    }
+
+    #[test]
+    fn rejects_invalid_commands_and_arguments() {
+        assert!(parse_command("").is_err());
+        assert!(parse_command(":").is_err());
+        assert!(parse_command("bogus").is_err());
+        assert!(parse_command("sidebar extra").is_err());
+        assert!(parse_command("keep extra").is_err());
+        assert!(parse_command("next 0").is_err());
+        assert!(parse_command("exposure 9.0").is_err());
+        assert!(parse_command("exposure NaN").is_err());
+        assert!(parse_command("straighten 45").is_err());
+        assert!(parse_command("rotate left").is_err());
+        assert!(parse_command("aspect 21:9").is_err());
+        assert!(parse_command("open").is_err());
+        assert!(parse_command("filter unknown").is_err());
+    }
+
+    #[test]
+    fn complete_command_supports_verb_prefixes_and_arguments() {
+        assert_eq!(complete_command("fil"), vec!["filter"]);
+        assert_eq!(
+            complete_command("filter "),
+            vec![
+                "filter all",
+                "filter cycle",
+                "filter kept",
+                "filter rejected",
+                "filter trash",
+                "filter unhandled",
+            ]
+        );
+        assert_eq!(complete_command("filter k"), vec!["filter kept"]);
+        assert_eq!(
+            complete_command("sidebar "),
+            vec!["sidebar hide", "sidebar show", "sidebar toggle"]
+        );
+        assert_eq!(complete_command("rotate c"), vec!["rotate ccw", "rotate cw"]);
+        assert_eq!(complete_command("aspect 4"), vec!["aspect 4:5"]);
+        assert_eq!(
+            complete_command("open-selected k"),
+            vec!["open-selected keep-sidebar"]
+        );
+        assert!(complete_command("zzz").is_empty());
+        assert!(!COMMANDS.is_empty());
+    }
+
+    #[test]
+    fn every_action_canonical_command_roundtrips_through_parse_command() {
+        let samples = [
+            Action::MoveNext(1),
+            Action::MovePrev(3),
+            Action::MoveUp(1),
+            Action::MoveDown(2),
+            Action::JumpFirst,
+            Action::JumpLast,
+            Action::PageDown,
+            Action::PageUp,
+            Action::SwitchFocus,
+            Action::ToggleSidebarFocus,
+            Action::Confirm,
+            Action::OpenSelectedShoot { hide_sidebar: true },
+            Action::OpenSelectedShoot {
+                hide_sidebar: false,
+            },
+            Action::SetMark(Mark::Keep),
+            Action::SetMark(Mark::Reject),
+            Action::SetMark(Mark::Trash),
+            Action::SetMark(Mark::Unmarked),
+            Action::ToggleZoom,
+            Action::ToggleGrid,
+            Action::ToggleSidebar,
+            Action::ShowSidebar,
+            Action::HideSidebar,
+            Action::EnterEdit,
+            Action::ExitToNormal,
+            Action::EnterCommand,
+            Action::ToggleHelp,
+            Action::SetFilter(Filter::Kept),
+            Action::CycleFilter,
+            Action::RotateCw,
+            Action::RotateCcw,
+            Action::AdjustExposure(0.1),
+            Action::AdjustStraighten(-0.5),
+            Action::SetAspect(AspectPreset::Ratio16x9),
+            Action::CycleAspect,
+            Action::FlipAspect,
+            Action::ResetEdits,
+            Action::Execute,
+            Action::Reload,
+            Action::OpenPath(PathBuf::from("/tmp/shoot")),
+            Action::Quit,
+            Action::Noop,
+        ];
+        for action in samples {
+            let cmd = action.canonical_command();
+            assert_eq!(parse_command(&cmd), Ok(action), "cmd={cmd}");
+        }
+    }
+}

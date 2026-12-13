@@ -1,3 +1,4 @@
+pub mod command;
 pub mod grid;
 pub mod keymap;
 pub mod overlays;
@@ -158,7 +159,17 @@ fn fallback_key_name(key: Key, shift: bool) -> Option<String> {
         Key::Z => "z",
         _ => return None,
     };
+    let mut chars = ch.chars();
+    let c = chars.next()?;
+    (chars.next().is_none()).then_some(c)?;
     Some(ch.to_string())
+}
+
+fn egui_key_to_ascii_char(key: Key) -> Option<char> {
+    let s = fallback_key_name(key, false)?;
+    let mut chars = s.chars();
+    let ch = chars.next()?;
+    (chars.next().is_none() && ch.is_ascii() && !ch.is_whitespace()).then_some(ch)
 }
 
 fn has_paired_text_ahead(events: &[egui::Event], key_idx: usize) -> bool {
@@ -438,6 +449,11 @@ impl IvApp {
         if let Some(target) = launch_target {
             app.open_target(target);
         }
+        if app.status_message.is_none()
+            && let Some(warning) = app.key_router.warnings().first()
+        {
+            app.set_status(format!("Keymap warning: {warning}"));
+        }
         app
     }
 
@@ -489,34 +505,6 @@ impl IvApp {
 
     /// Processes one `KeyEvent` through `KeyRouter` and applies any emitted actions.
     pub fn handle_key_event(&mut self, ev: KeyEvent) {
-        if self.key_router.mode() == Mode::Normal && !self.help_open && !ev.ctrl && !ev.alt {
-            if ev.key == "Tab" {
-                if self.sidebar_open {
-                    self.sidebar_focused = !self.sidebar_focused;
-                    if self.sidebar_focused {
-                        self.sync_sidebar_selection();
-                        self.scroll_sidebar_to_selected = true;
-                    }
-                }
-                return;
-            }
-            if ev.key == "Enter" {
-                if self.sidebar_open && self.sidebar_focused {
-                    if let Some(path) = self.sidebar_selected_path.clone()
-                        && self.open_target(&path)
-                    {
-                        self.sidebar_open = false;
-                    }
-                    return;
-                }
-                if self.grid_view {
-                    self.grid_view = false;
-                    self.viewport.reset_view();
-                    return;
-                }
-            }
-        }
-
         let actions = self.key_router.handle_key(ev);
         for action in actions {
             self.apply_action(action);
@@ -645,6 +633,37 @@ impl IvApp {
                     }
                 }
             }
+            Action::ToggleSidebarFocus => {
+                if self.key_router.mode() == Mode::Normal && !self.help_open && self.sidebar_open {
+                    self.sidebar_focused = !self.sidebar_focused;
+                    if self.sidebar_focused {
+                        self.sync_sidebar_selection();
+                        self.scroll_sidebar_to_selected = true;
+                    }
+                }
+            }
+            Action::Confirm => {
+                if self.key_router.mode() == Mode::Normal && !self.help_open {
+                    if self.sidebar_open && self.sidebar_focused {
+                        if let Some(path) = self.sidebar_selected_path.clone()
+                            && self.open_target(&path)
+                        {
+                            self.sidebar_open = false;
+                        }
+                    } else if self.grid_view {
+                        self.grid_view = false;
+                        self.viewport.reset_view();
+                    }
+                }
+            }
+            Action::OpenSelectedShoot { hide_sidebar } => {
+                if let Some(path) = self.sidebar_selected_path.clone()
+                    && self.open_target(&path)
+                    && hide_sidebar
+                {
+                    self.sidebar_open = false;
+                }
+            }
             Action::SetMark(mark) => self.mark_active_photo(mark),
             Action::ToggleZoom => {
                 if self.active_photo().is_some() && self.key_router.mode() == Mode::Normal {
@@ -678,6 +697,19 @@ impl IvApp {
                 } else {
                     self.sidebar_focused = false;
                 }
+            }
+            Action::ShowSidebar => {
+                self.sidebar_open = true;
+                self.sidebar_focused = true;
+                self.sync_sidebar_selection();
+                self.scroll_sidebar_to_selected = true;
+                if self.drives.is_empty() && !self.config.library_roots.is_empty() {
+                    self.start_library_scan();
+                }
+            }
+            Action::HideSidebar => {
+                self.sidebar_open = false;
+                self.sidebar_focused = false;
             }
             Action::EnterEdit => {
                 self.help_open = false;
@@ -714,6 +746,9 @@ impl IvApp {
             Action::SetFilter(f) => {
                 self.set_filter(f);
             }
+            Action::CycleFilter => {
+                self.cycle_filter();
+            }
             Action::RotateCw => self.mutate_active_edit(|edit, dims| {
                 apply_rotate_90_step(edit, 1, dims);
             }),
@@ -742,6 +777,19 @@ impl IvApp {
                         edit.straighten_deg,
                     );
                 });
+            }
+            Action::CycleAspect => {
+                if let Some(photo) = self.active_photo() {
+                    let next = match photo.edit.aspect {
+                        AspectPreset::Free => AspectPreset::Original,
+                        AspectPreset::Original => AspectPreset::Ratio4x5,
+                        AspectPreset::Ratio4x5 => AspectPreset::Ratio1x1,
+                        AspectPreset::Ratio1x1 => AspectPreset::Ratio3x2,
+                        AspectPreset::Ratio3x2 => AspectPreset::Ratio16x9,
+                        AspectPreset::Ratio16x9 => AspectPreset::Free,
+                    };
+                    self.apply_action(Action::SetAspect(next));
+                }
             }
             Action::FlipAspect => self.mutate_active_edit(|edit, dims| {
                 edit.aspect_portrait = !edit.aspect_portrait;
@@ -777,6 +825,7 @@ impl IvApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+            Action::Noop => {}
             Action::StatusMessage(msg) => {
                 self.set_status(msg);
             }
@@ -1359,6 +1408,8 @@ impl IvApp {
             self.set_status(err);
         } else if self.has_real_config_path && self.config_error.is_some() {
             self.set_status("Config reload error (using defaults)");
+        } else if let Some(warning) = self.key_router.warnings().first().cloned() {
+            self.set_status(format!("Keymap warning: {warning}"));
         } else if shoot_reloaded && self.has_real_config_path {
             self.set_status("Shoot and config reloaded");
         } else if shoot_reloaded {
@@ -1631,21 +1682,23 @@ impl IvApp {
                 self.handle_key_event(kev);
             }
             if in_cmd || had_keys {
-                let consume_tab = self.key_router.mode() == Mode::Normal
-                    && self.sidebar_open
-                    && !self.help_open;
-                let consume_ctrl_nav = !in_cmd
-                    && self.key_router.mode() == Mode::Normal
-                    && !self.help_open;
+                let in_cmd_now = self.key_router.mode() == Mode::Command;
+                let consume_tab = in_cmd
+                    || in_cmd_now
+                    || (self.key_router.mode() == Mode::Normal
+                        && self.sidebar_open
+                        && !self.help_open);
+                let consume_ctrl = !in_cmd && !in_cmd_now && !self.help_open;
                 ctx.input_mut(|i| {
                     i.events.retain(|ev| match ev {
                         egui::Event::Text(_) => false,
                         egui::Event::Key { key, modifiers, .. } => {
-                            if consume_ctrl_nav
+                            if consume_ctrl
                                 && modifiers.ctrl
                                 && !modifiers.alt
                                 && !modifiers.shift
-                                && matches!(key, Key::D | Key::U | Key::W)
+                                && egui_key_to_ascii_char(*key)
+                                    .is_some_and(|ch| self.key_router.wants_ctrl_key(ch))
                             {
                                 false
                             } else if !in_cmd
@@ -3253,5 +3306,101 @@ enabled = true
         assert!(app.open_target(&target_11));
         assert!(app.sidebar_open());
         assert!(!app.sidebar_focused());
+    }
+
+    #[test]
+    fn interactive_commands_and_remapped_normal_and_edit_keymaps_drive_app() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let mut jpg = Vec::new();
+        Encoder::new(&mut jpg, 85)
+            .encode(&[100u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
+            .unwrap();
+        for i in 0..4usize {
+            std::fs::write(shoot_dir.join(format!("IMG_{i}.JPG")), &jpg).unwrap();
+        }
+
+        let mut cfg = Config::default();
+        cfg.ux.auto_advance_on_mark = false;
+        cfg.ux
+            .keymap
+            .insert("<C-n>".to_string(), ":next 2".to_string());
+        cfg.ux
+            .edit_keymap
+            .insert("=".to_string(), "exposure +0.2".to_string());
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            cfg,
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        let run_cmd = |app: &mut IvApp, cmd: &str| {
+            app.handle_key_event(KeyEvent {
+                key: ":".to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            });
+            for ch in cmd.chars() {
+                app.handle_key_event(KeyEvent {
+                    key: ch.to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                });
+            }
+            app.handle_key_event(KeyEvent {
+                key: "Enter".to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            });
+        };
+
+        // Remapped <C-n> advances 2 photos (IMG_0 -> IMG_2)
+        app.handle_key_event(KeyEvent {
+            key: "n".to_string(),
+            ctrl: true,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().stem, "IMG_2");
+
+        // Interactive commands: :keep, :sidebar show, :sidebar hide, :exposure +0.2
+        run_cmd(&mut app, "keep");
+        assert_eq!(app.active_photo().unwrap().mark, Mark::Keep);
+
+        run_cmd(&mut app, "sidebar show");
+        assert!(app.sidebar_open());
+        assert!(app.sidebar_focused());
+
+        run_cmd(&mut app, "sidebar hide");
+        assert!(!app.sidebar_open());
+        assert!(!app.sidebar_focused());
+
+        run_cmd(&mut app, "exposure +0.2");
+        assert!((app.active_photo().unwrap().edit.exposure_ev - 0.2).abs() < 1e-4);
+
+        // [ux.edit_keymap] override '=' adds another +0.2 EV in Edit mode
+        app.handle_key_event(KeyEvent {
+            key: "e".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.mode(), Mode::Edit);
+        app.handle_key_event(KeyEvent {
+            key: "=".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!((app.active_photo().unwrap().edit.exposure_ev - 0.4).abs() < 1e-4);
     }
 }

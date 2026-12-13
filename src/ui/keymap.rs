@@ -1,8 +1,12 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use crate::config::UxConfig;
 use crate::model::{AspectPreset, Mark};
+
+pub use crate::ui::command::{
+    Action, COMMANDS, CommandCategory, CommandSpec, Filter, command_requires_arg,
+    complete_command, parse_command,
+};
 
 /// Active modal interaction state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -11,17 +15,6 @@ pub enum Mode {
     Normal,
     Edit,
     Command,
-}
-
-/// Active gallery filter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Filter {
-    #[default]
-    All,
-    Unhandled,
-    Kept,
-    Rejected,
-    Trash,
 }
 
 /// Thin egui-independent key event for pure unit testing and routing.
@@ -33,39 +26,13 @@ pub struct KeyEvent {
     pub alt: bool,
 }
 
-/// High-level semantic action produced by the modal key router.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Action {
-    MoveNext(usize),
-    MovePrev(usize),
-    MoveUp(usize),
-    MoveDown(usize),
-    JumpFirst,
-    JumpLast,
-    PageDown,
-    PageUp,
-    SwitchFocus,
-    SetMark(Mark),
-    ToggleZoom,
-    ToggleGrid,
-    ToggleSidebar,
-    EnterEdit,
-    ExitToNormal,
-    EnterCommand,
-    ToggleHelp,
-    SetFilter(Filter),
-    RotateCw,
-    RotateCcw,
-    AdjustExposure(f32),
-    AdjustStraighten(f32),
-    SetAspect(AspectPreset),
-    FlipAspect,
-    ResetEdits,
-    Execute,
-    Reload,
-    OpenPath(PathBuf),
-    Quit,
-    StatusMessage(String),
+/// Dynamic row rendered in the `?` keyboard & command cheatsheet modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheatsheetEntry {
+    pub section: String,
+    pub keys: String,
+    pub command: String,
+    pub description: String,
 }
 
 /// Pure Vi/Vim/Neovim modal keymap and `:` command-line router.
@@ -75,32 +42,58 @@ pub struct KeyRouter {
     command_buffer: String,
     pending_sequence: String,
     count: Option<usize>,
-    chord: String,
+    chord: Vec<String>,
     leader: String,
     localleader: String,
     current_aspect: AspectPreset,
-    overrides: BTreeMap<String, Action>,
+    normal_bindings: BTreeMap<Vec<String>, Action>,
+    edit_bindings: BTreeMap<Vec<String>, Action>,
+    warnings: Vec<String>,
+    completion_candidates: Vec<String>,
+    completion_index: usize,
 }
 
 impl KeyRouter {
     /// Creates a new key router configured from `[ux]` preferences.
     pub fn new(ux: &UxConfig) -> Self {
-        let mut overrides = BTreeMap::new();
-        for (k, v) in &ux.keymap {
-            if let Some(action) = parse_keymap_action(v) {
-                overrides.insert(k.clone(), action);
-            }
-        }
+        let leader = normalize_leader_key(&ux.leader);
+        let localleader = normalize_leader_key(&ux.localleader);
+        let mut warnings = Vec::new();
+
+        let mut normal_bindings = default_normal_bindings(&leader, &localleader);
+        apply_keymap_overrides(
+            &mut normal_bindings,
+            &ux.keymap,
+            &leader,
+            &localleader,
+            "ux.keymap",
+            &mut warnings,
+        );
+
+        let mut edit_bindings = default_edit_bindings();
+        apply_keymap_overrides(
+            &mut edit_bindings,
+            &ux.edit_keymap,
+            &leader,
+            &localleader,
+            "ux.edit_keymap",
+            &mut warnings,
+        );
+
         Self {
             mode: Mode::Normal,
             command_buffer: String::new(),
             pending_sequence: String::new(),
             count: None,
-            chord: String::new(),
-            leader: normalize_leader_key(&ux.leader),
-            localleader: normalize_leader_key(&ux.localleader),
+            chord: Vec::new(),
+            leader,
+            localleader,
             current_aspect: AspectPreset::Free,
-            overrides,
+            normal_bindings,
+            edit_bindings,
+            warnings,
+            completion_candidates: Vec::new(),
+            completion_index: 0,
         }
     }
 
@@ -117,6 +110,29 @@ impl KeyRouter {
     /// Returns the pending multi-key sequence or count prefix for status bar display.
     pub fn pending_sequence(&self) -> &str {
         &self.pending_sequence
+    }
+
+    /// Returns non-fatal keymap configuration warnings encountered while loading overrides.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Returns `true` if the active mode has a `C-<ch>` binding or prefix for `ch`.
+    pub fn wants_ctrl_key(&self, ch: char) -> bool {
+        let token = format!("C-{}", ch.to_ascii_lowercase());
+        let table = match self.mode {
+            Mode::Normal => &self.normal_bindings,
+            Mode::Edit => &self.edit_bindings,
+            Mode::Command => return false,
+        };
+        if self.chord.is_empty() {
+            let seq = [token];
+            table.contains_key(seq.as_slice()) || has_prefix(table, &seq)
+        } else {
+            let mut seq = self.chord.clone();
+            seq.push(token);
+            table.contains_key(&seq) || has_prefix(table, &seq)
+        }
     }
 
     /// Synchronizes the tracked aspect preset (e.g. when switching photos).
@@ -139,310 +155,159 @@ impl KeyRouter {
         };
 
         match self.mode {
-            Mode::Normal => self.handle_normal(&k),
-            Mode::Edit => self.handle_edit(&k),
+            Mode::Normal => self.handle_table_key(&k, false),
+            Mode::Edit => self.handle_table_key(&k, true),
             Mode::Command => self.handle_command(&k),
         }
     }
 
     /// Parses a `:` command-line string into an `Action` or user-facing error message.
     pub fn parse_command(cmd: &str) -> Result<Action, String> {
-        let trimmed = cmd.trim();
-        let trimmed = trimmed.strip_prefix(':').unwrap_or(trimmed).trim();
-        if trimmed.is_empty() {
-            return Err("Empty command".to_string());
+        parse_command(cmd)
+    }
+
+    /// Builds a dynamic cheatsheet reflecting active Normal/Edit bindings, overrides, and commands.
+    pub fn cheatsheet_entries(&self) -> Vec<CheatsheetEntry> {
+        let mut out = Vec::new();
+
+        // Collect Normal, Sidebar, and Leader bindings grouped by (section, command).
+        let mut normal_groups: Vec<(String, Vec<String>, String, String)> = Vec::new();
+        for (seq, action) in &self.normal_bindings {
+            let section = classify_normal_section(seq, action, &self.leader, &self.localleader);
+            let key_label = format_key_sequence(seq, &self.leader, &self.localleader);
+            let cmd = action.canonical_command();
+            let desc = action.description().to_string();
+            if let Some((_, keys, _, _)) = normal_groups
+                .iter_mut()
+                .find(|(s, _, c, _)| s == section && c == &cmd)
+            {
+                keys.push(key_label);
+            } else {
+                normal_groups.push((section.to_string(), vec![key_label], cmd, desc));
+            }
         }
 
-        let (verb, rest) = match trimmed.split_once(char::is_whitespace) {
-            Some((v, r)) => (v, r.trim()),
-            None => (trimmed, ""),
+        for section_name in ["Normal", "Sidebar", "Leader"] {
+            if section_name == "Normal" {
+                out.push(CheatsheetEntry {
+                    section: "Normal".to_string(),
+                    keys: "[count]<motion>".to_string(),
+                    command: ":next [N]".to_string(),
+                    description: "Repeat motion N times (also scales zoom pan)".to_string(),
+                });
+            }
+            for (section, keys, command, description) in &normal_groups {
+                if section == section_name {
+                    out.push(CheatsheetEntry {
+                        section: section.clone(),
+                        keys: keys.join(" / "),
+                        command: command.clone(),
+                        description: description.clone(),
+                    });
+                }
+            }
+        }
+
+        // Collect Edit bindings grouped by command.
+        let mut edit_groups: Vec<(Vec<String>, String, String)> = Vec::new();
+        for (seq, action) in &self.edit_bindings {
+            let key_label = format_key_sequence(seq, &self.leader, &self.localleader);
+            let cmd = action.canonical_command();
+            let desc = action.description().to_string();
+            if let Some((keys, _, _)) = edit_groups.iter_mut().find(|(_, c, _)| c == &cmd) {
+                keys.push(key_label);
+            } else {
+                edit_groups.push((vec![key_label], cmd, desc));
+            }
+        }
+        for (keys, command, description) in edit_groups {
+            out.push(CheatsheetEntry {
+                section: "Edit".to_string(),
+                keys: keys.join(" / "),
+                command,
+                description,
+            });
+        }
+
+        // Include interactive command reference from the canonical registry.
+        for spec in COMMANDS {
+            let aliases = if spec.aliases.is_empty() {
+                String::new()
+            } else {
+                format!("aliases: {}", spec.aliases.join(", "))
+            };
+            out.push(CheatsheetEntry {
+                section: "Commands".to_string(),
+                keys: aliases,
+                command: spec.usage.to_string(),
+                description: spec.description.to_string(),
+            });
+        }
+
+        out
+    }
+
+    fn handle_table_key(&mut self, k: &str, is_edit: bool) -> Vec<Action> {
+        if k == "Escape" && (self.count.is_some() || !self.chord.is_empty()) {
+            self.clear_pending();
+            return Vec::new();
+        }
+
+        if !is_edit && self.chord.is_empty() {
+            let single = [k.to_string()];
+            if !self.normal_bindings.contains_key(single.as_slice())
+                && !has_prefix(&self.normal_bindings, &single)
+                && let Some(digit) = single_ascii_digit(k)
+                && (digit != 0 || self.count.is_some())
+            {
+                let next = self
+                    .count
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(digit);
+                self.count = Some(next.max(1));
+                self.refresh_pending();
+                return Vec::new();
+            }
+        }
+
+        let mut candidate = self.chord.clone();
+        candidate.push(k.to_string());
+
+        let exact = if is_edit {
+            self.edit_bindings.get(&candidate).cloned()
+        } else {
+            self.normal_bindings.get(&candidate).cloned()
         };
 
-        match verb {
-            "w" | "exec" | "execute" => {
-                if !rest.is_empty() {
-                    return Err(format!("Unexpected arguments for :{verb}"));
-                }
-                Ok(Action::Execute)
-            }
-            "q" | "quit" => {
-                if !rest.is_empty() {
-                    return Err(format!("Unexpected arguments for :{verb}"));
-                }
-                Ok(Action::Quit)
-            }
-            "sidebar" => {
-                if !rest.is_empty() {
-                    return Err("Unexpected arguments for :sidebar".to_string());
-                }
-                Ok(Action::ToggleSidebar)
-            }
-            "reload" => {
-                if !rest.is_empty() {
-                    return Err("Unexpected arguments for :reload".to_string());
-                }
-                Ok(Action::Reload)
-            }
-            "filter" => {
-                if rest.is_empty() {
-                    return Err("Usage: filter <all|unhandled|kept|rejected|trash>".to_string());
-                }
-                match rest.to_ascii_lowercase().as_str() {
-                    "all" => Ok(Action::SetFilter(Filter::All)),
-                    "unhandled" => Ok(Action::SetFilter(Filter::Unhandled)),
-                    "kept" => Ok(Action::SetFilter(Filter::Kept)),
-                    "rejected" => Ok(Action::SetFilter(Filter::Rejected)),
-                    "trash" => Ok(Action::SetFilter(Filter::Trash)),
-                    other => Err(format!("Unknown filter: {other}")),
-                }
-            }
-            "open" => {
-                if rest.is_empty() {
-                    return Err("Usage: open <path>".to_string());
-                }
-                Ok(Action::OpenPath(PathBuf::from(rest)))
-            }
-            other => Err(format!("Unknown command: {other}")),
-        }
-    }
-
-    /// Returns `(section, keys, description)` entries for the `?` cheatsheet overlay.
-    pub fn cheatsheet_entries(&self) -> Vec<(&'static str, &'static str, &'static str)> {
-        vec![
-            ("Normal", "l / Right", "Next photo (pan right when 100% zoomed)"),
-            ("Normal", "h / Left", "Previous photo (pan left when 100% zoomed)"),
-            ("Normal", "j / Down", "Next photo / grid down / pan down when zoomed"),
-            ("Normal", "k / Up", "Prev photo / grid up / pan up when zoomed"),
-            ("Normal", "[count]<motion>", "Repeat motion N times (also scales zoom pan)"),
-            ("Normal", "gg / G", "Jump to first / last photo"),
-            ("Normal", "Ctrl+d / Ctrl+u", "Page forward / backward"),
-            ("Normal", "a / p", "Mark Keep"),
-            ("Normal", "x", "Mark Reject"),
-            ("Normal", "d", "Mark Trash"),
-            ("Normal", "u", "Clear mark (Unmarked)"),
-            ("Normal", "z", "Toggle 100% zoom (h/j/k/l or arrows to pan)"),
-            ("Normal", "s / <leader>s", "Toggle & focus folder sidebar"),
-            ("Normal", "v", "Toggle grid view"),
-            ("Normal", "e / <localleader>e", "Enter Edit mode (JPEG only)"),
-            ("Normal", ":", "Enter Command mode"),
-            ("Normal", "?", "Toggle help overlay"),
-            ("Normal", "Esc", "Clear pending / exit zoom, sidebar focus, or mode"),
-            ("Sidebar", "Ctrl+w / Tab", "Switch focus (Ctrl+w also reopens sidebar)"),
-            ("Sidebar", "j / k / Up / Down", "Move cursor through online shoots"),
-            ("Sidebar", "Ctrl+d / Ctrl+u", "Page down / up in folder list"),
-            ("Sidebar", "Enter", "Open selected shoot & hide sidebar"),
-            ("Sidebar", "l / Right", "Open selected shoot (keep sidebar open)"),
-            ("Sidebar", "Esc / s / <leader>s", "Unfocus or close sidebar"),
-            ("Leader", "<leader>x", "Execute file moves & exports"),
-            ("Leader", "<leader>s", "Toggle & focus library sidebar"),
-            (
-                "Leader",
-                "<leader>fa / fu / fk / fr / ft",
-                "Filter: all / unhandled / kept / rejected / trash",
-            ),
-            ("Leader", "<leader>r", "Reload shoot & config"),
-            ("Edit", "r / R", "Rotate 90° CW / CCW"),
-            ("Edit", "+ / -", "Adjust exposure ±0.1 EV"),
-            ("Edit", "[ / ]", "Straighten -0.5° / +0.5°"),
-            ("Edit", "c", "Cycle aspect ratio preset"),
-            ("Edit", "f", "Flip aspect orientation"),
-            ("Edit", "0", "Reset all edits"),
-            ("Edit", "Esc", "Return to Normal mode"),
-            ("Command", ":w / :exec / :execute", "Execute file moves & exports"),
-            ("Command", ":q / :quit", "Quit iv"),
-            ("Command", ":sidebar", "Toggle folder sidebar"),
-            ("Command", ":filter <kind>", "Set gallery filter"),
-            ("Command", ":reload", "Reload current shoot & config"),
-            ("Command", ":open <path>", "Open shoot or image path"),
-        ]
-    }
-
-    fn handle_normal(&mut self, k: &str) -> Vec<Action> {
-        if k == "Escape" {
-            let had_pending = self.count.is_some() || !self.chord.is_empty();
+        if let Some(action) = exact {
+            let count = if is_edit { 1 } else { self.take_count() };
             self.clear_pending();
-            return if had_pending {
-                Vec::new()
-            } else {
-                vec![Action::ExitToNormal]
-            };
+            return vec![self.finalize_action(action, count)];
         }
 
-        // Accumulate numeric count prefix when no chord prefix is active.
-        if self.chord.is_empty() && !self.overrides.contains_key(k) {
-            if let Some(digit) = single_ascii_digit(k) {
-                if digit != 0 || self.count.is_some() {
-                    let next = self
-                        .count
-                        .unwrap_or(0)
-                        .saturating_mul(10)
-                        .saturating_add(digit);
-                    self.count = Some(next.max(1));
-                    self.refresh_pending();
-                    return Vec::new();
-                }
-            }
-        }
+        let is_prefix = if is_edit {
+            has_prefix(&self.edit_bindings, &candidate)
+        } else {
+            has_prefix(&self.normal_bindings, &candidate)
+        };
 
-        if self.chord.is_empty() {
-            // Check explicit user overrides first.
-            if let Some(action) = self.overrides.get(k).cloned() {
-                let count = self.take_count();
-                self.clear_pending();
-                return vec![self.apply_normal_action(action, count)];
-            }
-            if self.has_override_prefix(k) {
-                self.chord = k.to_string();
-                self.refresh_pending();
-                return Vec::new();
-            }
-
-            // Leader / localleader prefixes.
-            if !self.leader.is_empty() && k == self.leader {
-                self.chord = "<leader>".to_string();
-                self.refresh_pending();
-                return Vec::new();
-            }
-            if !self.localleader.is_empty() && k == self.localleader {
-                self.chord = "<localleader>".to_string();
-                self.refresh_pending();
-                return Vec::new();
-            }
-
-            if k == "g" {
-                self.chord = "g".to_string();
-                self.refresh_pending();
-                return Vec::new();
-            }
-
-            let count = self.take_count();
-            self.clear_pending();
-
-            let action = match k {
-                "l" | "Right" => Action::MoveNext(count),
-                "h" | "Left" => Action::MovePrev(count),
-                "k" | "Up" => Action::MoveUp(count),
-                "j" | "Down" => Action::MoveDown(count),
-                "G" => Action::JumpLast,
-                "C-d" => Action::PageDown,
-                "C-u" => Action::PageUp,
-                "C-w" => Action::SwitchFocus,
-                "a" | "p" => Action::SetMark(Mark::Keep),
-                "x" => Action::SetMark(Mark::Reject),
-                "d" => Action::SetMark(Mark::Trash),
-                "u" => Action::SetMark(Mark::Unmarked),
-                "z" => Action::ToggleZoom,
-                "v" => Action::ToggleGrid,
-                "s" => Action::ToggleSidebar,
-                "e" => Action::EnterEdit,
-                ":" => Action::EnterCommand,
-                "?" => Action::ToggleHelp,
-                _ => return Vec::new(),
-            };
-            return vec![self.apply_normal_action(action, count)];
-        }
-
-        // Continuing an active chord (`g`, `<leader>`, `<leader>f`, `<localleader>`, or user prefix).
-        let combined = format!("{}{}", self.chord, k);
-        if let Some(action) = self.overrides.get(&combined).cloned() {
-            let count = self.take_count();
-            self.clear_pending();
-            return vec![self.apply_normal_action(action, count)];
-        }
-        if self.has_override_prefix(&combined) {
-            self.chord = combined;
+        if is_prefix {
+            self.chord = candidate;
             self.refresh_pending();
             return Vec::new();
         }
 
-        // If user set leader == localleader, allow `<localleader>e` even when `<leader>` matched first.
-        if self.chord == "<leader>"
-            && self.leader == self.localleader
-            && k == "e"
-        {
-            self.clear_pending();
-            return vec![self.apply_normal_action(Action::EnterEdit, 1)];
-        }
-
-        match combined.as_str() {
-            "<leader>f" => {
-                self.chord = combined;
-                self.refresh_pending();
-                Vec::new()
-            }
-            "gg" => {
-                self.clear_pending();
-                vec![Action::JumpFirst]
-            }
-            "<leader>x" => {
-                self.clear_pending();
-                vec![Action::Execute]
-            }
-            "<leader>s" => {
-                self.clear_pending();
-                vec![Action::ToggleSidebar]
-            }
-            "<leader>r" => {
-                self.clear_pending();
-                vec![Action::Reload]
-            }
-            "<leader>fa" => {
-                self.clear_pending();
-                vec![Action::SetFilter(Filter::All)]
-            }
-            "<leader>fu" => {
-                self.clear_pending();
-                vec![Action::SetFilter(Filter::Unhandled)]
-            }
-            "<leader>fk" => {
-                self.clear_pending();
-                vec![Action::SetFilter(Filter::Kept)]
-            }
-            "<leader>fr" => {
-                self.clear_pending();
-                vec![Action::SetFilter(Filter::Rejected)]
-            }
-            "<leader>ft" => {
-                self.clear_pending();
-                vec![Action::SetFilter(Filter::Trash)]
-            }
-            "<localleader>e" => {
-                self.clear_pending();
-                vec![self.apply_normal_action(Action::EnterEdit, 1)]
-            }
-            _ => {
-                self.clear_pending();
-                Vec::new()
-            }
-        }
-    }
-
-    fn handle_edit(&mut self, k: &str) -> Vec<Action> {
-        match k {
-            "Escape" => {
-                self.mode = Mode::Normal;
-                vec![Action::ExitToNormal]
-            }
-            "r" => vec![Action::RotateCw],
-            "R" => vec![Action::RotateCcw],
-            "+" => vec![Action::AdjustExposure(0.1)],
-            "-" => vec![Action::AdjustExposure(-0.1)],
-            "]" => vec![Action::AdjustStraighten(0.5)],
-            "[" => vec![Action::AdjustStraighten(-0.5)],
-            "c" => {
-                self.current_aspect = next_aspect_preset(self.current_aspect);
-                vec![Action::SetAspect(self.current_aspect)]
-            }
-            "f" => vec![Action::FlipAspect],
-            "0" => {
-                self.current_aspect = AspectPreset::Free;
-                vec![Action::ResetEdits]
-            }
-            _ => Vec::new(),
-        }
+        self.clear_pending();
+        Vec::new()
     }
 
     fn handle_command(&mut self, k: &str) -> Vec<Action> {
+        if k != "Tab" {
+            self.completion_candidates.clear();
+            self.completion_index = 0;
+        }
+
         match k {
             "Escape" => {
                 self.command_buffer.clear();
@@ -456,12 +321,16 @@ impl KeyRouter {
                     return vec![Action::ExitToNormal];
                 }
                 match Self::parse_command(&raw) {
-                    Ok(action) => vec![action],
+                    Ok(action) => vec![self.finalize_action(action, 1)],
                     Err(msg) => vec![Action::StatusMessage(msg)],
                 }
             }
             "Backspace" => {
                 self.command_buffer.pop();
+                Vec::new()
+            }
+            "Tab" => {
+                self.apply_command_completion();
                 Vec::new()
             }
             _ if k.chars().count() == 1 => {
@@ -472,29 +341,69 @@ impl KeyRouter {
         }
     }
 
-    fn apply_normal_action(&mut self, action: Action, count: usize) -> Action {
+    fn apply_command_completion(&mut self) {
+        if self.completion_candidates.is_empty() {
+            let candidates = complete_command(&self.command_buffer);
+            if candidates.is_empty() {
+                return;
+            }
+            if candidates.len() == 1 {
+                let mut completed = candidates[0].clone();
+                if !completed.contains(' ') && command_requires_arg(&completed) {
+                    completed.push(' ');
+                }
+                self.command_buffer = completed;
+                return;
+            }
+            let lcp = longest_common_prefix(&candidates);
+            self.completion_candidates = candidates;
+            self.completion_index = 0;
+            if lcp.len() > self.command_buffer.len() {
+                self.command_buffer = lcp;
+            } else {
+                self.command_buffer = self.completion_candidates[0].clone();
+            }
+        } else {
+            self.completion_index = (self.completion_index + 1) % self.completion_candidates.len();
+            self.command_buffer = self.completion_candidates[self.completion_index].clone();
+        }
+    }
+
+    fn finalize_action(&mut self, action: Action, count: usize) -> Action {
         match action {
-            Action::MoveNext(_) => Action::MoveNext(count),
-            Action::MovePrev(_) => Action::MovePrev(count),
-            Action::MoveUp(_) => Action::MoveUp(count),
-            Action::MoveDown(_) => Action::MoveDown(count),
+            Action::MoveNext(base) => Action::MoveNext(base.saturating_mul(count.max(1))),
+            Action::MovePrev(base) => Action::MovePrev(base.saturating_mul(count.max(1))),
+            Action::MoveUp(base) => Action::MoveUp(base.saturating_mul(count.max(1))),
+            Action::MoveDown(base) => Action::MoveDown(base.saturating_mul(count.max(1))),
             Action::EnterEdit => {
                 self.mode = Mode::Edit;
                 Action::EnterEdit
             }
             Action::EnterCommand => {
                 self.command_buffer.clear();
+                self.completion_candidates.clear();
+                self.completion_index = 0;
                 self.mode = Mode::Command;
                 Action::EnterCommand
             }
+            Action::ExitToNormal => {
+                self.mode = Mode::Normal;
+                Action::ExitToNormal
+            }
+            Action::CycleAspect => {
+                self.current_aspect = next_aspect_preset(self.current_aspect);
+                Action::SetAspect(self.current_aspect)
+            }
+            Action::SetAspect(preset) => {
+                self.current_aspect = preset;
+                Action::SetAspect(preset)
+            }
+            Action::ResetEdits => {
+                self.current_aspect = AspectPreset::Free;
+                Action::ResetEdits
+            }
             other => other,
         }
-    }
-
-    fn has_override_prefix(&self, prefix: &str) -> bool {
-        self.overrides
-            .keys()
-            .any(|k| k.len() > prefix.len() && k.starts_with(prefix))
     }
 
     fn take_count(&mut self) -> usize {
@@ -505,6 +414,8 @@ impl KeyRouter {
         self.count = None;
         self.chord.clear();
         self.pending_sequence.clear();
+        self.completion_candidates.clear();
+        self.completion_index = 0;
     }
 
     fn refresh_pending(&mut self) {
@@ -512,8 +423,284 @@ impl KeyRouter {
         if let Some(c) = self.count {
             self.pending_sequence.push_str(&c.to_string());
         }
-        self.pending_sequence.push_str(&self.chord);
+        for step in &self.chord {
+            self.pending_sequence
+                .push_str(&format_pending_token(step, &self.leader, &self.localleader));
+        }
     }
+}
+
+/// Parses a human-readable keybinding sequence (e.g. `"gg"`, `"<leader>fk"`, `"<C-d>"`, `"<Tab>"`)
+/// into normalized `KeyEvent` key tokens.
+pub fn parse_key_sequence(raw: &str, leader: &str, localleader: &str) -> Result<Vec<String>, String> {
+    if raw.is_empty() {
+        return Err("Empty key sequence".to_string());
+    }
+
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after_lt) = rest.strip_prefix('<') {
+            let Some(end) = after_lt.find('>') else {
+                return Err(format!("Unclosed '<' in key sequence: {raw}"));
+            };
+            let inner = &after_lt[..end];
+            let lower = inner.to_ascii_lowercase();
+            let token = match lower.as_str() {
+                "leader" => {
+                    if leader.is_empty() {
+                        return Err("<leader> is disabled (empty)".to_string());
+                    }
+                    leader.to_string()
+                }
+                "localleader" => {
+                    if localleader.is_empty() {
+                        return Err("<localleader> is disabled (empty)".to_string());
+                    }
+                    localleader.to_string()
+                }
+                "space" => " ".to_string(),
+                "cr" | "enter" => "Enter".to_string(),
+                "esc" | "escape" => "Escape".to_string(),
+                "tab" => "Tab".to_string(),
+                "bs" | "backspace" => "Backspace".to_string(),
+                "left" => "Left".to_string(),
+                "right" => "Right".to_string(),
+                "up" => "Up".to_string(),
+                "down" => "Down".to_string(),
+                _ => {
+                    if let Some(ctrl_arg) = lower
+                        .strip_prefix("c-")
+                        .or_else(|| lower.strip_prefix("ctrl-"))
+                    {
+                        let mut chars = ctrl_arg.chars();
+                        let Some(ch) = chars.next() else {
+                            return Err(format!("Invalid Ctrl key token: <{inner}>"));
+                        };
+                        if chars.next().is_some() || !ch.is_ascii() || ch.is_whitespace() {
+                            return Err(format!("Invalid Ctrl key token: <{inner}>"));
+                        }
+                        format!("C-{}", ch.to_ascii_lowercase())
+                    } else {
+                        return Err(format!("Unknown key token: <{inner}>"));
+                    }
+                }
+            };
+            out.push(token);
+            rest = &after_lt[end + 1..];
+        } else if let Some(after_c) = rest.strip_prefix("C-")
+            && let Some(ch) = after_c.chars().next()
+            && ch.is_ascii()
+            && !ch.is_whitespace()
+        {
+            out.push(format!("C-{}", ch.to_ascii_lowercase()));
+            rest = &after_c[ch.len_utf8()..];
+        } else {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch.to_string());
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+
+    if out.is_empty() {
+        Err("Empty key sequence".to_string())
+    } else {
+        Ok(out)
+    }
+}
+
+fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<String>, Action> {
+    let mut map = BTreeMap::new();
+    let mut bind = |keys: &[&str], action: Action| {
+        map.insert(keys.iter().map(|s| (*s).to_string()).collect(), action);
+    };
+
+    bind(&["Escape"], Action::ExitToNormal);
+    bind(&["l"], Action::MoveNext(1));
+    bind(&["Right"], Action::MoveNext(1));
+    bind(&["h"], Action::MovePrev(1));
+    bind(&["Left"], Action::MovePrev(1));
+    bind(&["k"], Action::MoveUp(1));
+    bind(&["Up"], Action::MoveUp(1));
+    bind(&["j"], Action::MoveDown(1));
+    bind(&["Down"], Action::MoveDown(1));
+    bind(&["g", "g"], Action::JumpFirst);
+    bind(&["G"], Action::JumpLast);
+    bind(&["C-d"], Action::PageDown);
+    bind(&["C-u"], Action::PageUp);
+    bind(&["C-w"], Action::SwitchFocus);
+    bind(&["Tab"], Action::ToggleSidebarFocus);
+    bind(&["Enter"], Action::Confirm);
+    bind(&["a"], Action::SetMark(Mark::Keep));
+    bind(&["p"], Action::SetMark(Mark::Keep));
+    bind(&["x"], Action::SetMark(Mark::Reject));
+    bind(&["d"], Action::SetMark(Mark::Trash));
+    bind(&["u"], Action::SetMark(Mark::Unmarked));
+    bind(&["z"], Action::ToggleZoom);
+    bind(&["v"], Action::ToggleGrid);
+    bind(&["s"], Action::ToggleSidebar);
+    bind(&["e"], Action::EnterEdit);
+    bind(&[":"], Action::EnterCommand);
+    bind(&["?"], Action::ToggleHelp);
+
+    if !leader.is_empty() {
+        bind(&[leader, "x"], Action::Execute);
+        bind(&[leader, "s"], Action::ToggleSidebar);
+        bind(&[leader, "r"], Action::Reload);
+        bind(&[leader, "f", "a"], Action::SetFilter(Filter::All));
+        bind(&[leader, "f", "u"], Action::SetFilter(Filter::Unhandled));
+        bind(&[leader, "f", "k"], Action::SetFilter(Filter::Kept));
+        bind(&[leader, "f", "r"], Action::SetFilter(Filter::Rejected));
+        bind(&[leader, "f", "t"], Action::SetFilter(Filter::Trash));
+    }
+
+    if !localleader.is_empty() {
+        bind(&[localleader, "e"], Action::EnterEdit);
+    }
+
+    map
+}
+
+fn default_edit_bindings() -> BTreeMap<Vec<String>, Action> {
+    let mut map = BTreeMap::new();
+    let mut bind = |keys: &[&str], action: Action| {
+        map.insert(keys.iter().map(|s| (*s).to_string()).collect(), action);
+    };
+
+    bind(&["Escape"], Action::ExitToNormal);
+    bind(&["r"], Action::RotateCw);
+    bind(&["R"], Action::RotateCcw);
+    bind(&["+"], Action::AdjustExposure(0.1));
+    bind(&["-"], Action::AdjustExposure(-0.1));
+    bind(&["]"], Action::AdjustStraighten(0.5));
+    bind(&["["], Action::AdjustStraighten(-0.5));
+    bind(&["c"], Action::CycleAspect);
+    bind(&["f"], Action::FlipAspect);
+    bind(&["0"], Action::ResetEdits);
+
+    map
+}
+
+fn apply_keymap_overrides(
+    table: &mut BTreeMap<Vec<String>, Action>,
+    overrides: &BTreeMap<String, String>,
+    leader: &str,
+    localleader: &str,
+    section: &str,
+    warnings: &mut Vec<String>,
+) {
+    for (lhs, rhs) in overrides {
+        let seq = match parse_key_sequence(lhs, leader, localleader) {
+            Ok(seq) => seq,
+            Err(err) => {
+                let msg = format!("[{section}] invalid key '{lhs}': {err}");
+                tracing::warn!("{msg}");
+                warnings.push(msg);
+                continue;
+            }
+        };
+
+        let action = if rhs.trim().is_empty() {
+            Action::Noop
+        } else {
+            match parse_command(rhs) {
+                Ok(act) => act,
+                Err(err) => {
+                    let msg = format!("[{section}] invalid command for '{lhs}' ('{rhs}'): {err}");
+                    tracing::warn!("{msg}");
+                    warnings.push(msg);
+                    continue;
+                }
+            }
+        };
+
+        if action == Action::Noop {
+            table.remove(&seq);
+        } else {
+            table.insert(seq, action);
+        }
+    }
+}
+
+fn has_prefix(table: &BTreeMap<Vec<String>, Action>, prefix: &[String]) -> bool {
+    table
+        .keys()
+        .any(|seq| seq.len() > prefix.len() && seq.starts_with(prefix))
+}
+
+fn classify_normal_section(
+    seq: &[String],
+    action: &Action,
+    leader: &str,
+    localleader: &str,
+) -> &'static str {
+    if let Some(first) = seq.first()
+        && ((!leader.is_empty() && first == leader)
+            || (!localleader.is_empty() && first == localleader))
+    {
+        return "Leader";
+    }
+    match action {
+        Action::ToggleSidebarFocus
+        | Action::Confirm
+        | Action::OpenSelectedShoot { .. }
+        | Action::ShowSidebar
+        | Action::HideSidebar => "Sidebar",
+        _ => "Normal",
+    }
+}
+
+fn format_pending_token(tok: &str, leader: &str, localleader: &str) -> String {
+    if !leader.is_empty() && tok == leader {
+        "<leader>".to_string()
+    } else if !localleader.is_empty() && tok == localleader {
+        "<localleader>".to_string()
+    } else {
+        tok.to_string()
+    }
+}
+
+fn format_display_token(tok: &str, leader: &str, localleader: &str) -> String {
+    if !leader.is_empty() && tok == leader {
+        "<leader>".to_string()
+    } else if !localleader.is_empty() && tok == localleader {
+        "<localleader>".to_string()
+    } else if tok == " " {
+        "Space".to_string()
+    } else if let Some(ch) = tok.strip_prefix("C-") {
+        format!("Ctrl+{ch}")
+    } else {
+        tok.to_string()
+    }
+}
+
+fn format_key_sequence(seq: &[String], leader: &str, localleader: &str) -> String {
+    let mut out = String::new();
+    for (idx, tok) in seq.iter().enumerate() {
+        let formatted = format_display_token(tok, leader, localleader);
+        if idx > 0 && (formatted.starts_with("Ctrl+") || out.ends_with('+')) {
+            out.push(' ');
+        }
+        out.push_str(&formatted);
+    }
+    out
+}
+
+fn longest_common_prefix(items: &[String]) -> String {
+    let Some(first) = items.first() else {
+        return String::new();
+    };
+    let mut prefix = first.clone();
+    for item in &items[1..] {
+        let common_bytes = prefix
+            .char_indices()
+            .zip(item.chars())
+            .take_while(|((_, a), b)| a == b)
+            .last()
+            .map_or(0, |((idx, ch), _)| idx + ch.len_utf8());
+        prefix.truncate(common_bytes);
+    }
+    prefix
 }
 
 fn normalize_leader_key(raw: &str) -> String {
@@ -564,44 +751,10 @@ fn next_aspect_preset(current: AspectPreset) -> AspectPreset {
     }
 }
 
-fn parse_keymap_action(raw: &str) -> Option<Action> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.starts_with(':') {
-        return KeyRouter::parse_command(trimmed).ok();
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "next" | "move_next" => Some(Action::MoveNext(1)),
-        "prev" | "previous" | "move_prev" => Some(Action::MovePrev(1)),
-        "up" | "move_up" => Some(Action::MoveUp(1)),
-        "down" | "move_down" => Some(Action::MoveDown(1)),
-        "first" | "jump_first" => Some(Action::JumpFirst),
-        "last" | "jump_last" => Some(Action::JumpLast),
-        "keep" => Some(Action::SetMark(Mark::Keep)),
-        "reject" => Some(Action::SetMark(Mark::Reject)),
-        "trash" => Some(Action::SetMark(Mark::Trash)),
-        "unmark" | "unmarked" => Some(Action::SetMark(Mark::Unmarked)),
-        "zoom" | "toggle_zoom" => Some(Action::ToggleZoom),
-        "grid" | "toggle_grid" => Some(Action::ToggleGrid),
-        "sidebar" | "toggle_sidebar" => Some(Action::ToggleSidebar),
-        "edit" | "enter_edit" => Some(Action::EnterEdit),
-        "command" | "enter_command" => Some(Action::EnterCommand),
-        "help" | "toggle_help" => Some(Action::ToggleHelp),
-        "rotate_cw" => Some(Action::RotateCw),
-        "rotate_ccw" => Some(Action::RotateCcw),
-        "flip_aspect" => Some(Action::FlipAspect),
-        "reset" | "reset_edits" => Some(Action::ResetEdits),
-        "execute" | "exec" => Some(Action::Execute),
-        "reload" => Some(Action::Reload),
-        "quit" => Some(Action::Quit),
-        _ => KeyRouter::parse_command(trimmed).ok(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn key(k: &str) -> KeyEvent {
@@ -706,6 +859,14 @@ mod tests {
 
         assert!(r2.handle_key(key("\\")).is_empty());
         assert_eq!(r2.handle_key(key("e")), vec![Action::EnterEdit]);
+
+        // Same leader and localleader still supports <localleader>e
+        let mut same = UxConfig::default();
+        same.leader = ",".into();
+        same.localleader = ",".into();
+        let mut r3 = KeyRouter::new(&same);
+        assert!(r3.handle_key(key(",")).is_empty());
+        assert_eq!(r3.handle_key(key("e")), vec![Action::EnterEdit]);
     }
 
     #[test]
@@ -791,6 +952,8 @@ mod tests {
         assert_eq!(r.handle_key(key("z")), vec![Action::ToggleZoom]);
         assert_eq!(r.handle_key(key("v")), vec![Action::ToggleGrid]);
         assert_eq!(r.handle_key(key("s")), vec![Action::ToggleSidebar]);
+        assert_eq!(r.handle_key(key("Tab")), vec![Action::ToggleSidebarFocus]);
+        assert_eq!(r.handle_key(key("Enter")), vec![Action::Confirm]);
         assert_eq!(r.handle_key(key("?")), vec![Action::ToggleHelp]);
         assert_eq!(
             KeyRouter::parse_command("sidebar"),
@@ -819,6 +982,10 @@ mod tests {
         assert_eq!(r.handle_key(ctrl("d")), vec![Action::PageDown]);
         assert_eq!(r.handle_key(ctrl("u")), vec![Action::PageUp]);
         assert_eq!(r.handle_key(ctrl("w")), vec![Action::SwitchFocus]);
+        assert!(r.wants_ctrl_key('d'));
+        assert!(r.wants_ctrl_key('u'));
+        assert!(r.wants_ctrl_key('w'));
+        assert!(!r.wants_ctrl_key('x'));
 
         // Ctrl chords do not leak into Command mode buffer
         assert_eq!(r.handle_key(key(":")), vec![Action::EnterCommand]);
@@ -886,17 +1053,116 @@ mod tests {
     }
 
     #[test]
-    fn cheatsheet_and_ux_keymap_override() {
+    fn parse_key_sequence_handles_special_tokens_ctrl_and_errors() {
+        assert_eq!(
+            parse_key_sequence("<C-d>", " ", ","),
+            Ok(vec!["C-d".to_string()])
+        );
+        assert_eq!(
+            parse_key_sequence("<ctrl-W>", " ", ","),
+            Ok(vec!["C-w".to_string()])
+        );
+        assert_eq!(
+            parse_key_sequence("<leader>fk", " ", ","),
+            Ok(vec![" ".to_string(), "f".to_string(), "k".to_string()])
+        );
+        assert_eq!(
+            parse_key_sequence("<localleader><CR>", " ", ","),
+            Ok(vec![",".to_string(), "Enter".to_string()])
+        );
+        assert_eq!(
+            parse_key_sequence("<Tab>", " ", ","),
+            Ok(vec!["Tab".to_string()])
+        );
+        assert_eq!(
+            parse_key_sequence("gg", " ", ","),
+            Ok(vec!["g".to_string(), "g".to_string()])
+        );
+        assert!(parse_key_sequence("", " ", ",").is_err());
+        assert!(parse_key_sequence("<unknown>", " ", ",").is_err());
+        assert!(parse_key_sequence("<C->", " ", ",").is_err());
+        assert!(parse_key_sequence("<unclosed", " ", ",").is_err());
+    }
+
+    #[test]
+    fn ux_keymap_and_edit_keymap_overrides_unbinds_warnings_and_dynamic_cheatsheet() {
         let mut ux = UxConfig::default();
         ux.keymap.insert("n".to_string(), "next".to_string());
         ux.keymap
             .insert("<leader>q".to_string(), ":quit".to_string());
+        ux.keymap
+            .insert("<C-n>".to_string(), ":next 5".to_string());
+        // Unbind default 'd' via "nop" and 'x' via ""
+        ux.keymap.insert("d".to_string(), "nop".to_string());
+        ux.keymap.insert("x".to_string(), "".to_string());
+        // Invalid override produces warning without crashing
+        ux.keymap
+            .insert("<badtoken>".to_string(), "keep".to_string());
+        // Edit mode override
+        ux.edit_keymap
+            .insert("=".to_string(), "exposure +0.2".to_string());
+
         let mut r = KeyRouter::new(&ux);
+        assert_eq!(r.warnings().len(), 1);
         assert_eq!(r.handle_key(key("n")), vec![Action::MoveNext(1)]);
         assert!(r.handle_key(key("3")).is_empty());
         assert_eq!(r.handle_key(key("n")), vec![Action::MoveNext(3)]);
         assert!(r.handle_key(key(" ")).is_empty());
         assert_eq!(r.handle_key(key("q")), vec![Action::Quit]);
-        assert!(!r.cheatsheet_entries().is_empty());
+        assert_eq!(r.handle_key(ctrl("n")), vec![Action::MoveNext(5)]);
+        assert!(r.wants_ctrl_key('n'));
+        assert!(r.handle_key(key("d")).is_empty());
+        assert!(r.handle_key(key("x")).is_empty());
+
+        // Dynamic cheatsheet reflects remaps & unbinds
+        let sheet = r.cheatsheet_entries();
+        assert!(!sheet.is_empty());
+        assert!(
+            sheet
+                .iter()
+                .any(|e| e.section == "Normal" && e.keys == "Ctrl+n" && e.command == ":next 5")
+        );
+        assert!(
+            !sheet
+                .iter()
+                .any(|e| e.section == "Normal" && e.command == ":trash")
+        );
+        assert!(
+            !sheet
+                .iter()
+                .any(|e| e.section == "Normal" && e.command == ":reject")
+        );
+
+        // Edit mode override works cleanly
+        assert_eq!(r.handle_key(key("e")), vec![Action::EnterEdit]);
+        assert_eq!(r.handle_key(key("=")), vec![Action::AdjustExposure(0.2)]);
+        assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
+    }
+
+    #[test]
+    fn command_mode_tab_completes_verbs_and_cycles_arguments() {
+        let mut r = KeyRouter::new(&UxConfig::default());
+        assert_eq!(r.handle_key(key(":")), vec![Action::EnterCommand]);
+        for ch in ["f", "i", "l"] {
+            r.handle_key(key(ch));
+        }
+        // Single match for "fil" -> "filter " (with trailing space because arg is required)
+        r.handle_key(key("Tab"));
+        assert_eq!(r.command_buffer(), "filter ");
+
+        // Pressing Tab on "filter " cycles through filter arguments
+        r.handle_key(key("Tab"));
+        assert_eq!(r.command_buffer(), "filter all");
+        r.handle_key(key("Tab"));
+        assert_eq!(r.command_buffer(), "filter cycle");
+        r.handle_key(key("Tab"));
+        assert_eq!(r.command_buffer(), "filter kept");
+
+        // Running the completed command works immediately
+        assert_eq!(
+            r.handle_key(key("Enter")),
+            vec![Action::SetFilter(Filter::Kept)]
+        );
+        assert_eq!(r.mode(), Mode::Normal);
     }
 }

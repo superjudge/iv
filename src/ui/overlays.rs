@@ -643,7 +643,7 @@ pub fn show_status_bar(
                     let mut right_action = None;
                     if mode == Mode::Command {
                         ui.label(
-                            RichText::new("Enter run · Esc cancel")
+                            RichText::new("Tab complete · Enter run · Esc cancel")
                                 .size(11.0)
                                 .color(Color32::from_gray(145)),
                         );
@@ -730,44 +730,50 @@ pub fn show_status_bar(
 pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
     let mut close_clicked = false;
 
-    Window::new("Keyboard Shortcuts")
+    Window::new("Keyboard Shortcuts & Commands")
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .collapsible(false)
         .resizable(false)
-        .default_width(560.0)
+        .default_width(680.0)
         .show(ctx, |ui| {
             let entries = key_router.cheatsheet_entries();
-            let mut current_section = "";
+            let mut current_section = String::new();
 
             egui::ScrollArea::vertical()
                 .max_height(460.0)
                 .show(ui, |ui| {
                     Grid::new("help_cheatsheet_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 5.0])
+                        .num_columns(3)
+                        .spacing([16.0, 5.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            for (section, keys, desc) in entries {
-                                if section != current_section {
+                            for entry in entries {
+                                if entry.section != current_section {
                                     if !current_section.is_empty() {
                                         ui.end_row();
                                     }
-                                    current_section = section;
+                                    current_section = entry.section.clone();
                                     ui.label(
-                                        RichText::new(section)
+                                        RichText::new(&entry.section)
                                             .strong()
                                             .size(12.5)
                                             .color(Color32::from_rgb(125, 211, 252)),
                                     );
                                     ui.label("");
+                                    ui.label("");
                                     ui.end_row();
                                 }
                                 ui.label(
-                                    RichText::new(keys)
+                                    RichText::new(&entry.keys)
                                         .monospace()
                                         .color(Color32::from_rgb(251, 191, 36)),
                                 );
-                                ui.label(desc);
+                                ui.label(
+                                    RichText::new(&entry.command)
+                                        .monospace()
+                                        .color(Color32::from_rgb(134, 239, 172)),
+                                );
+                                ui.label(&entry.description);
                                 ui.end_row();
                             }
 
@@ -779,6 +785,7 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                                     .color(Color32::from_rgb(125, 211, 252)),
                             );
                             ui.label("");
+                            ui.label("");
                             ui.end_row();
 
                             ui.label(
@@ -786,6 +793,7 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                                     .monospace()
                                     .color(Color32::from_rgb(251, 191, 36)),
                             );
+                            ui.label("");
                             ui.label("100% loupe zoom + pan (Normal mode)");
                             ui.end_row();
 
@@ -794,6 +802,7 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                                     .monospace()
                                     .color(Color32::from_rgb(251, 191, 36)),
                             );
+                            ui.label("");
                             ui.label("Resize or move crop frame (Edit mode)");
                             ui.end_row();
                         });
