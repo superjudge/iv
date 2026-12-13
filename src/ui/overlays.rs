@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use chrono::NaiveDateTime;
 use egui::{
     Align, Align2, Area, Button, Color32, CornerRadius, Frame, Grid, Label, Margin, Order, Panel,
     ProgressBar, RichText, Sides, Slider, Stroke, Window, vec2,
@@ -33,9 +34,12 @@ pub struct EditDrawerOutput {
     pub close_requested: bool,
 }
 
-/// Formats a concise single-line EXIF summary for the status bar.
-pub fn format_exif_line(exif: &ExifSummary) -> String {
+/// Formats a concise single-line EXIF summary (including capture date/time) for the status bar.
+pub fn format_exif_line(exif: &ExifSummary, capture_time: Option<NaiveDateTime>) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if let Some(dt) = capture_time {
+        parts.push(dt.format("%Y-%m-%d %H:%M:%S").to_string());
+    }
     if let Some(cam) = exif.camera_display() {
         parts.push(cam);
     }
@@ -612,17 +616,18 @@ pub fn show_status_bar(
                             );
                         }
 
-                        let exif_line = format_exif_line(&photo.exif);
+                        let exif_line = format_exif_line(&photo.exif, photo.capture_time);
                         if !exif_line.is_empty() && status_message.is_none() {
                             ui.separator();
                             ui.add(
                                 Label::new(
-                                    RichText::new(exif_line)
+                                    RichText::new(&exif_line)
                                         .size(11.5)
                                         .color(Color32::from_gray(165)),
                                 )
                                 .truncate(),
-                            );
+                            )
+                            .on_hover_text(&exif_line);
                         }
                     }
 
@@ -832,6 +837,12 @@ mod tests {
 
     #[test]
     fn format_exif_line_renders_cleanly_with_partial_and_full_metadata() {
+        use chrono::NaiveDate;
+
+        let dt = NaiveDate::from_ymd_opt(2026, 12, 13)
+            .unwrap()
+            .and_hms_opt(17, 44, 32)
+            .unwrap();
         let full = ExifSummary {
             make: Some("FUJIFILM".into()),
             model: Some("X-T5".into()),
@@ -842,8 +853,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_exif_line(&full),
-            "FUJIFILM X-T5 · 35mm · f/2 · 1/500s · ISO 320"
+            format_exif_line(&full, Some(dt)),
+            "2026-12-13 17:44:32 · FUJIFILM X-T5 · 35mm · f/2 · 1/500s · ISO 320"
+        );
+        assert_eq!(
+            format_exif_line(&ExifSummary::default(), Some(dt)),
+            "2026-12-13 17:44:32"
         );
 
         let partial = ExifSummary {
@@ -853,10 +868,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            format_exif_line(&partial),
+            format_exif_line(&partial, None),
             "RICOH GR IV Monochrome · ISO 800"
         );
-        assert_eq!(format_exif_line(&ExifSummary::default()), "");
+        assert_eq!(format_exif_line(&ExifSummary::default(), None), "");
     }
 
     #[test]

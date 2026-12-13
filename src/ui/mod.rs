@@ -1031,7 +1031,9 @@ impl IvApp {
         let Some(photo) = shoot.photos.get_mut(idx) else {
             return;
         };
-        if !photo.exif.is_empty() || !self.lazy_exif_checked.insert(photo.key.clone()) {
+        if (!photo.exif.is_empty() && photo.capture_time.is_some())
+            || !self.lazy_exif_checked.insert(photo.key.clone())
+        {
             return;
         }
         if let Some(path) = photo
@@ -1041,7 +1043,10 @@ impl IvApp {
             .filter(|p| p.is_file())
         {
             let header = read_exif_header(path);
-            if !header.summary.is_empty() {
+            if photo.capture_time.is_none() && header.capture_time.is_some() {
+                photo.capture_time = header.capture_time;
+            }
+            if photo.exif.is_empty() && !header.summary.is_empty() {
                 photo.exif = header.summary;
             }
         }
@@ -3157,9 +3162,10 @@ enabled = true
             None,
             dir.path().join("cache.json"),
         );
-        // Immediately after open_target, active photo #0 is A_LATE (filename order)
+        // Immediately after open_target, active photo #0 is A_LATE (filename order) with EXIF + capture_time
         assert_eq!(app.active_photo().unwrap().stem, "A_LATE");
         assert_eq!(app.active_photo().unwrap().exif.make.as_deref(), Some("FUJIFILM"));
+        assert!(app.active_photo().unwrap().capture_time.is_some());
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.exif_scan_rx.is_some() {
