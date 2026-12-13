@@ -121,6 +121,14 @@ impl KeyRouter {
         self.current_aspect = aspect;
     }
 
+    /// Reloads leader keys and keymap overrides from `ux` while preserving active mode and aspect.
+    pub fn reload_ux(&mut self, ux: &UxConfig) {
+        let mut updated = Self::new(ux);
+        updated.mode = self.mode;
+        updated.current_aspect = self.current_aspect;
+        *self = updated;
+    }
+
     /// Processes one key event and returns zero or more semantic actions.
     pub fn handle_key(&mut self, ev: KeyEvent) -> Vec<Action> {
         let Some(k) = normalize_event_key(&ev) else {

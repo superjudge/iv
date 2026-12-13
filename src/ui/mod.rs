@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::TryRecvError;
 use egui::{Align2, CentralPanel, Color32, Key, Modifiers, RichText};
 
-use crate::config::Config;
+use crate::config::{Config, load_or_init_config};
 use crate::decode::cache::DecodeCache;
 use crate::decode::read_exif_header;
 use crate::model::{
@@ -242,6 +242,7 @@ pub fn translate_egui_events(events: &[egui::Event], frame_modifiers: Modifiers)
 pub struct IvApp {
     config: Config,
     config_path: PathBuf,
+    has_real_config_path: bool,
     config_error: Option<String>,
     library_cache_path: PathBuf,
     drives: Vec<LibraryDriveState>,
@@ -267,6 +268,7 @@ pub struct IvApp {
     last_edit_at: Option<Instant>,
     status_message: Option<(String, Instant)>,
     execute_in_flight: bool,
+    execute_handle: Option<std::thread::JoinHandle<()>>,
     execute_progress: Option<ExecuteProgress>,
     execute_progress_rx: Option<crossbeam_channel::Receiver<ExecuteProgress>>,
     execute_done_rx: Option<crossbeam_channel::Receiver<Result<(Shoot, ExecuteSummary), String>>>,
@@ -304,6 +306,7 @@ impl IvApp {
             launch_target.as_deref(),
             config,
             config_path,
+            true,
             config_error,
             library_cache_path,
             Some(cc.egui_ctx.clone()),
@@ -326,6 +329,7 @@ impl IvApp {
             launch_target.as_deref(),
             config,
             PathBuf::from("config.toml"),
+            false,
             config_error,
             library_cache_path,
             None,
@@ -333,10 +337,31 @@ impl IvApp {
         )
     }
 
+    /// Creates a headless `IvApp` bound to a real `config.toml` path (supporting `:reload` tests).
+    pub fn new_headless_with_config(
+        launch_target: Option<PathBuf>,
+        config_path: PathBuf,
+        library_cache_path: PathBuf,
+    ) -> Self {
+        let (config, config_error) = load_or_init_config(&config_path);
+        Self::build_core(
+            launch_target.as_deref(),
+            config,
+            config_path,
+            true,
+            config_error,
+            library_cache_path,
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_core(
         launch_target: Option<&Path>,
         config: Config,
         config_path: PathBuf,
+        has_real_config_path: bool,
         config_error: Option<String>,
         library_cache_path: PathBuf,
         egui_ctx: Option<egui::Context>,
@@ -347,7 +372,7 @@ impl IvApp {
         let sidebar_open = launch_target.is_none();
         let sidebar_focused = sidebar_open;
 
-        let drives = if sync_library_scan && !config.library_roots.is_empty() {
+        let drives = if sync_library_scan && launch_target.is_none() && !config.library_roots.is_empty() {
             scan_library(&config.library_roots, &library_cache_path)
         } else {
             Vec::new()
@@ -356,6 +381,7 @@ impl IvApp {
         let mut app = Self {
             config,
             config_path,
+            has_real_config_path,
             config_error,
             library_cache_path,
             drives,
@@ -381,6 +407,7 @@ impl IvApp {
             last_edit_at: None,
             status_message: None,
             execute_in_flight: false,
+            execute_handle: None,
             execute_progress: None,
             execute_progress_rx: None,
             execute_done_rx: None,
@@ -585,6 +612,9 @@ impl IvApp {
                     self.sidebar_focused = true;
                     self.sync_sidebar_selection();
                     self.scroll_sidebar_to_selected = true;
+                    if self.drives.is_empty() && !self.config.library_roots.is_empty() {
+                        self.start_library_scan();
+                    }
                 } else {
                     self.sidebar_focused = false;
                 }
@@ -678,6 +708,10 @@ impl IvApp {
                 self.open_target(&path);
             }
             Action::Quit => {
+                if self.execute_in_flight {
+                    self.set_status("Execute in progress; please wait…");
+                    return;
+                }
                 self.flush_if_dirty();
                 if let Some(ctx) = &self.egui_ctx {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -744,6 +778,9 @@ impl IvApp {
 
         if let Some(done) = done_msg {
             self.execute_in_flight = false;
+            if let Some(handle) = self.execute_handle.take() {
+                let _ = handle.join();
+            }
             self.execute_progress = None;
             self.execute_progress_rx = None;
             self.execute_done_rx = None;
@@ -1145,10 +1182,22 @@ impl IvApp {
             self.set_status("Execute in progress");
             return;
         }
+        if self.has_real_config_path {
+            let (cfg, cfg_err) = load_or_init_config(&self.config_path);
+            self.config = cfg;
+            self.config_error = cfg_err;
+            self.key_router.reload_ux(&self.config.ux);
+            self.sync_router_aspect();
+        }
         self.decode_cache.clear_failures();
         self.lazy_exif_checked.clear();
+        let mut shoot_reloaded = false;
+        let mut shoot_err: Option<String> = None;
         if let Some(shoot) = &mut self.shoot {
-            let prev_key = self.active_idx.and_then(|i| shoot.photos.get(i)).map(|p| p.key.clone());
+            let prev_key = self
+                .active_idx
+                .and_then(|i| shoot.photos.get(i))
+                .map(|p| p.key.clone());
             match reconcile_shoot_in_place(shoot) {
                 Ok(()) => {
                     self.active_idx = prev_key
@@ -1162,18 +1211,31 @@ impl IvApp {
                     self.decode_generation += 1;
                     self.grid.clear();
                     self.sync_active_shoot_counts_into_drives();
-                    self.recompute_pending_count();
                     self.request_decode_window();
-                    self.set_status("Shoot reloaded");
+                    shoot_reloaded = true;
                 }
                 Err(err) => {
-                    self.set_status(format!("Reload failed: {err}"));
+                    shoot_err = Some(format!("Reload failed: {err}"));
                 }
             }
         }
         self.recompute_pending_count();
-        if !self.config.library_roots.is_empty() {
+        if !self.config.library_roots.is_empty() && (self.sidebar_open || !self.drives.is_empty()) {
             self.start_library_scan();
+        } else if self.config.library_roots.is_empty() && !self.library_scanning {
+            self.drives.clear();
+            self.sidebar_selected_path = None;
+        }
+        if let Some(err) = shoot_err {
+            self.set_status(err);
+        } else if self.has_real_config_path && self.config_error.is_some() {
+            self.set_status("Config reload error (using defaults)");
+        } else if shoot_reloaded && self.has_real_config_path {
+            self.set_status("Shoot and config reloaded");
+        } else if shoot_reloaded {
+            self.set_status("Shoot reloaded");
+        } else if self.has_real_config_path {
+            self.set_status("Config reloaded");
         }
     }
 
@@ -1228,7 +1290,7 @@ impl IvApp {
         self.last_execute_summary = None;
         self.last_execute_error = None;
 
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("iv-execute".to_string())
             .spawn(move || {
                 let prog_ctx = ctx.clone();
@@ -1262,6 +1324,7 @@ impl IvApp {
                 }
             })
             .expect("failed to spawn execute thread");
+        self.execute_handle = Some(handle);
     }
 
     fn online_shoot_paths(&self) -> Vec<PathBuf> {
@@ -1413,6 +1476,11 @@ impl IvApp {
             ctx.request_repaint();
         }
         self.maybe_flush_debounced_save(&ctx);
+
+        if self.execute_in_flight && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.set_status("Execute in progress; please wait…");
+        }
 
         // Handle dropped files/folders
         let dropped_path = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
@@ -1721,6 +1789,10 @@ impl eframe::App for IvApp {
     }
 
     fn on_exit(&mut self) {
+        if let Some(handle) = self.execute_handle.take() {
+            let _ = handle.join();
+        }
+        self.poll_background();
         self.flush_if_dirty();
     }
 }
@@ -2592,5 +2664,214 @@ mod tests {
         assert!(app.sidebar_open());
         app.apply_action(Action::ToggleSidebar);
         assert!(!app.sidebar_open());
+    }
+
+    #[test]
+    fn toggling_sidebar_in_direct_mode_triggers_library_scan() {
+        use crate::config::LibraryRoot;
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("library");
+        let shoot_dir = root.join("2026/05_trip");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf, 85)
+            .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(shoot_dir.join("IMG_1.JPG"), buf).unwrap();
+
+        let cfg = Config {
+            library_roots: vec![LibraryRoot {
+                name: "2026".to_string(),
+                path: root,
+            }],
+            ..Default::default()
+        };
+
+        // Direct shoot mode: sidebar initially closed and drives not scanned yet
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir.clone()),
+            cfg,
+            None,
+            dir.path().join("cache.json"),
+        );
+        assert!(!app.sidebar_open());
+        assert!(app.drives().is_empty());
+
+        // Toggling sidebar on via <leader>s triggers initial library scan
+        app.handle_key_event(KeyEvent {
+            key: " ".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        app.handle_key_event(KeyEvent {
+            key: "s".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(app.sidebar_open());
+        assert!(app.library_scanning);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.library_scanning {
+            app.poll_background();
+            assert!(Instant::now() < deadline, "timed out waiting for library scan");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.drives().len(), 1);
+        assert_eq!(app.drives()[0].shoots.len(), 1);
+        assert_eq!(app.drives()[0].shoots[0].abs_path, shoot_dir);
+    }
+
+    #[test]
+    fn quit_is_refused_while_execute_is_in_flight() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf, 85)
+            .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(shoot_dir.join("IMG_1.JPG"), buf).unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut init_out = ctx.run_ui(raw, |ui| app.show_ui(ui));
+        init_out.textures_delta.clear();
+
+        // Simulate in-flight execute
+        app.execute_in_flight = true;
+        app.apply_action(Action::Quit);
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("Execute in progress"))
+        );
+
+        let raw2 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut out2 = ctx.run_ui(raw2, |ui| app.show_ui(ui));
+        out2.textures_delta.clear();
+        let sent_close = out2
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        assert!(!sent_close, "Action::Quit must not send Close while execute is in flight");
+    }
+
+    #[test]
+    fn reload_reloads_config_presets_and_surfaces_malformed_toml() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf, 85)
+            .encode(&[120u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
+            .unwrap();
+        std::fs::create_dir_all(shoot_dir.join("selected")).unwrap();
+        std::fs::write(shoot_dir.join("selected/IMG_1.JPG"), &buf).unwrap();
+
+        // Write initial config with one preset and run execute so pending_execute_count == 0
+        std::fs::write(
+            &config_path,
+            r#"
+[[presets]]
+name = "social"
+format = "jpeg"
+max_long_edge = 2048
+quality = 88
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        let mut app = IvApp::new_headless_with_config(
+            Some(shoot_dir),
+            config_path.clone(),
+            dir.path().join("cache.json"),
+        );
+        app.apply_action(Action::Execute);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.execute_in_flight() {
+            app.poll_background();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.pending_execute_count, 0);
+
+        // Edit preset quality in config.toml and run :reload
+        std::fs::write(
+            &config_path,
+            r#"
+[ux]
+leader = ";"
+
+[[presets]]
+name = "social"
+format = "jpeg"
+max_long_edge = 1024
+quality = 72
+enabled = true
+"#,
+        )
+        .unwrap();
+        app.apply_action(Action::Reload);
+        assert!(app.config_error.is_none());
+        assert_eq!(app.config.presets[0].quality, 72);
+        assert_eq!(app.config.presets[0].max_long_edge, 1024);
+        assert_eq!(app.config.ux.leader, ";");
+        assert!(app.pending_execute_count > 0);
+        // KeyRouter updated leader to ';'
+        assert_eq!(
+            app.key_router.handle_key(KeyEvent {
+                key: ";".to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            }),
+            Vec::<Action>::new()
+        );
+        assert_eq!(
+            app.key_router.handle_key(KeyEvent {
+                key: "x".to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            }),
+            vec![Action::Execute]
+        );
+
+        // Malformed TOML on :reload surfaces error banner without crashing
+        std::fs::write(&config_path, "[[presets]\nbroken = [").unwrap();
+        app.apply_action(Action::Reload);
+        assert!(app.config_error.is_some());
     }
 }
