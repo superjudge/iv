@@ -14,6 +14,9 @@ use crate::shoot::PhotoItem;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
 use crate::ui::keymap::{Filter, KeyRouter, Mode};
 
+/// Crate version prefixed with `v`, sourced directly from `Cargo.toml`.
+pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
 /// Actions triggered by clicking interactive controls in the bottom status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusBarAction {
@@ -655,6 +658,13 @@ pub fn show_status_bar(
                         return None;
                     }
 
+                    ui.label(
+                        RichText::new(APP_VERSION)
+                            .monospace()
+                            .size(10.5)
+                            .color(Color32::from_gray(115)),
+                    );
+
                     if ui
                         .small_button("?")
                         .on_hover_text("Keyboard shortcuts (?)")
@@ -816,7 +826,7 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Press Esc or ? to close")
+                    RichText::new(format!("iv {APP_VERSION} · Press Esc or ? to close"))
                         .size(11.5)
                         .color(Color32::from_gray(150)),
                 );
@@ -898,20 +908,20 @@ mod tests {
         }
     }
 
+    fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    collect_shape_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn config_banner_keeps_dismiss_visible_in_narrow_window_and_toast_caps_errors() {
-        fn collect_shape_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
-            match shape {
-                egui::epaint::Shape::Text(ts) => out.push(ts.galley.text().to_string()),
-                egui::epaint::Shape::Vec(children) => {
-                    for child in children {
-                        collect_shape_texts(child, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-
         let ctx1 = egui::Context::default();
         let long_path = Path::new("/very/long/nested/config/directory/that/would/overflow/config.toml");
         let mut out1 = egui::FullOutput::default();
@@ -975,6 +985,55 @@ mod tests {
         assert!(
             has_more_errors_label,
             "expected '…and 2 more errors' in execute toast, got: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn app_version_renders_in_status_bar_and_help_modal() {
+        assert_eq!(APP_VERSION, format!("v{}", env!("CARGO_PKG_VERSION")));
+
+        let ctx = egui::Context::default();
+        let router = KeyRouter::new(&crate::config::UxConfig::default());
+        let mut out = egui::FullOutput::default();
+        for _ in 0..8 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            out = ctx.run_ui(raw, |ui| {
+                let _ = show_status_bar(
+                    ui,
+                    Mode::Normal,
+                    "",
+                    "",
+                    Filter::All,
+                    None,
+                    0,
+                    0,
+                    None,
+                    false,
+                    false,
+                    false,
+                    0,
+                    false,
+                    None,
+                );
+                let _ = show_help_modal(ui.ctx(), &router);
+            });
+            out.textures_delta.clear();
+        }
+
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        let version_count = texts.iter().filter(|t| t.contains(APP_VERSION)).count();
+        assert!(
+            version_count >= 2,
+            "expected APP_VERSION in both status bar and help modal, got texts: {texts:?}"
         );
     }
 }

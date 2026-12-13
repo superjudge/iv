@@ -29,7 +29,7 @@ use crate::shoot::{
 use self::grid::{GridState, show_grid_view};
 use self::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
 use self::overlays::{
-    StatusBarAction, apply_rotate_90_step, show_config_error_banner, show_edit_drawer,
+    APP_VERSION, StatusBarAction, apply_rotate_90_step, show_config_error_banner, show_edit_drawer,
     show_execute_toast, show_help_modal, show_status_bar,
 };
 use self::sidebar::{SidebarAction, show_library_sidebar};
@@ -1857,6 +1857,12 @@ impl IvApp {
                                 .size(36.0)
                                 .strong()
                                 .color(Color32::from_rgb(226, 232, 240)),
+                        );
+                        ui.label(
+                            RichText::new(APP_VERSION)
+                                .monospace()
+                                .size(12.5)
+                                .color(Color32::from_gray(135)),
                         );
                         ui.add_space(8.0);
                         ui.label(
