@@ -35,7 +35,7 @@ Instead, `iv` separates **fast non-destructive triage** from **filesystem change
 - **RAW+JPEG pairing & RAW-only culling:** Paired RAW files travel alongside their JPEG on `execute`. RAW-only files (`.raf`, `.dng`, `.arw`, `.cr2`, `.cr3`, `.nef`, `.orf`, `.rw2`, `.pef`, `.srw`) are culled via their embedded JPEG previews.
 - **Multi-drive library mode with offline tracking:** Configure yearly/external USB drive roots in `config.toml`; unmounted drives stay visible dimmed as `[offline]` using cached shoot counts (`library_cache.json`).
 - **Dual launch modes:** `iv <folder>` detaches from the terminal immediately (`nvim`-style; pass `-f`/`--foreground` to stay attached), while bare `iv` opens the library sidebar.
-- **Unified Vim/Neovim-style command & keymap engine:** Every operation is backed by a canonical `:` command with `Tab` completion, `[ux.keymap]` / `[ux.edit_keymap]` remapping in `config.toml`, and a dynamic `?` cheatsheet.
+- **Unified Vim/Neovim-style command & keymap engine:** Every operation is backed by a canonical `:` command with `Tab` completion, `[ux.keymap]` / `[ux.crop_keymap]` remapping in `config.toml`, and a dynamic `?` cheatsheet.
 
 ---
 
@@ -106,9 +106,17 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 | `a` or `p` / `x` / `d` / `u` | `:keep` / `:reject` / `:trash` / `:unmark` | Set or clear culling mark |
 | `z` or Hold Click | `:zoom` | Toggle 100% zoom (`h/j/k/l` or drag to pan) |
 | `v` | `:grid` | Toggle thumbnail grid overview |
-| `H` | `:histogram` | Toggle RGB+Luminance histogram overlay |
+| `H` | `:histogram` | Toggle interactive RGB+Luminance histogram & levels HUD |
+| `,h` | `:histogram mode` | Switch histogram between RGB+Luma and Luma-only |
 | `Hold \` | — | Temporarily peek unedited original (Before/After) |
-| `e` / `,e` | `:edit` | Enter Edit mode (JPEG only) |
+| `c` / `,c` | `:crop` | Enter Crop & Straighten mode (JPEG only) |
+| `+` / `-` | `:exposure +0.1` / `-0.1` | Adjust exposure compensation directly (`±2.0 EV`) |
+| `b` / `B` | `:black +2` / `-2` | Raise / lower black point directly (`0..255`) |
+| `w` / `W` | `:white -2` / `+2` | Lower / raise white point directly (`0..255`) |
+| `A` | `:levels auto` | Auto-set black & white points from histogram |
+| `r` / `R` | `:rotate cw` / `:rotate ccw` | Rotate 90° clockwise / counter-clockwise directly |
+| `]` / `[` | `:straighten +0.5` / `-0.5` | Adjust horizon straighten directly (`±15°`) |
+| `:reset` | `:reset` | Reset all edits on the active photo |
 | `<leader>fa` / `fu` / `fk` / `fr` / `ft` | `:filter <kind>` | Filter: all / unhandled / kept / rejected / trash |
 | `<leader>x` or `:w` | `:execute` | Execute file moves & export presets |
 | `<leader>r` | `:reload` | Reload current shoot and `config.toml` |
@@ -125,20 +133,15 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 | `Enter` | `:confirm` | Open selected shoot and hide sidebar |
 | `l` / `Right` (or mouse click) | `:open-selected keep-sidebar` | Open selected shoot while keeping sidebar open |
 
-### Edit Mode
+### Crop & Straighten Mode (`c`)
 | Key(s) | Command | Action |
 |---|---|---|
-| `r` / `R` | `:rotate cw` / `:rotate ccw` | Rotate 90° clockwise / counter-clockwise |
-| `+` / `-` | `:exposure +0.1` / `-0.1` | Adjust exposure compensation (`±2.0 EV`) |
-| `b` / `B` | `:black +2` / `-2` | Raise / lower black point (`0..255`) |
-| `w` / `W` | `:white -2` / `+2` | Lower / raise white point (`0..255`) |
-| `a` | `:levels auto` | Auto-set black & white points from histogram |
-| `H` | `:histogram mode` | Switch histogram between RGB+Luma and Luma-only |
-| `]` / `[` | `:straighten +0.5` / `-0.5` | Adjust horizon straighten (`±15°`) |
+| `Drag Handles` / `]` / `[` | `:straighten ±0.5` | Resize/move crop box or straighten horizon (`±15°`) |
 | `c` | `:aspect next` | Cycle aspect preset (`Free`, `Orig`, `4:5`, `1:1`, `3:2`, `16:9`) |
 | `f` | `:aspect flip` | Flip aspect orientation (Landscape / Portrait) |
-| `0` | `:reset` | Reset all edits on the active photo |
-| `Esc` | `:normal` | Return to Normal mode |
+| `r` / `R` | `:rotate cw` / `:rotate ccw` | Rotate 90° clockwise / counter-clockwise |
+| `:crop reset` | `:crop reset` | Reset crop, aspect preset, and straighten |
+| `Enter` / `Esc` | `:normal` | Exit Crop mode back to Normal mode |
 
 ---
 
@@ -148,7 +151,7 @@ On first launch, `iv` creates a commented starter configuration file at `~/.conf
 
 - **`[[library_roots]]`:** Named root folders or external drive mount points scanned in library mode.
 - **`[[presets]]`:** Export presets specifying `name`, `format` (`jpeg` or `webp`), `max_long_edge`, `quality`, `keep_exif`, `strip_gps`, and `enabled`.
-- **`[ux]`:** `auto_advance_on_mark`, `leader`, `localleader`, `[ux.keymap]` (Normal mode overrides), and `[ux.edit_keymap]` (Edit mode overrides). Mapping any key to `"nop"` or `""` unbinds it.
+- **`[ux]`:** `auto_advance_on_mark`, `leader`, `localleader`, `[ux.keymap]` (Normal mode overrides), and `[ux.crop_keymap]` (Crop mode overrides; legacy `edit_keymap` accepted). Mapping any key to `"nop"` or `""` unbinds it.
 
 Reload configuration changes live at any time with `:reload` or `<leader>r`.
 

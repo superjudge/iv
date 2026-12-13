@@ -13,7 +13,7 @@ pub use crate::ui::command::{
 pub enum Mode {
     #[default]
     Normal,
-    Edit,
+    Crop,
     Command,
 }
 
@@ -47,7 +47,7 @@ pub struct KeyRouter {
     localleader: String,
     current_aspect: AspectPreset,
     normal_bindings: BTreeMap<Vec<String>, Action>,
-    edit_bindings: BTreeMap<Vec<String>, Action>,
+    crop_bindings: BTreeMap<Vec<String>, Action>,
     warnings: Vec<String>,
     completion_candidates: Vec<String>,
     completion_index: usize,
@@ -70,13 +70,13 @@ impl KeyRouter {
             &mut warnings,
         );
 
-        let mut edit_bindings = default_edit_bindings();
+        let mut crop_bindings = default_crop_bindings();
         apply_keymap_overrides(
-            &mut edit_bindings,
-            &ux.edit_keymap,
+            &mut crop_bindings,
+            &ux.crop_keymap,
             &leader,
             &localleader,
-            "ux.edit_keymap",
+            "ux.crop_keymap",
             &mut warnings,
         );
 
@@ -90,7 +90,7 @@ impl KeyRouter {
             localleader,
             current_aspect: AspectPreset::Free,
             normal_bindings,
-            edit_bindings,
+            crop_bindings,
             warnings,
             completion_candidates: Vec::new(),
             completion_index: 0,
@@ -122,7 +122,7 @@ impl KeyRouter {
         let token = format!("C-{}", ch.to_ascii_lowercase());
         let table = match self.mode {
             Mode::Normal => &self.normal_bindings,
-            Mode::Edit => &self.edit_bindings,
+            Mode::Crop => &self.crop_bindings,
             Mode::Command => return false,
         };
         if self.chord.is_empty() {
@@ -156,7 +156,7 @@ impl KeyRouter {
 
         match self.mode {
             Mode::Normal => self.handle_table_key(&k, false),
-            Mode::Edit => self.handle_table_key(&k, true),
+            Mode::Crop => self.handle_table_key(&k, true),
             Mode::Command => self.handle_command(&k),
         }
     }
@@ -208,21 +208,21 @@ impl KeyRouter {
             }
         }
 
-        // Collect Edit bindings grouped by command.
-        let mut edit_groups: Vec<(Vec<String>, String, String)> = Vec::new();
-        for (seq, action) in &self.edit_bindings {
+        // Collect Crop bindings grouped by command.
+        let mut crop_groups: Vec<(Vec<String>, String, String)> = Vec::new();
+        for (seq, action) in &self.crop_bindings {
             let key_label = format_key_sequence(seq, &self.leader, &self.localleader);
             let cmd = action.canonical_command();
             let desc = action.description().to_string();
-            if let Some((keys, _, _)) = edit_groups.iter_mut().find(|(_, c, _)| c == &cmd) {
+            if let Some((keys, _, _)) = crop_groups.iter_mut().find(|(_, c, _)| c == &cmd) {
                 keys.push(key_label);
             } else {
-                edit_groups.push((vec![key_label], cmd, desc));
+                crop_groups.push((vec![key_label], cmd, desc));
             }
         }
-        for (keys, command, description) in edit_groups {
+        for (keys, command, description) in crop_groups {
             out.push(CheatsheetEntry {
-                section: "Edit".to_string(),
+                section: "Crop".to_string(),
                 keys: keys.join(" / "),
                 command,
                 description,
@@ -275,7 +275,7 @@ impl KeyRouter {
         candidate.push(k.to_string());
 
         let exact = if is_edit {
-            self.edit_bindings.get(&candidate).cloned()
+            self.crop_bindings.get(&candidate).cloned()
         } else {
             self.normal_bindings.get(&candidate).cloned()
         };
@@ -287,7 +287,7 @@ impl KeyRouter {
         }
 
         let is_prefix = if is_edit {
-            has_prefix(&self.edit_bindings, &candidate)
+            has_prefix(&self.crop_bindings, &candidate)
         } else {
             has_prefix(&self.normal_bindings, &candidate)
         };
@@ -375,9 +375,13 @@ impl KeyRouter {
             Action::MovePrev(base) => Action::MovePrev(base.saturating_mul(count.max(1))),
             Action::MoveUp(base) => Action::MoveUp(base.saturating_mul(count.max(1))),
             Action::MoveDown(base) => Action::MoveDown(base.saturating_mul(count.max(1))),
-            Action::EnterEdit => {
-                self.mode = Mode::Edit;
-                Action::EnterEdit
+            Action::EnterCrop => {
+                self.mode = Mode::Crop;
+                Action::EnterCrop
+            }
+            Action::ResetCrop => {
+                self.current_aspect = AspectPreset::Free;
+                Action::ResetCrop
             }
             Action::EnterCommand => {
                 self.command_buffer.clear();
@@ -540,7 +544,18 @@ fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<Stri
     bind(&["v"], Action::ToggleGrid);
     bind(&["H"], Action::ToggleHistogram);
     bind(&["s"], Action::ToggleSidebar);
-    bind(&["e"], Action::EnterEdit);
+    bind(&["c"], Action::EnterCrop);
+    bind(&["r"], Action::RotateCw);
+    bind(&["R"], Action::RotateCcw);
+    bind(&["+"], Action::AdjustExposure(0.1));
+    bind(&["-"], Action::AdjustExposure(-0.1));
+    bind(&["b"], Action::AdjustBlackPoint(2));
+    bind(&["B"], Action::AdjustBlackPoint(-2));
+    bind(&["w"], Action::AdjustWhitePoint(-2));
+    bind(&["W"], Action::AdjustWhitePoint(2));
+    bind(&["A"], Action::AutoLevels);
+    bind(&["["], Action::AdjustStraighten(-0.5));
+    bind(&["]"], Action::AdjustStraighten(0.5));
     bind(&[":"], Action::EnterCommand);
     bind(&["?"], Action::ToggleHelp);
 
@@ -556,34 +571,37 @@ fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<Stri
     }
 
     if !localleader.is_empty() {
-        bind(&[localleader, "e"], Action::EnterEdit);
+        bind(&[localleader, "c"], Action::EnterCrop);
+        bind(&[localleader, "h"], Action::ToggleHistogramMode);
     }
 
     map
 }
 
-fn default_edit_bindings() -> BTreeMap<Vec<String>, Action> {
+fn default_crop_bindings() -> BTreeMap<Vec<String>, Action> {
     let mut map = BTreeMap::new();
     let mut bind = |keys: &[&str], action: Action| {
         map.insert(keys.iter().map(|s| (*s).to_string()).collect(), action);
     };
 
     bind(&["Escape"], Action::ExitToNormal);
+    bind(&["Enter"], Action::ExitToNormal);
+    bind(&["c"], Action::CycleAspect);
+    bind(&["f"], Action::FlipAspect);
     bind(&["r"], Action::RotateCw);
     bind(&["R"], Action::RotateCcw);
+    bind(&["]"], Action::AdjustStraighten(0.5));
+    bind(&["["], Action::AdjustStraighten(-0.5));
     bind(&["+"], Action::AdjustExposure(0.1));
     bind(&["-"], Action::AdjustExposure(-0.1));
     bind(&["b"], Action::AdjustBlackPoint(2));
     bind(&["B"], Action::AdjustBlackPoint(-2));
     bind(&["w"], Action::AdjustWhitePoint(-2));
     bind(&["W"], Action::AdjustWhitePoint(2));
-    bind(&["a"], Action::AutoLevels);
-    bind(&["H"], Action::ToggleHistogramMode);
-    bind(&["]"], Action::AdjustStraighten(0.5));
-    bind(&["["], Action::AdjustStraighten(-0.5));
-    bind(&["c"], Action::CycleAspect);
-    bind(&["f"], Action::FlipAspect);
-    bind(&["0"], Action::ResetEdits);
+    bind(&["A"], Action::AutoLevels);
+    bind(&["H"], Action::ToggleHistogram);
+    bind(&[":"], Action::EnterCommand);
+    bind(&["?"], Action::ToggleHelp);
 
     map
 }
@@ -830,10 +848,14 @@ mod tests {
 
         assert!(r.handle_key(key(",")).is_empty());
         assert_eq!(r.pending_sequence(), "<localleader>");
-        assert_eq!(r.handle_key(key("e")), vec![Action::EnterEdit]);
-        assert_eq!(r.mode(), Mode::Edit);
+        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
+        assert_eq!(r.mode(), Mode::Crop);
         assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
         assert_eq!(r.mode(), Mode::Normal);
+
+        // <localleader>h switches histogram mode directly
+        assert!(r.handle_key(key(",")).is_empty());
+        assert_eq!(r.handle_key(key("h")), vec![Action::ToggleHistogramMode]);
 
         // Custom leader and all filter chords
         let mut custom = UxConfig::default();
@@ -865,15 +887,15 @@ mod tests {
         assert_eq!(r2.handle_key(key("r")), vec![Action::Reload]);
 
         assert!(r2.handle_key(key("\\")).is_empty());
-        assert_eq!(r2.handle_key(key("e")), vec![Action::EnterEdit]);
+        assert_eq!(r2.handle_key(key("c")), vec![Action::EnterCrop]);
 
-        // Same leader and localleader still supports <localleader>e
+        // Same leader and localleader still supports <localleader>c
         let mut same = UxConfig::default();
         same.leader = ",".into();
         same.localleader = ",".into();
         let mut r3 = KeyRouter::new(&same);
         assert!(r3.handle_key(key(",")).is_empty());
-        assert_eq!(r3.handle_key(key("e")), vec![Action::EnterEdit]);
+        assert_eq!(r3.handle_key(key("c")), vec![Action::EnterCrop]);
     }
 
     #[test]
@@ -1005,24 +1027,25 @@ mod tests {
     }
 
     #[test]
-    fn edit_mode_transforms_exposure_straighten_aspect_and_reset() {
+    fn modeless_normal_edits_and_crop_mode_transforms_work() {
         let mut r = KeyRouter::new(&UxConfig::default());
-        assert_eq!(r.handle_key(key("e")), vec![Action::EnterEdit]);
-        assert_eq!(r.mode(), Mode::Edit);
 
+        // Direct tonal, rotation, and straighten keys work in Normal mode without entering a mode
         assert_eq!(r.handle_key(key("r")), vec![Action::RotateCw]);
         assert_eq!(r.handle_key(shift("R")), vec![Action::RotateCcw]);
         assert_eq!(r.handle_key(key("+")), vec![Action::AdjustExposure(0.1)]);
         assert_eq!(r.handle_key(key("-")), vec![Action::AdjustExposure(-0.1)]);
         assert_eq!(r.handle_key(key("b")), vec![Action::AdjustBlackPoint(2)]);
-        assert_eq!(r.handle_key(shift("B")), vec![Action::AdjustBlackPoint(-2)]);
-        assert_eq!(r.handle_key(key("w")), vec![Action::AdjustWhitePoint(-2)]);
-        assert_eq!(r.handle_key(shift("W")), vec![Action::AdjustWhitePoint(2)]);
-        assert_eq!(r.handle_key(key("a")), vec![Action::AutoLevels]);
         assert_eq!(
-            r.handle_key(shift("H")),
-            vec![Action::ToggleHistogramMode]
+            r.handle_key(shift("B")),
+            vec![Action::AdjustBlackPoint(-2)]
         );
+        assert_eq!(r.handle_key(key("w")), vec![Action::AdjustWhitePoint(-2)]);
+        assert_eq!(
+            r.handle_key(shift("W")),
+            vec![Action::AdjustWhitePoint(2)]
+        );
+        assert_eq!(r.handle_key(shift("A")), vec![Action::AutoLevels]);
         assert_eq!(
             r.handle_key(key("]")),
             vec![Action::AdjustStraighten(0.5)]
@@ -1031,6 +1054,13 @@ mod tests {
             r.handle_key(key("[")),
             vec![Action::AdjustStraighten(-0.5)]
         );
+        // Bare '0' does nothing so accidental taps never reset edits
+        assert!(r.handle_key(key("0")).is_empty());
+
+        // 'c' enters Crop & Straighten mode
+        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
+        assert_eq!(r.mode(), Mode::Crop);
+
         assert_eq!(
             r.handle_key(key("c")),
             vec![Action::SetAspect(AspectPreset::Original)]
@@ -1055,16 +1085,14 @@ mod tests {
             r.handle_key(key("c")),
             vec![Action::SetAspect(AspectPreset::Free)]
         );
-        assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Original)]
-        );
         assert_eq!(r.handle_key(key("f")), vec![Action::FlipAspect]);
-        assert_eq!(r.handle_key(key("0")), vec![Action::ResetEdits]);
-        assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Original)]
-        );
+        assert_eq!(r.handle_key(shift("H")), vec![Action::ToggleHistogram]);
+        assert!(r.handle_key(key("0")).is_empty());
+        assert_eq!(r.handle_key(key("Enter")), vec![Action::ExitToNormal]);
+        assert_eq!(r.mode(), Mode::Normal);
+
+        // Esc also exits Crop mode
+        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
         assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
         assert_eq!(r.mode(), Mode::Normal);
     }
@@ -1115,9 +1143,9 @@ mod tests {
         // Invalid override produces warning without crashing
         ux.keymap
             .insert("<badtoken>".to_string(), "keep".to_string());
-        // Edit mode override
-        ux.edit_keymap
-            .insert("=".to_string(), "exposure +0.2".to_string());
+        // Crop mode override
+        ux.crop_keymap
+            .insert("s".to_string(), "aspect 1:1".to_string());
 
         let mut r = KeyRouter::new(&ux);
         assert_eq!(r.warnings().len(), 1);
@@ -1150,9 +1178,12 @@ mod tests {
                 .any(|e| e.section == "Normal" && e.command == ":reject")
         );
 
-        // Edit mode override works cleanly
-        assert_eq!(r.handle_key(key("e")), vec![Action::EnterEdit]);
-        assert_eq!(r.handle_key(key("=")), vec![Action::AdjustExposure(0.2)]);
+        // Crop mode override works cleanly
+        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
+        assert_eq!(
+            r.handle_key(key("s")),
+            vec![Action::SetAspect(AspectPreset::Ratio1x1)]
+        );
         assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
     }
 

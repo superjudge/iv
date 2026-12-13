@@ -465,18 +465,21 @@ fn headless_iv_app_drives_vi_culling_edits_execute_and_flush() {
     assert_eq!(app.active_photo().unwrap().stem, "DSCF0001");
     assert!(!shoot_dir.join(MANIFEST_FILENAME).exists());
 
-    // Mark first photo Keep ('a') -> auto-advances to R0000001; go back ('h') and enter Edit ('e')
+    // Mark first photo Keep ('a') -> auto-advances to R0000001; go back ('h'), edit directly, and test Crop mode ('c')
     app.handle_key_event(key("a"));
     assert_eq!(app.active_photo().unwrap().stem, "R0000001");
     app.handle_key_event(key("x"));
     app.handle_key_event(key("h"));
     assert_eq!(app.active_photo().unwrap().stem, "DSCF0001");
 
-    app.handle_key_event(key("e"));
-    assert_eq!(app.mode(), Mode::Edit);
+    // Direct Normal-mode edits work without entering a mode
     app.handle_key_event(key("r")); // rotate 90° CW
     app.handle_key_event(key("+")); // +0.1 EV
     app.handle_key_event(key("]")); // +0.5° straighten
+
+    // Enter Crop mode ('c'), cycle aspect to Original, exit via Escape
+    app.handle_key_event(key("c"));
+    assert_eq!(app.mode(), Mode::Crop);
     app.handle_key_event(key("c")); // aspect Original
     app.handle_key_event(key("Escape"));
     assert_eq!(app.mode(), Mode::Normal);

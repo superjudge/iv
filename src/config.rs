@@ -68,8 +68,8 @@ pub struct UxConfig {
     pub localleader: String,
     #[serde(default)]
     pub keymap: BTreeMap<String, String>,
-    #[serde(default)]
-    pub edit_keymap: BTreeMap<String, String>,
+    #[serde(default, alias = "edit_keymap")]
+    pub crop_keymap: BTreeMap<String, String>,
 }
 
 impl Default for UxConfig {
@@ -79,7 +79,7 @@ impl Default for UxConfig {
             leader: default_leader(),
             localleader: default_localleader(),
             keymap: BTreeMap::new(),
-            edit_keymap: BTreeMap::new(),
+            crop_keymap: BTreeMap::new(),
         }
     }
 }
@@ -157,9 +157,9 @@ localleader = ","
 # "<leader>q" = ":quit"
 # "<C-n>" = ":next 5"
 #
-# Optional Edit-mode keymap overrides:
-# [ux.edit_keymap]
-# "=" = "exposure +0.2"
+# Optional Crop-mode keymap overrides:
+# [ux.crop_keymap]
+# "s" = "aspect 1:1"
 
 [[presets]]
 name = "social"

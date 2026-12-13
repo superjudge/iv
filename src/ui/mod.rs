@@ -33,8 +33,8 @@ use crate::shoot::{
 use self::grid::{GridState, show_grid_view};
 use self::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
 use self::overlays::{
-    APP_VERSION, HistogramOverlayAction, StatusBarAction, apply_rotate_90_step,
-    show_config_error_banner, show_edit_drawer, show_execute_toast, show_help_modal,
+    APP_VERSION, HistogramOverlayOutput, StatusBarAction, apply_rotate_90_step,
+    show_config_error_banner, show_crop_toolbar, show_execute_toast, show_help_modal,
     show_histogram_overlay, show_status_bar,
 };
 use self::sidebar::{SidebarAction, show_library_sidebar};
@@ -776,12 +776,15 @@ impl IvApp {
                 self.sidebar_open = false;
                 self.sidebar_focused = false;
             }
-            Action::EnterEdit => {
+            Action::EnterCrop => {
+                if sidebar_nav {
+                    return;
+                }
                 self.help_open = false;
                 if let Some(photo) = self.active_photo().cloned() {
                     if photo.jpeg_path.is_none() {
-                        self.exit_edit_mode();
-                        self.set_status("RAW-only photo: editing disabled (no JPEG)");
+                        self.exit_crop_mode();
+                        self.set_status("RAW-only photo: cropping disabled (no JPEG)");
                     } else {
                         self.sidebar_focused = false;
                         self.grid_view = false;
@@ -789,8 +792,8 @@ impl IvApp {
                         self.key_router.set_aspect(photo.edit.aspect);
                     }
                 } else {
-                    self.exit_edit_mode();
-                    self.set_status("No photo selected to edit");
+                    self.exit_crop_mode();
+                    self.set_status("No photo selected to crop");
                 }
             }
             Action::ExitToNormal => {
@@ -814,55 +817,99 @@ impl IvApp {
             Action::CycleFilter => {
                 self.cycle_filter();
             }
-            Action::RotateCw => self.mutate_active_edit(|edit, dims| {
-                apply_rotate_90_step(edit, 1, dims);
-            }),
-            Action::RotateCcw => self.mutate_active_edit(|edit, dims| {
-                apply_rotate_90_step(edit, 3, dims);
-            }),
-            Action::AdjustExposure(delta) => self.mutate_active_edit(|edit, _| {
-                edit.exposure_ev = round_ev(edit.exposure_ev + delta);
-            }),
-            Action::AdjustStraighten(delta) => self.mutate_active_edit(|edit, dims| {
-                edit.straighten_deg =
-                    ((edit.straighten_deg + delta) * 10.0).round().clamp(-150.0, 150.0) / 10.0;
-                let rot_a = rotated_aspect(dims, edit.rotate_90);
-                edit.crop = clamp_crop_to_rotated_bounds(edit.crop, rot_a, edit.straighten_deg);
-            }),
-            Action::AdjustBlackPoint(delta) => self.mutate_active_edit(|edit, _| {
-                let next = (i16::from(edit.black_level_u8()) + delta).clamp(0, 254) as u8;
-                edit.set_black_level_u8(next);
-            }),
-            Action::SetBlackPoint(val) => self.mutate_active_edit(|edit, _| {
-                edit.set_black_level_u8(val);
-            }),
-            Action::AdjustWhitePoint(delta) => self.mutate_active_edit(|edit, _| {
-                let next = (i16::from(edit.white_level_u8()) + delta).clamp(1, 255) as u8;
-                edit.set_white_level_u8(next);
-            }),
-            Action::SetWhitePoint(val) => self.mutate_active_edit(|edit, _| {
-                edit.set_white_level_u8(val);
-            }),
-            Action::AutoLevels => self.apply_auto_levels_to_active(),
-            Action::ResetLevels => self.mutate_active_edit(|edit, _| {
-                edit.reset_levels();
-            }),
+            Action::RotateCw => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, dims| {
+                        apply_rotate_90_step(edit, 1, dims);
+                    });
+                }
+            }
+            Action::RotateCcw => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, dims| {
+                        apply_rotate_90_step(edit, 3, dims);
+                    });
+                }
+            }
+            Action::AdjustExposure(delta) => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, _| {
+                        edit.exposure_ev = round_ev(edit.exposure_ev + delta);
+                    });
+                }
+            }
+            Action::AdjustStraighten(delta) => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, dims| {
+                        edit.straighten_deg =
+                            ((edit.straighten_deg + delta) * 10.0).round().clamp(-150.0, 150.0)
+                                / 10.0;
+                        let rot_a = rotated_aspect(dims, edit.rotate_90);
+                        edit.crop =
+                            clamp_crop_to_rotated_bounds(edit.crop, rot_a, edit.straighten_deg);
+                    });
+                }
+            }
+            Action::AdjustBlackPoint(delta) => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, _| {
+                        let next = (i16::from(edit.black_level_u8()) + delta).clamp(0, 254) as u8;
+                        edit.set_black_level_u8(next);
+                    });
+                }
+            }
+            Action::SetBlackPoint(val) => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, _| {
+                        edit.set_black_level_u8(val);
+                    });
+                }
+            }
+            Action::AdjustWhitePoint(delta) => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, _| {
+                        let next = (i16::from(edit.white_level_u8()) + delta).clamp(1, 255) as u8;
+                        edit.set_white_level_u8(next);
+                    });
+                }
+            }
+            Action::SetWhitePoint(val) => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, _| {
+                        edit.set_white_level_u8(val);
+                    });
+                }
+            }
+            Action::AutoLevels => {
+                if !sidebar_nav {
+                    self.apply_auto_levels_to_active();
+                }
+            }
+            Action::ResetLevels => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, _| {
+                        edit.reset_levels();
+                    });
+                }
+            }
             Action::SetAspect(preset) => {
-                self.key_router.set_aspect(preset);
-                self.mutate_active_edit(|edit, dims| {
-                    edit.aspect = preset;
-                    let rot_a = rotated_aspect(dims, edit.rotate_90);
-                    edit.crop = apply_aspect_preset(
-                        edit.crop,
-                        preset,
-                        edit.aspect_portrait,
-                        rot_a,
-                        edit.straighten_deg,
-                    );
-                });
+                if !sidebar_nav {
+                    self.key_router.set_aspect(preset);
+                    self.mutate_active_edit(|edit, dims| {
+                        edit.aspect = preset;
+                        let rot_a = rotated_aspect(dims, edit.rotate_90);
+                        edit.crop = apply_aspect_preset(
+                            edit.crop,
+                            preset,
+                            edit.aspect_portrait,
+                            rot_a,
+                            edit.straighten_deg,
+                        );
+                    });
+                }
             }
             Action::CycleAspect => {
-                if let Some(photo) = self.active_photo() {
+                if !sidebar_nav && let Some(photo) = self.active_photo() {
                     let next = match photo.edit.aspect {
                         AspectPreset::Free => AspectPreset::Original,
                         AspectPreset::Original => AspectPreset::Ratio4x5,
@@ -874,20 +921,32 @@ impl IvApp {
                     self.apply_action(Action::SetAspect(next));
                 }
             }
-            Action::FlipAspect => self.mutate_active_edit(|edit, dims| {
-                edit.aspect_portrait = !edit.aspect_portrait;
-                let rot_a = rotated_aspect(dims, edit.rotate_90);
-                edit.crop = apply_aspect_preset(
-                    edit.crop,
-                    edit.aspect,
-                    edit.aspect_portrait,
-                    rot_a,
-                    edit.straighten_deg,
-                );
-            }),
+            Action::FlipAspect => {
+                if !sidebar_nav {
+                    self.mutate_active_edit(|edit, dims| {
+                        edit.aspect_portrait = !edit.aspect_portrait;
+                        let rot_a = rotated_aspect(dims, edit.rotate_90);
+                        edit.crop = apply_aspect_preset(
+                            edit.crop,
+                            edit.aspect,
+                            edit.aspect_portrait,
+                            rot_a,
+                            edit.straighten_deg,
+                        );
+                    });
+                }
+            }
+            Action::ResetCrop => {
+                if !sidebar_nav {
+                    self.key_router.set_aspect(AspectPreset::Free);
+                    self.mutate_active_edit(|edit, _| edit.reset_crop());
+                }
+            }
             Action::ResetEdits => {
-                self.key_router.set_aspect(AspectPreset::Free);
-                self.mutate_active_edit(|edit, _| edit.reset());
+                if !sidebar_nav {
+                    self.key_router.set_aspect(AspectPreset::Free);
+                    self.mutate_active_edit(|edit, _| edit.reset());
+                }
             }
             Action::Execute => {
                 self.start_execute();
@@ -1018,7 +1077,7 @@ impl IvApp {
                     self.active_idx = next_active;
                     self.ensure_active_in_filter();
                     if self.active_idx.is_none() {
-                        self.exit_edit_mode();
+                        self.exit_crop_mode();
                     }
                     self.decode_generation += 1;
                     self.grid.clear();
@@ -1069,23 +1128,23 @@ impl IvApp {
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
             self.active_idx = None;
-            self.exit_edit_mode();
+            self.exit_crop_mode();
             self.sync_router_aspect();
             return;
         }
         if self.active_idx.is_none_or(|idx| !filtered.contains(&idx)) {
             self.active_idx = Some(filtered[0]);
         }
-        self.exit_edit_if_uneditable();
+        self.exit_crop_if_uneditable();
         self.sync_router_aspect();
         self.ensure_active_exif_populated();
     }
 
-    fn exit_edit_if_uneditable(&mut self) {
-        if self.key_router.mode() == Mode::Edit
+    fn exit_crop_if_uneditable(&mut self) {
+        if self.key_router.mode() == Mode::Crop
             && self.active_photo().is_none_or(|p| p.jpeg_path.is_none())
         {
-            self.exit_edit_mode();
+            self.exit_crop_mode();
         }
     }
 
@@ -1174,7 +1233,7 @@ impl IvApp {
         self.active_idx = Some(filtered[next_pos]);
         self.viewport.reset_view();
         self.scroll_grid_to_active = true;
-        self.exit_edit_if_uneditable();
+        self.exit_crop_if_uneditable();
         self.sync_router_aspect();
         self.ensure_active_exif_populated();
         self.request_decode_window();
@@ -1184,7 +1243,7 @@ impl IvApp {
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
             self.active_idx = None;
-            self.exit_edit_mode();
+            self.exit_crop_mode();
             return;
         }
         let idx = if first {
@@ -1195,7 +1254,7 @@ impl IvApp {
         self.active_idx = Some(idx);
         self.viewport.reset_view();
         self.scroll_grid_to_active = true;
-        self.exit_edit_if_uneditable();
+        self.exit_crop_if_uneditable();
         self.sync_router_aspect();
         self.ensure_active_exif_populated();
         self.request_decode_window();
@@ -1257,7 +1316,7 @@ impl IvApp {
 
         self.sync_active_shoot_counts_into_drives();
         self.recompute_pending_count();
-        self.exit_edit_if_uneditable();
+        self.exit_crop_if_uneditable();
         self.sync_router_aspect();
         self.ensure_active_exif_populated();
         self.request_decode_window();
@@ -1292,7 +1351,7 @@ impl IvApp {
             return;
         };
         if photo.jpeg_path.is_none() {
-            self.exit_edit_mode();
+            self.exit_crop_mode();
             self.set_status("RAW-only photo: editing disabled (no JPEG)");
             return;
         }
@@ -1338,7 +1397,7 @@ impl IvApp {
             return;
         };
         if photo.jpeg_path.is_none() {
-            self.exit_edit_mode();
+            self.exit_crop_mode();
             self.set_status("RAW-only photo: editing disabled (no JPEG)");
             return;
         }
@@ -1367,7 +1426,7 @@ impl IvApp {
             return;
         };
         if photo.jpeg_path.is_none() {
-            self.exit_edit_mode();
+            self.exit_crop_mode();
             self.set_status("RAW-only photo: editing disabled (no JPEG)");
             return;
         }
@@ -1380,8 +1439,8 @@ impl IvApp {
         }
     }
 
-    fn exit_edit_mode(&mut self) {
-        if self.key_router.mode() == Mode::Edit {
+    fn exit_crop_mode(&mut self) {
+        if self.key_router.mode() == Mode::Crop {
             let _ = self.key_router.handle_key(KeyEvent {
                 key: "Escape".to_string(),
                 ctrl: false,
@@ -1439,7 +1498,7 @@ impl IvApp {
                 self.active_idx = selected_idx;
                 self.sidebar_focused = false;
                 self.lazy_exif_checked.clear();
-                self.exit_edit_mode();
+                self.exit_crop_mode();
                 self.filter = Filter::All;
                 self.grid_view = false;
                 self.last_edit_at = None;
@@ -1521,7 +1580,7 @@ impl IvApp {
                         .or_else(|| (!shoot.photos.is_empty()).then_some(0));
                     self.ensure_active_in_filter();
                     if self.active_idx.is_none() {
-                        self.exit_edit_mode();
+                        self.exit_crop_mode();
                     }
                     self.decode_generation += 1;
                     self.grid.clear();
@@ -1903,6 +1962,7 @@ impl IvApp {
             self.viewport.is_zoomed(),
             self.grid_view,
             self.sidebar_open,
+            self.histogram_open,
             pending_exec,
             self.execute_in_flight,
             status_msg,
@@ -1911,14 +1971,18 @@ impl IvApp {
         match bar_action {
             StatusBarAction::None => {}
             StatusBarAction::ToggleSidebar => self.apply_action(Action::ToggleSidebar),
+            StatusBarAction::ToggleHistogram => self.apply_action(Action::ToggleHistogram),
             StatusBarAction::ToggleGrid => self.apply_action(Action::ToggleGrid),
-            StatusBarAction::ToggleEdit => {
-                self.handle_key_event(KeyEvent {
-                    key: "e".to_string(),
-                    ctrl: false,
-                    shift: false,
-                    alt: false,
-                });
+            StatusBarAction::ToggleCrop => {
+                self.sidebar_focused = false;
+                if self.key_router.mode() == Mode::Normal {
+                    self.handle_key_event(KeyEvent {
+                        key: "c".to_string(),
+                        ctrl: false,
+                        shift: false,
+                        alt: false,
+                    });
+                }
             }
             StatusBarAction::CycleFilter => self.cycle_filter(),
             StatusBarAction::Execute => self.apply_action(Action::Execute),
@@ -1952,52 +2016,69 @@ impl IvApp {
             }
         }
 
-        let active_histogram =
-            if !self.grid_view && (self.key_router.mode() == Mode::Edit || self.histogram_open) {
-                let hist_edit = if peeking_original {
-                    EditParams::default()
-                } else {
-                    self.active_photo()
-                        .map_or_else(EditParams::default, |p| p.edit)
-                };
-                self.active_histogram(&hist_edit)
-            } else {
-                None
-            };
+        let toast_visible = self.execute_in_flight
+            || self.last_execute_summary.is_some()
+            || self.last_execute_error.is_some();
 
-        // 4. Collapsible right-hand Edit drawer
-        if self.key_router.mode() == Mode::Edit
+        // 4. Floating Crop & Straighten toolbar ('c') + Interactive Histogram ('H')
+        if self.key_router.mode() == Mode::Crop
+            && !self.grid_view
+            && !peeking_original
+            && !self.help_open
             && let Some(active) = self.active_photo()
             && active.jpeg_path.is_some()
         {
             let dims = self.active_upright_dims();
-            let current_edit = active.edit;
-            let drawer = show_edit_drawer(
-                ui,
-                current_edit,
-                dims,
-                active_histogram.as_ref(),
-                self.histogram_mode,
-            );
-            self.straighten_dragging = drawer.straighten_dragging;
-            if drawer.histogram_mode_toggled {
-                self.apply_action(Action::ToggleHistogramMode);
-            }
-            if drawer.auto_levels_requested {
-                self.apply_action(Action::AutoLevels);
-            } else if let Some(updated) = drawer.updated_edit {
+            let toolbar = show_crop_toolbar(&ctx, active.edit, dims);
+            self.straighten_dragging = toolbar.straighten_dragging;
+            if let Some(updated) = toolbar.updated_edit {
                 self.set_active_edit_direct(updated);
             }
-            if drawer.close_requested {
-                self.handle_key_event(KeyEvent {
-                    key: "Escape".to_string(),
-                    ctrl: false,
-                    shift: false,
-                    alt: false,
-                });
+            if toolbar.close_requested {
+                self.exit_crop_mode();
             }
         } else {
             self.straighten_dragging = false;
+        }
+
+        if self.histogram_open && !self.grid_view && self.shoot.is_some() && !self.help_open {
+            let hist_edit = if peeking_original {
+                EditParams::default()
+            } else {
+                self.active_photo()
+                    .map_or_else(EditParams::default, |p| p.edit)
+            };
+            let active_histogram = self.active_histogram(&hist_edit);
+            let editable_edit = if peeking_original {
+                None
+            } else {
+                self.active_photo()
+                    .filter(|p| p.jpeg_path.is_some())
+                    .map(|p| p.edit)
+            };
+            let HistogramOverlayOutput {
+                updated_edit,
+                mode_toggled,
+                auto_levels_requested,
+                close_requested,
+            } = show_histogram_overlay(
+                &ctx,
+                active_histogram.as_ref(),
+                self.histogram_mode,
+                editable_edit,
+                toast_visible,
+            );
+            if mode_toggled {
+                self.apply_action(Action::ToggleHistogramMode);
+            }
+            if auto_levels_requested {
+                self.apply_action(Action::AutoLevels);
+            } else if let Some(updated) = updated_edit {
+                self.set_active_edit_direct(updated);
+            }
+            if close_requested {
+                self.histogram_open = false;
+            }
         }
 
         // 5. Central Viewport / Grid / Landing view
@@ -2089,7 +2170,7 @@ impl IvApp {
                 if let Some(clicked_idx) = grid_out.clicked_photo_idx {
                     self.sidebar_focused = false;
                     self.active_idx = Some(clicked_idx);
-                    self.exit_edit_if_uneditable();
+                    self.exit_crop_if_uneditable();
                     self.sync_router_aspect();
                     self.ensure_active_exif_populated();
                     self.request_decode_window();
@@ -2125,7 +2206,7 @@ impl IvApp {
                 } else {
                     active.edit
                 };
-                let edit_mode = self.key_router.mode() == Mode::Edit
+                let crop_mode = self.key_router.mode() == Mode::Crop
                     && active.jpeg_path.is_some()
                     && !peeking_original;
 
@@ -2136,7 +2217,7 @@ impl IvApp {
                     self.decode_generation,
                     cached_img,
                     &mut draft_edit,
-                    edit_mode,
+                    crop_mode,
                     self.straighten_dragging,
                     decode_pending_active,
                     decode_error.as_deref(),
@@ -2159,9 +2240,6 @@ impl IvApp {
         });
 
         // 6. Execute progress / summary toast
-        let toast_visible = self.execute_in_flight
-            || self.last_execute_summary.is_some()
-            || self.last_execute_error.is_some();
         if show_execute_toast(
             &ctx,
             self.execute_in_flight,
@@ -2171,29 +2249,6 @@ impl IvApp {
         ) {
             self.last_execute_summary = None;
             self.last_execute_error = None;
-        }
-
-        // 6b. Floating Normal-mode histogram HUD ('H')
-        if self.histogram_open
-            && self.key_router.mode() != Mode::Edit
-            && !self.grid_view
-            && self.shoot.is_some()
-            && !self.help_open
-        {
-            match show_histogram_overlay(
-                &ctx,
-                active_histogram.as_ref(),
-                self.histogram_mode,
-                toast_visible,
-            ) {
-                HistogramOverlayAction::None => {}
-                HistogramOverlayAction::ToggleMode => {
-                    self.apply_action(Action::ToggleHistogramMode);
-                }
-                HistogramOverlayAction::Close => {
-                    self.histogram_open = false;
-                }
-            }
         }
 
         // 7. '?' Modal Cheatsheet
@@ -2419,12 +2474,12 @@ mod tests {
         );
         assert!(!app.grid_view());
 
-        // Open help with '?', enter Edit with 'e' (closes help), exit Edit with Escape
+        // Open help with '?', enter Crop with 'c' (closes help), exit Crop with Escape
         step(&ctx, &mut app, vec![egui::Event::Text("?".to_string())]);
         assert!(app.help_open);
-        step(&ctx, &mut app, vec![egui::Event::Text("e".to_string())]);
+        step(&ctx, &mut app, vec![egui::Event::Text("c".to_string())]);
         assert!(!app.help_open);
-        assert_eq!(app.mode(), Mode::Edit);
+        assert_eq!(app.mode(), Mode::Crop);
         step(
             &ctx,
             &mut app,
@@ -2479,12 +2534,12 @@ mod tests {
 
         // Case A: 16:9 locked crop + 8° straighten on 3:2 -> rotate 90° CW ('r')
         app.handle_key_event(KeyEvent {
-            key: "e".to_string(),
+            key: "c".to_string(),
             ctrl: false,
             shift: false,
             alt: false,
         });
-        assert_eq!(app.mode(), Mode::Edit);
+        assert_eq!(app.mode(), Mode::Crop);
         app.apply_action(Action::SetAspect(AspectPreset::Ratio16x9));
         app.apply_action(Action::AdjustStraighten(8.0));
         app.handle_key_event(KeyEvent {
@@ -2570,12 +2625,12 @@ mod tests {
         );
 
         app.handle_key_event(KeyEvent {
-            key: "e".to_string(),
+            key: "c".to_string(),
             ctrl: false,
             shift: false,
             alt: false,
         });
-        assert_eq!(app.mode(), Mode::Edit);
+        assert_eq!(app.mode(), Mode::Crop);
 
         // Switch via open_target (same path as sidebar click or dropped folder) to empty shoot
         app.open_target(&shoot_b_empty);
@@ -2809,9 +2864,9 @@ mod tests {
         assert_eq!(app.active_photo().unwrap().stem, "B_RAW_ONLY");
         assert!(app.active_photo().unwrap().jpeg_path.is_none());
 
-        // Pressing 'e' or ',e' must NOT enter Edit mode
+        // Pressing 'c' or ',c' must NOT enter Crop mode
         app.handle_key_event(KeyEvent {
-            key: "e".to_string(),
+            key: "c".to_string(),
             ctrl: false,
             shift: false,
             alt: false,
@@ -2830,7 +2885,7 @@ mod tests {
             alt: false,
         });
         app.handle_key_event(KeyEvent {
-            key: "e".to_string(),
+            key: "c".to_string(),
             ctrl: false,
             shift: false,
             alt: false,
@@ -2848,7 +2903,7 @@ mod tests {
         assert!(!app.shoot().unwrap().manifest_dirty);
         assert!(!shoot_dir.join(".iv.json").exists());
 
-        // Enter Edit mode on A_JPEG, then navigate/filter onto B_RAW_ONLY -> auto-exits Edit mode
+        // Enter Crop mode on A_JPEG, then navigate/filter onto B_RAW_ONLY -> auto-exits Crop mode
         app.handle_key_event(KeyEvent {
             key: "h".to_string(),
             ctrl: false,
@@ -2857,12 +2912,12 @@ mod tests {
         });
         assert_eq!(app.active_photo().unwrap().stem, "A_JPEG");
         app.handle_key_event(KeyEvent {
-            key: "e".to_string(),
+            key: "c".to_string(),
             ctrl: false,
             shift: false,
             alt: false,
         });
-        assert_eq!(app.mode(), Mode::Edit);
+        assert_eq!(app.mode(), Mode::Crop);
 
         // Mark A_JPEG as Kept, filter Unhandled -> lands on B_RAW_ONLY -> must exit Edit mode!
         app.apply_action(Action::SetMark(Mark::Keep));
@@ -3546,8 +3601,8 @@ enabled = true
             .keymap
             .insert("<C-n>".to_string(), ":next 2".to_string());
         cfg.ux
-            .edit_keymap
-            .insert("=".to_string(), "exposure +0.2".to_string());
+            .crop_keymap
+            .insert("s".to_string(), "aspect 1:1".to_string());
 
         let mut app = IvApp::new_headless(
             Some(shoot_dir),
@@ -3603,21 +3658,21 @@ enabled = true
         run_cmd(&mut app, "exposure +0.2");
         assert!((app.active_photo().unwrap().edit.exposure_ev - 0.2).abs() < 1e-4);
 
-        // [ux.edit_keymap] override '=' adds another +0.2 EV in Edit mode
+        // [ux.crop_keymap] override 's' sets 1:1 aspect in Crop mode
         app.handle_key_event(KeyEvent {
-            key: "e".to_string(),
+            key: "c".to_string(),
             ctrl: false,
             shift: false,
             alt: false,
         });
-        assert_eq!(app.mode(), Mode::Edit);
+        assert_eq!(app.mode(), Mode::Crop);
         app.handle_key_event(KeyEvent {
-            key: "=".to_string(),
+            key: "s".to_string(),
             ctrl: false,
             shift: false,
             alt: false,
         });
-        assert!((app.active_photo().unwrap().edit.exposure_ev - 0.4).abs() < 1e-4);
+        assert_eq!(app.active_photo().unwrap().edit.aspect, AspectPreset::Ratio1x1);
     }
 
     #[test]
@@ -3684,14 +3739,8 @@ enabled = true
         );
         out_hist.textures_delta.clear();
 
-        // Enter Edit mode and test b/B, w/W, H (mode switch), a (Auto Levels)
-        app.handle_key_event(KeyEvent {
-            key: "e".to_string(),
-            ctrl: false,
-            shift: false,
-            alt: false,
-        });
-        assert_eq!(app.mode(), Mode::Edit);
+        // Directly in Normal mode (modeless!): test b/B, w/W, ,h (mode switch), A (Auto Levels), and bare 0 does not reset
+        assert_eq!(app.mode(), Mode::Normal);
 
         app.handle_key_event(KeyEvent {
             key: "b".to_string(),
@@ -3725,17 +3774,23 @@ enabled = true
 
         assert_eq!(app.histogram_mode(), HistogramMode::RgbLuma);
         app.handle_key_event(KeyEvent {
-            key: "H".to_string(),
+            key: ",".to_string(),
             ctrl: false,
-            shift: true,
+            shift: false,
+            alt: false,
+        });
+        app.handle_key_event(KeyEvent {
+            key: "h".to_string(),
+            ctrl: false,
+            shift: false,
             alt: false,
         });
         assert_eq!(app.histogram_mode(), HistogramMode::LumaOnly);
 
         app.handle_key_event(KeyEvent {
-            key: "a".to_string(),
+            key: "A".to_string(),
             ctrl: false,
-            shift: false,
+            shift: true,
             alt: false,
         });
         let after_auto = app.active_photo().unwrap().edit;
@@ -3745,6 +3800,15 @@ enabled = true
             after_auto.black_level_u8(),
             after_auto.white_level_u8()
         );
+
+        // Bare '0' does not wipe edits (only :reset clears everything)
+        app.handle_key_event(KeyEvent {
+            key: "0".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().edit, after_auto);
 
         // Hold '\' peeks original without modifying stored edit
         let saved_edit = app.active_photo().unwrap().edit;
@@ -3767,5 +3831,28 @@ enabled = true
         );
         out_peek.textures_delta.clear();
         assert_eq!(app.active_photo().unwrap().edit, saved_edit);
+
+        // ':reset' clears edits
+        app.handle_key_event(KeyEvent {
+            key: ":".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        for ch in "reset".chars() {
+            app.handle_key_event(KeyEvent {
+                key: ch.to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            });
+        }
+        app.handle_key_event(KeyEvent {
+            key: "Enter".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(app.active_photo().unwrap().edit.is_identity());
     }
 }

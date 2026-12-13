@@ -51,7 +51,8 @@ pub enum Action {
     ToggleSidebar,
     ShowSidebar,
     HideSidebar,
-    EnterEdit,
+    EnterCrop,
+    ResetCrop,
     ExitToNormal,
     EnterCommand,
     ToggleHelp,
@@ -115,7 +116,8 @@ impl Action {
             Action::ToggleSidebar => ":sidebar".to_string(),
             Action::ShowSidebar => ":sidebar show".to_string(),
             Action::HideSidebar => ":sidebar hide".to_string(),
-            Action::EnterEdit => ":edit".to_string(),
+            Action::EnterCrop => ":crop".to_string(),
+            Action::ResetCrop => ":crop reset".to_string(),
             Action::ExitToNormal => ":normal".to_string(),
             Action::EnterCommand => ":command".to_string(),
             Action::ToggleHelp => ":help".to_string(),
@@ -177,7 +179,8 @@ impl Action {
             Action::ToggleSidebar => "Toggle folder sidebar",
             Action::ShowSidebar => "Show & focus folder sidebar",
             Action::HideSidebar => "Hide folder sidebar",
-            Action::EnterEdit => "Enter Edit mode (JPEG only)",
+            Action::EnterCrop => "Enter Crop & Straighten mode (JPEG only)",
+            Action::ResetCrop => "Reset crop, aspect, and straighten",
             Action::ExitToNormal => "Exit zoom, sidebar focus, or current mode",
             Action::EnterCommand => "Enter Command mode",
             Action::ToggleHelp => "Toggle help overlay",
@@ -384,11 +387,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         takes_count: false,
     },
     CommandSpec {
-        name: "edit",
-        aliases: &["enter-edit", "enter_edit"],
-        usage: ":edit",
-        description: "Enter Edit mode (JPEG only)",
-        category: CommandCategory::View,
+        name: "crop",
+        aliases: &["edit", "enter-crop", "enter_crop", "enter-edit", "enter_edit"],
+        usage: ":crop [reset]",
+        description: "Enter Crop & Straighten mode or reset crop",
+        category: CommandCategory::Edit,
         takes_count: false,
     },
     CommandSpec {
@@ -722,9 +725,18 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
                 _ => Err("Usage: histogram [toggle|mode|rgb|luma]".to_string()),
             }
         }
+        "crop" | "enter-crop" | "enter_crop" => {
+            if rest.is_empty() {
+                Ok(Action::EnterCrop)
+            } else if rest.eq_ignore_ascii_case("reset") {
+                Ok(Action::ResetCrop)
+            } else {
+                Err("Usage: crop [reset]".to_string())
+            }
+        }
         "edit" | "enter-edit" | "enter_edit" => {
             reject_extra_args(&verb, rest)?;
-            Ok(Action::EnterEdit)
+            Ok(Action::EnterCrop)
         }
         "normal" | "exit-mode" | "escape" => {
             reject_extra_args(&verb, rest)?;
@@ -886,6 +898,7 @@ pub fn complete_command(prefix: &str) -> Vec<String> {
             }
             "rotate" => ("rotate", &["ccw", "cw"]),
             "histogram" | "hist" => ("histogram", &["luma", "mode", "rgb", "toggle"]),
+            "crop" | "enter-crop" | "enter_crop" => ("crop", &["reset"]),
             "levels" => ("levels", &["auto", "reset"]),
             "aspect" => (
                 "aspect",
@@ -944,6 +957,9 @@ mod tests {
 
         assert_eq!(parse_command("zoom"), Ok(Action::ToggleZoom));
         assert_eq!(parse_command("grid"), Ok(Action::ToggleGrid));
+        assert_eq!(parse_command("crop"), Ok(Action::EnterCrop));
+        assert_eq!(parse_command("crop reset"), Ok(Action::ResetCrop));
+        assert_eq!(parse_command("edit"), Ok(Action::EnterCrop));
         assert_eq!(parse_command("histogram"), Ok(Action::ToggleHistogram));
         assert_eq!(
             parse_command("histogram mode"),
@@ -963,7 +979,6 @@ mod tests {
         assert_eq!(parse_command("white 244"), Ok(Action::SetWhitePoint(244)));
         assert_eq!(parse_command("levels auto"), Ok(Action::AutoLevels));
         assert_eq!(parse_command("levels reset"), Ok(Action::ResetLevels));
-        assert_eq!(parse_command("edit"), Ok(Action::EnterEdit));
         assert_eq!(parse_command("normal"), Ok(Action::ExitToNormal));
         assert_eq!(parse_command("command"), Ok(Action::EnterCommand));
         assert_eq!(parse_command("help"), Ok(Action::ToggleHelp));
@@ -1037,6 +1052,7 @@ mod tests {
         assert!(parse_command("black 300").is_err());
         assert!(parse_command("white -300").is_err());
         assert!(parse_command("levels foo").is_err());
+        assert!(parse_command("crop foo").is_err());
     }
 
     #[test]
@@ -1112,7 +1128,8 @@ mod tests {
             Action::ToggleSidebar,
             Action::ShowSidebar,
             Action::HideSidebar,
-            Action::EnterEdit,
+            Action::EnterCrop,
+            Action::ResetCrop,
             Action::ExitToNormal,
             Action::EnterCommand,
             Action::ToggleHelp,

@@ -211,6 +211,14 @@ impl EditParams {
         self.white_point = 1.0;
     }
 
+    /// Resets crop, aspect preset, orientation, and straighten back to full frame.
+    pub fn reset_crop(&mut self) {
+        self.crop = CropRect::full();
+        self.aspect = AspectPreset::Free;
+        self.aspect_portrait = false;
+        self.straighten_deg = 0.0;
+    }
+
     /// Returns short human-readable tokens describing each active non-default edit.
     pub fn summary_parts(&self) -> Vec<String> {
         let mut parts = Vec::new();
@@ -492,7 +500,11 @@ pub fn clamp_crop_to_rotated_bounds(crop: CropRect, img_aspect: f32, angle_deg: 
     }
 }
 
-/// Applies `preset` (oriented by `portrait`) to `crop` and clamps directly to rotated bounds.
+/// Applies `preset` (oriented by `portrait`) relative to the full original image bounds.
+///
+/// `AspectPreset::Free` preserves `crop` as-is (simply unlocking aspect constraints), clamped
+/// to rotated bounds. Fixed presets compute the largest centered rectangle of `target_ratio`
+/// that fits inside the full rotated & straightened original image.
 pub fn apply_aspect_preset(
     crop: CropRect,
     preset: AspectPreset,
@@ -505,22 +517,23 @@ pub fn apply_aspect_preset(
         return clamp_crop_to_rotated_bounds(crop, a, angle_deg);
     };
 
-    // Preserve current crop area in aspect-corrected coordinates so switching presets
-    // does not progressively shrink the crop, then let rotated-bounds clamping enforce limits.
-    let hx0 = 0.5 * crop.w.max(MIN_CROP_EXTENT) * a;
-    let hy0 = 0.5 * crop.h.max(MIN_CROP_EXTENT);
-    let area = (hx0 * hy0).max(MIN_CROP_EXTENT * MIN_CROP_EXTENT);
+    let theta = angle_deg.to_radians();
+    let cos_t = theta.cos().abs();
+    let sin_t = theta.sin().abs();
+    let half_a = 0.5 * a;
 
-    let hy = (area / target_ratio).sqrt();
+    let max_hy_x = half_a / (target_ratio * cos_t + sin_t).max(1e-6);
+    let max_hy_y = 0.5 / (target_ratio * sin_t + cos_t).max(1e-6);
+    let hy = max_hy_x.min(max_hy_y).max(0.5 * MIN_CROP_EXTENT);
     let hx = hy * target_ratio;
 
-    let reshaped = CropRect {
-        cx: crop.cx,
-        cy: crop.cy,
-        w: (2.0 * hx) / a,
-        h: 2.0 * hy,
+    let fitted = CropRect {
+        cx: 0.5,
+        cy: 0.5,
+        w: ((2.0 * hx) / a).clamp(MIN_CROP_EXTENT, 1.0),
+        h: (2.0 * hy).clamp(MIN_CROP_EXTENT, 1.0),
     };
-    clamp_crop_to_rotated_bounds(reshaped, a, angle_deg)
+    clamp_crop_to_rotated_bounds(fitted, a, angle_deg)
 }
 
 /// Converts an IEC 61966-2-1 sRGB component in `[0, 1]` to linear light.
@@ -1004,5 +1017,37 @@ mod tests {
         let mut white_only = EditParams::default();
         white_only.set_white_level_u8(240);
         assert_eq!(white_only.format_summary(), "W 240");
+    }
+
+    #[test]
+    fn switching_aspect_presets_always_fits_original_image_and_free_unlocks() {
+        let img_aspect = 1.5; // 3:2
+        let orig = apply_aspect_preset(CropRect::full(), AspectPreset::Original, false, img_aspect, 0.0);
+        assert!((orig.w - 1.0).abs() < 1e-5 && (orig.h - 1.0).abs() < 1e-5);
+
+        let r4x5 = apply_aspect_preset(orig, AspectPreset::Ratio4x5, true, img_aspect, 0.0);
+        assert!((r4x5.h - 1.0).abs() < 1e-5);
+        assert!(((r4x5.w * img_aspect) / r4x5.h - 0.8).abs() < 1e-5);
+
+        // Switching to 16:9 fills full width of original image (never shrinks from 4:5!)
+        let r16x9 = apply_aspect_preset(r4x5, AspectPreset::Ratio16x9, false, img_aspect, 0.0);
+        assert!((r16x9.w - 1.0).abs() < 1e-5);
+        assert!(((r16x9.w * img_aspect) / r16x9.h - 16.0 / 9.0).abs() < 1e-5);
+
+        // Cycling back to Original restores full 1.0 x 1.0 frame
+        let back_orig = apply_aspect_preset(r16x9, AspectPreset::Original, false, img_aspect, 0.0);
+        assert!((back_orig.w - 1.0).abs() < 1e-5 && (back_orig.h - 1.0).abs() < 1e-5);
+
+        // Free simply unlocks the current crop box without resizing it
+        let custom = CropRect {
+            cx: 0.4,
+            cy: 0.6,
+            w: 0.5,
+            h: 0.5,
+        };
+        assert_eq!(
+            apply_aspect_preset(custom, AspectPreset::Free, false, img_aspect, 0.0),
+            custom
+        );
     }
 }

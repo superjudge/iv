@@ -9,8 +9,7 @@ use egui::{
 
 use crate::histogram::{HistogramData, HistogramMode};
 use crate::model::{
-    AspectPreset, CropRect, EditParams, ExifSummary, Mark, apply_aspect_preset,
-    clamp_crop_to_rotated_bounds,
+    AspectPreset, EditParams, ExifSummary, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
 };
 use crate::shoot::PhotoItem;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
@@ -24,29 +23,29 @@ pub const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub enum StatusBarAction {
     None,
     ToggleSidebar,
+    ToggleHistogram,
     ToggleGrid,
-    ToggleEdit,
+    ToggleCrop,
     CycleFilter,
     Execute,
     ToggleHelp,
 }
 
-/// Output from the collapsible Edit drawer panel.
+/// Output from the floating interactive histogram HUD (`H`).
 #[derive(Debug, Clone, Default)]
-pub struct EditDrawerOutput {
+pub struct HistogramOverlayOutput {
+    pub updated_edit: Option<EditParams>,
+    pub mode_toggled: bool,
+    pub auto_levels_requested: bool,
+    pub close_requested: bool,
+}
+
+/// Output from the floating Crop & Straighten toolbar (`c`).
+#[derive(Debug, Clone, Default)]
+pub struct CropToolbarOutput {
     pub updated_edit: Option<EditParams>,
     pub straighten_dragging: bool,
     pub close_requested: bool,
-    pub auto_levels_requested: bool,
-    pub histogram_mode_toggled: bool,
-}
-
-/// Actions triggered by controls in the Normal-mode floating histogram overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HistogramOverlayAction {
-    None,
-    ToggleMode,
-    Close,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -370,14 +369,17 @@ fn draw_histogram_widget(
     res
 }
 
-/// Renders the toggleable floating histogram HUD (`H`) in Normal mode.
+/// Renders the toggleable floating histogram HUD (`H`) with interactive black/white point handles.
 pub fn show_histogram_overlay(
     ctx: &egui::Context,
     hist: Option<&HistogramData>,
     mode: HistogramMode,
+    editable_edit: Option<EditParams>,
     offset_below_toast: bool,
-) -> HistogramOverlayAction {
-    let mut action = HistogramOverlayAction::None;
+) -> HistogramOverlayOutput {
+    let mut out = HistogramOverlayOutput::default();
+    let mut draft_opt = editable_edit;
+    let mut levels_changed = false;
     let y_offset = if offset_below_toast { 112.0 } else { 16.0 };
 
     Area::new(Id::new("histogram_overlay"))
@@ -385,54 +387,85 @@ pub fn show_histogram_overlay(
         .order(Order::Foreground)
         .show(ctx, |ui| {
             Frame::window(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(18, 22, 28, 232))
+                .fill(Color32::from_rgba_unmultiplied(18, 22, 28, 236))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(56, 72, 96)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
-                    ui.set_width(232.0);
+                    ui.set_width(248.0);
                     let wres = draw_histogram_widget(
                         ui,
-                        Id::new("normal_histogram_widget"),
+                        Id::new("floating_histogram_widget"),
                         hist,
                         mode,
-                        None,
+                        draft_opt.as_mut(),
                         true,
                     );
                     if wres.close_requested {
-                        action = HistogramOverlayAction::Close;
-                    } else if wres.mode_toggled {
-                        action = HistogramOverlayAction::ToggleMode;
+                        out.close_requested = true;
+                    }
+                    if wres.mode_toggled {
+                        out.mode_toggled = true;
+                    }
+                    if wres.levels_changed {
+                        levels_changed = true;
+                    }
+
+                    if let Some(draft) = draft_opt.as_mut() {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            let b_val = draft.black_level_u8();
+                            let w_val = draft.white_level_u8();
+                            ui.label(
+                                RichText::new(format!("B {b_val:>3}"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(if b_val > 0 {
+                                        Color32::from_rgb(251, 191, 36)
+                                    } else {
+                                        Color32::from_gray(190)
+                                    }),
+                            )
+                            .on_hover_text("Black point (b raise / B lower)");
+                            ui.label(
+                                RichText::new(format!("W {w_val:>3}"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(if w_val < 255 {
+                                        Color32::from_rgb(251, 191, 36)
+                                    } else {
+                                        Color32::from_gray(190)
+                                    }),
+                            )
+                            .on_hover_text("White point (w lower / W raise)");
+
+                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("Auto (A)")
+                                    .on_hover_text("Auto-set black & white points from histogram (A)")
+                                    .clicked()
+                                {
+                                    out.auto_levels_requested = true;
+                                }
+                                if draft.has_levels_edit()
+                                    && ui
+                                        .small_button("↺")
+                                        .on_hover_text("Reset levels (:levels reset)")
+                                        .clicked()
+                                {
+                                    draft.reset_levels();
+                                    levels_changed = true;
+                                }
+                            });
+                        });
                     }
                 });
         });
 
-    action
-}
-
-fn section_header_with_reset(
-    ui: &mut egui::Ui,
-    title: &str,
-    modified: bool,
-    reset_tip: &str,
-) -> bool {
-    let mut reset_clicked = false;
-    ui.horizontal(|ui| {
-        let color = if modified {
-            Color32::from_rgb(251, 191, 36)
-        } else {
-            ui.visuals().text_color()
-        };
-        ui.label(RichText::new(title).strong().size(12.0).color(color));
-        if modified {
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("↺").on_hover_text(reset_tip).clicked() {
-                    reset_clicked = true;
-                }
-            });
-        }
-    });
-    reset_clicked
+    if levels_changed {
+        out.updated_edit = draft_opt;
+    }
+    out
 }
 
 /// Formats a concise single-line EXIF summary (including capture date/time) for the status bar.
@@ -668,251 +701,119 @@ pub fn apply_rotate_90_step(edit: &mut EditParams, delta_steps: u8, upright_dims
     );
 }
 
-/// Renders the collapsible right-hand `Edit` drawer (histogram + levels, rotation, straighten, crop aspect, exposure, reset).
-pub fn show_edit_drawer(
-    ui: &mut egui::Ui,
+/// Renders the floating top Crop & Straighten toolbar (`c`).
+pub fn show_crop_toolbar(
+    ctx: &egui::Context,
     current_edit: EditParams,
     upright_dims: (u32, u32),
-    histogram: Option<&HistogramData>,
-    histogram_mode: HistogramMode,
-) -> EditDrawerOutput {
-    let mut out = EditDrawerOutput::default();
+) -> CropToolbarOutput {
+    let mut out = CropToolbarOutput::default();
     let mut draft = current_edit;
     let mut changed = false;
 
-    Panel::right("edit_drawer")
-        .resizable(false)
-        .default_size(264.0)
-        .show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("EDIT")
-                        .strong()
-                        .size(12.0)
-                        .color(Color32::from_rgb(251, 191, 36)),
-                );
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button("Done (Esc)")
-                        .on_hover_text("Exit Edit mode")
-                        .clicked()
-                    {
-                        out.close_requested = true;
-                    }
-                });
-            });
-            ui.separator();
-
-            let hres = draw_histogram_widget(
-                ui,
-                Id::new("edit_histogram_widget"),
-                histogram,
-                histogram_mode,
-                Some(&mut draft),
-                false,
-            );
-            if hres.levels_changed {
-                changed = true;
-            }
-            if hres.mode_toggled {
-                out.histogram_mode_toggled = true;
-            }
-
-            if section_header_with_reset(
-                ui,
-                "Levels (b/B · w/W)",
-                draft.has_levels_edit(),
-                "Reset levels (:levels reset)",
-            ) {
-                draft.reset_levels();
-                changed = true;
-            }
-            ui.horizontal(|ui| {
-                let b_val = draft.black_level_u8();
-                let w_val = draft.white_level_u8();
-                ui.label(
-                    RichText::new(format!("B {b_val:>3}"))
-                        .monospace()
-                        .size(11.5)
-                        .color(if b_val > 0 {
-                            Color32::from_rgb(251, 191, 36)
-                        } else {
-                            Color32::from_gray(190)
-                        }),
-                )
-                .on_hover_text("Black point (b raise / B lower)");
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!("W {w_val:>3}"))
-                        .monospace()
-                        .size(11.5)
-                        .color(if w_val < 255 {
-                            Color32::from_rgb(251, 191, 36)
-                        } else {
-                            Color32::from_gray(190)
-                        }),
-                )
-                .on_hover_text("White point (w lower / W raise)");
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button("Auto (a)")
-                        .on_hover_text("Auto-set black & white points from histogram (a)")
-                        .clicked()
-                    {
-                        out.auto_levels_requested = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.separator();
-
-            if section_header_with_reset(
-                ui,
-                "Rotate",
-                !draft.rotate_90.is_multiple_of(4),
-                "Reset rotation",
-            ) {
-                draft.rotate_90 = 0;
-                let rot_aspect = rotated_aspect(upright_dims, draft.rotate_90);
-                draft.crop = apply_aspect_preset(
-                    draft.crop,
-                    draft.aspect,
-                    draft.aspect_portrait,
-                    rot_aspect,
-                    draft.straighten_deg,
-                );
-                changed = true;
-            }
-            ui.horizontal(|ui| {
-                if ui.button("↺ -90° (R)").clicked() {
-                    apply_rotate_90_step(&mut draft, 3, upright_dims);
-                    changed = true;
-                }
-                if ui.button("↻ +90° (r)").clicked() {
-                    apply_rotate_90_step(&mut draft, 1, upright_dims);
-                    changed = true;
-                }
-            });
-            ui.add_space(8.0);
-
-            if section_header_with_reset(
-                ui,
-                "Straighten ([ / ])",
-                draft.straighten_deg.abs() >= 0.05,
-                "Reset straighten",
-            ) {
-                draft.straighten_deg = 0.0;
-                draft.crop = clamp_crop_to_rotated_bounds(
-                    draft.crop,
-                    rotated_aspect(upright_dims, draft.rotate_90),
-                    0.0,
-                );
-                changed = true;
-            }
-            let straight_resp = ui.add(
-                Slider::new(&mut draft.straighten_deg, -15.0..=15.0)
-                    .step_by(0.1)
-                    .fixed_decimals(1)
-                    .suffix("°"),
-            );
-            out.straighten_dragging = straight_resp.dragged();
-            if straight_resp.changed() {
-                draft.crop = clamp_crop_to_rotated_bounds(
-                    draft.crop,
-                    rotated_aspect(upright_dims, draft.rotate_90),
-                    draft.straighten_deg,
-                );
-                changed = true;
-            }
-            ui.add_space(8.0);
-
-            let crop_modified =
-                !draft.is_full_crop() || draft.aspect != AspectPreset::Free || draft.aspect_portrait;
-            if section_header_with_reset(ui, "Aspect Ratio (c / f)", crop_modified, "Reset crop") {
-                draft.aspect = AspectPreset::Free;
-                draft.aspect_portrait = false;
-                draft.crop = clamp_crop_to_rotated_bounds(
-                    CropRect::full(),
-                    rotated_aspect(upright_dims, draft.rotate_90),
-                    draft.straighten_deg,
-                );
-                changed = true;
-            }
-            let presets = [
-                (AspectPreset::Free, "Free"),
-                (AspectPreset::Original, "Orig"),
-                (AspectPreset::Ratio4x5, "4:5"),
-                (AspectPreset::Ratio1x1, "1:1"),
-                (AspectPreset::Ratio3x2, "3:2"),
-                (AspectPreset::Ratio16x9, "16:9"),
-            ];
-            ui.horizontal_wrapped(|ui| {
-                for (preset, label) in presets {
-                    let selected = draft.aspect == preset;
-                    if ui.selectable_label(selected, label).clicked() {
-                        draft.aspect = preset;
-                        draft.crop = apply_aspect_preset(
-                            draft.crop,
-                            preset,
-                            draft.aspect_portrait,
-                            rotated_aspect(upright_dims, draft.rotate_90),
-                            draft.straighten_deg,
+    Area::new(Id::new("crop_toolbar"))
+        .anchor(Align2::CENTER_TOP, vec2(0.0, 12.0))
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            Frame::window(ui.style())
+                .fill(Color32::from_rgba_unmultiplied(18, 22, 28, 236))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 72, 96)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("CROP")
+                                .strong()
+                                .size(11.5)
+                                .color(Color32::from_rgb(251, 191, 36)),
                         );
-                        changed = true;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                let orient_label = if draft.aspect_portrait {
-                    "Orientation: Portrait (f)"
-                } else {
-                    "Orientation: Landscape (f)"
-                };
-                if ui.button(orient_label).clicked() {
-                    draft.aspect_portrait = !draft.aspect_portrait;
-                    draft.crop = apply_aspect_preset(
-                        draft.crop,
-                        draft.aspect,
-                        draft.aspect_portrait,
-                        rotated_aspect(upright_dims, draft.rotate_90),
-                        draft.straighten_deg,
-                    );
-                    changed = true;
-                }
-            });
-            ui.add_space(8.0);
+                        ui.separator();
 
-            if section_header_with_reset(
-                ui,
-                "Exposure (+ / -)",
-                draft.exposure_ev.abs() >= 1e-3,
-                "Reset exposure",
-            ) {
-                draft.exposure_ev = 0.0;
-                changed = true;
-            }
-            let exp_resp = ui.add(
-                Slider::new(&mut draft.exposure_ev, -2.0..=2.0)
-                    .step_by(0.05)
-                    .fixed_decimals(2)
-                    .suffix(" EV"),
-            );
-            if exp_resp.changed() {
-                changed = true;
-            }
-            ui.add_space(12.0);
-            ui.separator();
+                        let presets = [
+                            (AspectPreset::Free, "Free"),
+                            (AspectPreset::Original, "Orig"),
+                            (AspectPreset::Ratio4x5, "4:5"),
+                            (AspectPreset::Ratio1x1, "1:1"),
+                            (AspectPreset::Ratio3x2, "3:2"),
+                            (AspectPreset::Ratio16x9, "16:9"),
+                        ];
+                        for (preset, label) in presets {
+                            let selected = draft.aspect == preset;
+                            if ui.selectable_label(selected, label).clicked() {
+                                draft.aspect = preset;
+                                draft.crop = apply_aspect_preset(
+                                    draft.crop,
+                                    preset,
+                                    draft.aspect_portrait,
+                                    rotated_aspect(upright_dims, draft.rotate_90),
+                                    draft.straighten_deg,
+                                );
+                                changed = true;
+                            }
+                        }
 
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!draft.is_identity(), Button::new("Reset All (0)"))
-                    .clicked()
-                {
-                    draft.reset();
-                    changed = true;
-                }
-            });
+                        let orient_label = if draft.aspect_portrait {
+                            "Portrait (f)"
+                        } else {
+                            "Landscape (f)"
+                        };
+                        if ui
+                            .small_button(orient_label)
+                            .on_hover_text("Flip aspect orientation (f)")
+                            .clicked()
+                        {
+                            draft.aspect_portrait = !draft.aspect_portrait;
+                            draft.crop = apply_aspect_preset(
+                                draft.crop,
+                                draft.aspect,
+                                draft.aspect_portrait,
+                                rotated_aspect(upright_dims, draft.rotate_90),
+                                draft.straighten_deg,
+                            );
+                            changed = true;
+                        }
+
+                        ui.separator();
+                        ui.label(RichText::new("Straighten").size(11.5));
+                        let straight_resp = ui.add(
+                            Slider::new(&mut draft.straighten_deg, -15.0..=15.0)
+                                .step_by(0.1)
+                                .fixed_decimals(1)
+                                .suffix("°"),
+                        );
+                        out.straighten_dragging = straight_resp.dragged();
+                        if straight_resp.changed() {
+                            draft.crop = clamp_crop_to_rotated_bounds(
+                                draft.crop,
+                                rotated_aspect(upright_dims, draft.rotate_90),
+                                draft.straighten_deg,
+                            );
+                            changed = true;
+                        }
+
+                        let crop_modified = !draft.is_full_crop()
+                            || draft.straighten_deg.abs() >= 0.05
+                            || draft.aspect != AspectPreset::Free
+                            || draft.aspect_portrait;
+                        if ui
+                            .add_enabled(crop_modified, Button::new("Reset Crop").small())
+                            .on_hover_text("Reset crop, aspect, and straighten (:crop reset)")
+                            .clicked()
+                        {
+                            draft.reset_crop();
+                            changed = true;
+                        }
+
+                        if ui
+                            .small_button("Done (Esc)")
+                            .on_hover_text("Exit Crop mode (Enter / Esc)")
+                            .clicked()
+                        {
+                            out.close_requested = true;
+                        }
+                    });
+                });
         });
 
     if changed {
@@ -936,6 +837,7 @@ pub fn show_status_bar(
     zoomed: bool,
     grid_view: bool,
     sidebar_open: bool,
+    histogram_open: bool,
     pending_execute_count: usize,
     execute_in_flight: bool,
     status_message: Option<&str>,
@@ -1009,7 +911,7 @@ pub fn show_status_bar(
 
                     let (mode_label, mode_bg) = match mode {
                         Mode::Normal => ("NORMAL", Color32::from_rgb(37, 99, 235)),
-                        Mode::Edit => ("EDIT", Color32::from_rgb(217, 119, 6)),
+                        Mode::Crop => ("CROP", Color32::from_rgb(217, 119, 6)),
                         Mode::Command => ("CMD", Color32::from_rgb(109, 40, 217)),
                     };
                     Frame::NONE
@@ -1130,33 +1032,28 @@ pub fn show_status_bar(
                             };
                             let tip_parts = photo.edit.summary_parts();
                             let tip = if tip_parts.is_empty() {
-                                "Edited · Hold \\ to compare original".to_string()
+                                "Edited · Hold \\ to compare original · :reset to clear".to_string()
                             } else {
                                 format!(
-                                    "Edits: {}\nHold \\ to compare original",
+                                    "Edits: {}\nHold \\ to compare original · :reset to clear",
                                     tip_parts.join(" · ")
                                 )
                             };
-                            let can_click_edit = photo.jpeg_path.is_some() && mode != Mode::Edit;
-                            let chip = Button::new(
-                                RichText::new(&chip_text)
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(Color32::from_rgb(253, 230, 138)),
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(120, 53, 15, 190))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(217, 119, 6)))
-                            .corner_radius(CornerRadius::same(4))
-                            .small();
-                            let resp = ui.add_enabled(can_click_edit, chip);
-                            let hovered = if can_click_edit {
-                                resp.on_hover_text(format!("{tip} · Click to edit"))
-                            } else {
-                                resp.on_disabled_hover_text(tip)
-                            };
-                            if can_click_edit && hovered.clicked() {
-                                left_action = Some(StatusBarAction::ToggleEdit);
-                            }
+                            Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(120, 53, 15, 190))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(217, 119, 6)))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&chip_text)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(253, 230, 138)),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(tip);
                         }
 
                         if zoomed {
@@ -1254,20 +1151,37 @@ pub fn show_status_bar(
                         right_action = Some(StatusBarAction::Execute);
                     }
 
-                    if mode != Mode::Edit
+                    if mode != Mode::Crop
                         && let Some(photo) = active_photo
                     {
-                        let can_edit = photo.jpeg_path.is_some();
-                        let edit_resp = ui
+                        let can_crop = photo.jpeg_path.is_some();
+                        let crop_resp = ui
                             .add_enabled(
-                                can_edit,
-                                Button::new(RichText::new("Edit").size(11.0)).small(),
+                                can_crop,
+                                Button::new(RichText::new("Crop").size(11.0)).small(),
                             )
-                            .on_hover_text("Enter Edit mode (e / ,e)")
-                            .on_disabled_hover_text("RAW-only photo: editing disabled");
-                        if can_edit && edit_resp.clicked() {
-                            right_action = Some(StatusBarAction::ToggleEdit);
+                            .on_hover_text("Enter Crop & Straighten mode (c)")
+                            .on_disabled_hover_text("RAW-only photo: cropping disabled");
+                        if can_crop && crop_resp.clicked() {
+                            right_action = Some(StatusBarAction::ToggleCrop);
                         }
+                    }
+
+                    let (hist_fill, hist_fg) = if histogram_open {
+                        (Color32::from_rgb(30, 58, 95), Color32::WHITE)
+                    } else {
+                        (Color32::from_rgb(38, 44, 54), Color32::from_gray(210))
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Hist").size(11.0).color(hist_fg))
+                                .fill(hist_fill)
+                                .small(),
+                        )
+                        .on_hover_text("Toggle histogram & levels (H)")
+                        .clicked()
+                    {
+                        right_action = Some(StatusBarAction::ToggleHistogram);
                     }
 
                     if ui
@@ -1375,7 +1289,16 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                                     .color(Color32::from_rgb(251, 191, 36)),
                             );
                             ui.label("");
-                            ui.label("Resize or move crop frame (Edit mode)");
+                            ui.label("Resize or move crop frame (Crop mode)");
+                            ui.end_row();
+
+                            ui.label(
+                                RichText::new("Drag Histogram Triangles")
+                                    .monospace()
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                            ui.label("");
+                            ui.label("Adjust black & white points (when histogram open)");
                             ui.end_row();
 
                             ui.label(
@@ -1583,6 +1506,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    false,
                     0,
                     false,
                     None,
@@ -1653,6 +1577,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                         0,
                         false,
                         None,
@@ -1679,5 +1604,40 @@ mod tests {
             peek_texts.iter().any(|t| t == "ORIGINAL"),
             "expected ORIGINAL badge while peeking before/after, got: {peek_texts:?}"
         );
+    }
+
+    #[test]
+    fn crop_toolbar_and_interactive_histogram_overlay_render_cleanly() {
+        let ctx = egui::Context::default();
+        let hist = HistogramData::default();
+        let edit = EditParams::default();
+        let mut out = egui::FullOutput::default();
+        for _ in 0..4 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            out = ctx.run_ui(raw, |ui| {
+                let _ = show_crop_toolbar(ui.ctx(), edit, (3000, 2000));
+                let _ = show_histogram_overlay(
+                    ui.ctx(),
+                    Some(&hist),
+                    HistogramMode::RgbLuma,
+                    Some(edit),
+                    false,
+                );
+            });
+            out.textures_delta.clear();
+        }
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "CROP"));
+        assert!(texts.iter().any(|t| t.contains("Histogram")));
+        assert!(texts.iter().any(|t| t.contains("Auto (A)")));
     }
 }
