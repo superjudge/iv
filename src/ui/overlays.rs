@@ -225,6 +225,29 @@ pub fn show_execute_toast(
     dismiss
 }
 
+fn rotated_aspect(upright_dims: (u32, u32), rotate_90: u8) -> f32 {
+    let (w, h) = if rotate_90 % 2 == 1 {
+        (upright_dims.1, upright_dims.0)
+    } else {
+        upright_dims
+    };
+    (w.max(1) as f32) / (h.max(1) as f32)
+}
+
+/// Rotates `edit` by `delta_steps` (mod 4) clockwise 90° steps and clamps/re-applies `crop`
+/// against the new rotated dimensions and active `AspectPreset`.
+pub fn apply_rotate_90_step(edit: &mut EditParams, delta_steps: u8, upright_dims: (u32, u32)) {
+    edit.rotate_90 = (edit.rotate_90 + delta_steps) % 4;
+    let rot_aspect = rotated_aspect(upright_dims, edit.rotate_90);
+    edit.crop = apply_aspect_preset(
+        edit.crop,
+        edit.aspect,
+        edit.aspect_portrait,
+        rot_aspect,
+        edit.straighten_deg,
+    );
+}
+
 /// Renders the collapsible right-hand `Edit` drawer (rotation, straighten, crop aspect, exposure, reset).
 pub fn show_edit_drawer(
     ui: &mut egui::Ui,
@@ -234,15 +257,6 @@ pub fn show_edit_drawer(
     let mut out = EditDrawerOutput::default();
     let mut draft = current_edit;
     let mut changed = false;
-
-    let rot_aspect = {
-        let (w, h) = if draft.rotate_90 % 2 == 1 {
-            (upright_dims.1, upright_dims.0)
-        } else {
-            upright_dims
-        };
-        (w.max(1) as f32) / (h.max(1) as f32)
-    };
 
     Panel::right("edit_drawer")
         .resizable(false)
@@ -271,11 +285,11 @@ pub fn show_edit_drawer(
             ui.label(RichText::new("Rotate").strong().size(12.0));
             ui.horizontal(|ui| {
                 if ui.button("↺ -90° (R)").clicked() {
-                    draft.rotate_90 = (draft.rotate_90 + 3) % 4;
+                    apply_rotate_90_step(&mut draft, 3, upright_dims);
                     changed = true;
                 }
                 if ui.button("↻ +90° (r)").clicked() {
-                    draft.rotate_90 = (draft.rotate_90 + 1) % 4;
+                    apply_rotate_90_step(&mut draft, 1, upright_dims);
                     changed = true;
                 }
             });
@@ -290,17 +304,9 @@ pub fn show_edit_drawer(
             );
             out.straighten_dragging = straight_resp.dragged();
             if straight_resp.changed() {
-                let next_rot_aspect = {
-                    let (w, h) = if draft.rotate_90 % 2 == 1 {
-                        (upright_dims.1, upright_dims.0)
-                    } else {
-                        upright_dims
-                    };
-                    (w.max(1) as f32) / (h.max(1) as f32)
-                };
                 draft.crop = clamp_crop_to_rotated_bounds(
                     draft.crop,
-                    next_rot_aspect,
+                    rotated_aspect(upright_dims, draft.rotate_90),
                     draft.straighten_deg,
                 );
                 changed = true;
@@ -325,7 +331,7 @@ pub fn show_edit_drawer(
                             draft.crop,
                             preset,
                             draft.aspect_portrait,
-                            rot_aspect,
+                            rotated_aspect(upright_dims, draft.rotate_90),
                             draft.straighten_deg,
                         );
                         changed = true;
@@ -344,7 +350,7 @@ pub fn show_edit_drawer(
                         draft.crop,
                         draft.aspect,
                         draft.aspect_portrait,
-                        rot_aspect,
+                        rotated_aspect(upright_dims, draft.rotate_90),
                         draft.straighten_deg,
                     );
                     changed = true;
@@ -803,5 +809,29 @@ mod tests {
             "RICOH GR IV Monochrome · ISO 800"
         );
         assert_eq!(format_exif_line(&ExifSummary::default()), "");
+    }
+
+    #[test]
+    fn apply_rotate_90_step_updates_crop_for_new_orientation_and_bounds() {
+        use crate::model::{CropRect, NormalizedTransform};
+
+        let dims = (3000, 2000);
+        let mut edit = EditParams {
+            straighten_deg: 6.0,
+            aspect: AspectPreset::Ratio16x9,
+            crop: apply_aspect_preset(CropRect::full(), AspectPreset::Ratio16x9, false, 1.5, 6.0),
+            ..Default::default()
+        };
+        apply_rotate_90_step(&mut edit, 1, dims);
+        assert_eq!(edit.rotate_90, 1);
+        let ratio = (edit.crop.w * (2000.0 / 3000.0)) / edit.crop.h;
+        assert!((ratio - 16.0 / 9.0).abs() < 1e-4, "got {ratio}");
+
+        let tf = NormalizedTransform::from_edit(dims.0, dims.1, &edit);
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let [su, sv] = tf.output_uv_to_source_uv(u, v);
+            assert!((-1e-4..=1.0 + 1e-4).contains(&su));
+            assert!((-1e-4..=1.0 + 1e-4).contains(&sv));
+        }
     }
 }

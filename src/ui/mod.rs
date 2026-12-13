@@ -22,8 +22,8 @@ use crate::shoot::{PhotoItem, Shoot, open_shoot, reconcile_shoot_in_place};
 use self::grid::{GridState, show_grid_view};
 use self::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
 use self::overlays::{
-    StatusBarAction, show_config_error_banner, show_edit_drawer, show_execute_toast,
-    show_help_modal, show_status_bar,
+    StatusBarAction, apply_rotate_90_step, show_config_error_banner, show_edit_drawer,
+    show_execute_toast, show_help_modal, show_status_bar,
 };
 use self::sidebar::{SidebarAction, show_library_sidebar};
 use self::viewport::{ViewportState, show_photo_viewport};
@@ -495,12 +495,7 @@ impl IvApp {
                     self.viewport.reset_view();
                     self.key_router.set_aspect(photo.edit.aspect);
                 } else {
-                    let _ = self.key_router.handle_key(KeyEvent {
-                        key: "Escape".to_string(),
-                        ctrl: false,
-                        shift: false,
-                        alt: false,
-                    });
+                    self.exit_edit_mode();
                     self.set_status("No photo selected to edit");
                 }
             }
@@ -520,11 +515,11 @@ impl IvApp {
             Action::SetFilter(f) => {
                 self.set_filter(f);
             }
-            Action::RotateCw => self.mutate_active_edit(|edit, _| {
-                edit.rotate_90 = (edit.rotate_90 + 1) % 4;
+            Action::RotateCw => self.mutate_active_edit(|edit, dims| {
+                apply_rotate_90_step(edit, 1, dims);
             }),
-            Action::RotateCcw => self.mutate_active_edit(|edit, _| {
-                edit.rotate_90 = (edit.rotate_90 + 3) % 4;
+            Action::RotateCcw => self.mutate_active_edit(|edit, dims| {
+                apply_rotate_90_step(edit, 3, dims);
             }),
             Action::AdjustExposure(delta) => self.mutate_active_edit(|edit, _| {
                 edit.exposure_ev = round_ev(edit.exposure_ev + delta);
@@ -653,6 +648,9 @@ impl IvApp {
                     self.shoot = Some(updated_shoot);
                     self.active_idx = next_active;
                     self.ensure_active_in_filter();
+                    if self.active_idx.is_none() {
+                        self.exit_edit_mode();
+                    }
                     self.decode_generation += 1;
                     self.grid.clear();
                     self.sync_active_shoot_counts_into_drives();
@@ -891,6 +889,18 @@ impl IvApp {
         }
     }
 
+    fn exit_edit_mode(&mut self) {
+        if self.key_router.mode() == Mode::Edit {
+            let _ = self.key_router.handle_key(KeyEvent {
+                key: "Escape".to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            });
+        }
+        self.straighten_dragging = false;
+    }
+
     fn open_target(&mut self, target: &Path) {
         if self.execute_in_flight {
             self.set_status("Execute in progress; wait for completion before switching shoots");
@@ -928,6 +938,7 @@ impl IvApp {
 
                 self.shoot = Some(shoot);
                 self.active_idx = selected_idx;
+                self.exit_edit_mode();
                 self.filter = Filter::All;
                 self.grid_view = false;
                 self.last_edit_at = None;
@@ -960,6 +971,9 @@ impl IvApp {
                         .and_then(|k| shoot.photos.iter().position(|p| p.key == k))
                         .or_else(|| (!shoot.photos.is_empty()).then_some(0));
                     self.ensure_active_in_filter();
+                    if self.active_idx.is_none() {
+                        self.exit_edit_mode();
+                    }
                     self.decode_generation += 1;
                     self.grid.clear();
                     self.sync_active_shoot_counts_into_drives();
@@ -1658,5 +1672,156 @@ mod tests {
         std::thread::sleep(Duration::from_millis(320));
         step(&ctx, &mut app, Vec::new());
         assert!(shoot_dir.join(".iv.json").is_file());
+    }
+
+    #[test]
+    fn rotate_90_in_edit_mode_reapplies_aspect_and_clamps_crop_to_rotated_bounds() {
+        use crate::model::{CropRect, NormalizedTransform};
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let mut buf = Vec::new();
+        let enc = Encoder::new(&mut buf, 90);
+        enc.encode(&[128u8; 300 * 200 * 3], 300, 200, ColorType::Rgb)
+            .unwrap();
+        let img_path = shoot_dir.join("LANDSCAPE.JPG");
+        std::fs::write(&img_path, buf).unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.decode_cache.get_full(&img_path).is_none() {
+            app.poll_background();
+            assert!(Instant::now() < deadline, "timed out decoding 300x200 image");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Case A: 16:9 locked crop + 8° straighten on 3:2 -> rotate 90° CW ('r')
+        app.handle_key_event(KeyEvent {
+            key: "e".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.mode(), Mode::Edit);
+        app.apply_action(Action::SetAspect(AspectPreset::Ratio16x9));
+        app.apply_action(Action::AdjustStraighten(8.0));
+        app.handle_key_event(KeyEvent {
+            key: "r".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+
+        let edit_a = app.active_photo().unwrap().edit;
+        assert_eq!(edit_a.rotate_90, 1);
+        let rot_aspect_a = 200.0_f32 / 300.0_f32;
+        let actual_ratio = (edit_a.crop.w * rot_aspect_a) / edit_a.crop.h;
+        assert!(
+            (actual_ratio - 16.0 / 9.0).abs() < 1e-3,
+            "expected 16:9 after 90° CW rotation, got {actual_ratio}"
+        );
+        let tf_a = NormalizedTransform::from_edit(300, 200, &edit_a);
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let [su, sv] = tf_a.output_uv_to_source_uv(u, v);
+            assert!(
+                (-1e-4..=1.0 + 1e-4).contains(&su) && (-1e-4..=1.0 + 1e-4).contains(&sv),
+                "rotated 16:9 corner ({u}, {v}) escaped bounds: ({su}, {sv})"
+            );
+        }
+
+        // Case B: Free wide crop + 10° straighten on 3:2 -> rotate 90° CCW ('R') back to 0° then 3
+        app.apply_action(Action::ResetEdits);
+        app.set_active_edit_direct(EditParams {
+            rotate_90: 0,
+            straighten_deg: 10.0,
+            crop: CropRect {
+                cx: 0.72,
+                cy: 0.5,
+                w: 0.50,
+                h: 0.35,
+            },
+            aspect: AspectPreset::Free,
+            aspect_portrait: false,
+            exposure_ev: 0.0,
+        });
+        app.handle_key_event(KeyEvent {
+            key: "R".to_string(),
+            ctrl: false,
+            shift: true,
+            alt: false,
+        });
+        let edit_b = app.active_photo().unwrap().edit;
+        assert_eq!(edit_b.rotate_90, 3);
+        let tf_b = NormalizedTransform::from_edit(300, 200, &edit_b);
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let [su, sv] = tf_b.output_uv_to_source_uv(u, v);
+            assert!(
+                (-1e-4..=1.0 + 1e-4).contains(&su) && (-1e-4..=1.0 + 1e-4).contains(&sv),
+                "rotated Free corner ({u}, {v}) escaped bounds: ({su}, {sv})"
+            );
+        }
+    }
+
+    #[test]
+    fn switching_to_empty_shoot_from_edit_mode_resets_to_normal_mode() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_a = dir.path().join("shoot_a");
+        let shoot_b_empty = dir.path().join("shoot_b_empty");
+        std::fs::create_dir_all(&shoot_a).unwrap();
+        std::fs::create_dir_all(&shoot_b_empty).unwrap();
+
+        let mut buf = Vec::new();
+        let enc = Encoder::new(&mut buf, 85);
+        enc.encode(&[100u8; 32 * 24 * 3], 32, 24, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(shoot_a.join("IMG_1.JPG"), buf).unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_a),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        app.handle_key_event(KeyEvent {
+            key: "e".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.mode(), Mode::Edit);
+
+        // Switch via open_target (same path as sidebar click or dropped folder) to empty shoot
+        app.open_target(&shoot_b_empty);
+        assert!(app.active_photo().is_none());
+        assert_eq!(app.mode(), Mode::Normal);
+
+        // Normal-mode commands must work immediately without pressing Esc
+        app.handle_key_event(KeyEvent {
+            key: "v".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(app.grid_view());
+        app.handle_key_event(KeyEvent {
+            key: ":".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.mode(), Mode::Command);
     }
 }
