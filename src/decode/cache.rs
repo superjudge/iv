@@ -107,6 +107,8 @@ struct CacheState {
     current_window_paths: HashSet<PathBuf>,
     full_cache: LruCache<Arc<DecodedImage>>,
     thumb_cache: LruCache<(u32, Arc<DecodedImage>)>,
+    failed_full: HashMap<PathBuf, String>,
+    failed_thumbs: HashMap<(PathBuf, u32), String>,
     full_queue: Vec<FullJob>,
     thumb_queue: VecDeque<ThumbJob>,
     in_flight_full: HashSet<PathBuf>,
@@ -122,6 +124,8 @@ impl CacheState {
             current_window_paths: HashSet::new(),
             full_cache: LruCache::new(full_cap),
             thumb_cache: LruCache::new(thumb_cap),
+            failed_full: HashMap::new(),
+            failed_thumbs: HashMap::new(),
             full_queue: Vec::new(),
             thumb_queue: VecDeque::new(),
             in_flight_full: HashSet::new(),
@@ -233,7 +237,7 @@ impl DecodeCache {
             };
             state.current_window_paths.insert(path.clone());
 
-            if state.full_cache.get(path).is_some() {
+            if state.full_cache.get(path).is_some() || state.failed_full.contains_key(path) {
                 continue;
             }
             if state.in_flight_full.contains(path) || !queued_paths.insert(path.clone()) {
@@ -261,16 +265,23 @@ impl DecodeCache {
         state.full_cache.get(path).cloned()
     }
 
+    /// Returns the cached terminal decode error message if `path` failed full-res decoding.
+    pub fn get_full_error(&self, path: &Path) -> Option<String> {
+        let state = self.shared.state.lock().unwrap();
+        state.failed_full.get(path).cloned()
+    }
+
     /// Requests asynchronous thumbnail decoding/downscaling so `max(w, h) <= max_edge`.
     pub fn request_thumbnail(&self, path: PathBuf, max_edge: u32) {
         let mut state = self.shared.state.lock().unwrap();
-        if let Some((cached_edge, _)) = state.thumb_cache.peek(&path)
+        if let Some((cached_edge, _)) = state.thumb_cache.get(&path)
             && *cached_edge == max_edge
         {
             return;
         }
         let key = (path.clone(), max_edge);
-        if state.in_flight_thumbs.contains(&key)
+        if state.failed_thumbs.contains_key(&key)
+            || state.in_flight_thumbs.contains(&key)
             || state
                 .thumb_queue
                 .iter()
@@ -281,6 +292,22 @@ impl DecodeCache {
 
         state.thumb_queue.push_back(ThumbJob { path, max_edge });
         self.shared.condvar.notify_one();
+    }
+
+    /// Returns `true` if thumbnail generation for `(path, max_edge)` already failed.
+    pub fn is_thumb_failed(&self, path: &Path, max_edge: u32) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state
+            .failed_thumbs
+            .keys()
+            .any(|(p, edge)| *edge == max_edge && p == path)
+    }
+
+    /// Clears cached decode failures so previously broken files can be retried (e.g. on `:reload`).
+    pub fn clear_failures(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.failed_full.clear();
+        state.failed_thumbs.clear();
     }
 
     /// Returns a cached thumbnail image if already generated.
@@ -340,6 +367,7 @@ fn process_full_job(shared: &DecodeShared, job: FullJob) {
 
     match decoded {
         Ok(img) => {
+            state.failed_full.remove(&job.path);
             if job.generation >= state.current_generation
                 || state.current_window_paths.contains(&job.path)
             {
@@ -353,6 +381,8 @@ fn process_full_job(shared: &DecodeShared, job: FullJob) {
                 error = %err,
                 "background photo decode failed"
             );
+            state.failed_full.insert(job.path, err.to_string());
+            shared.has_updates.store(true, Ordering::Release);
         }
     }
 }
@@ -376,6 +406,9 @@ fn process_thumb_job(shared: &DecodeShared, job: ThumbJob) {
     match thumb_res {
         Ok(thumb) => {
             state
+                .failed_thumbs
+                .remove(&(job.path.clone(), job.max_edge));
+            state
                 .thumb_cache
                 .insert(job.path, (job.max_edge, Arc::new(thumb)));
             shared.has_updates.store(true, Ordering::Release);
@@ -386,6 +419,10 @@ fn process_thumb_job(shared: &DecodeShared, job: ThumbJob) {
                 error = %err,
                 "background thumbnail generation failed"
             );
+            state
+                .failed_thumbs
+                .insert((job.path, job.max_edge), err.to_string());
+            shared.has_updates.store(true, Ordering::Release);
         }
     }
 }
@@ -526,5 +563,62 @@ mod tests {
         assert!(cache.get_full(&paths[9]).is_some());
         assert!(cache.get_full(&paths[7]).is_some());
         assert!(cache.get_full(&paths[8]).is_some());
+    }
+
+    #[test]
+    fn failed_decodes_are_cached_without_requeue_until_cleared() {
+        let dir = TempDir::new().unwrap();
+        let bad_jpg = dir.path().join("CORRUPT.JPG");
+        std::fs::write(&bad_jpg, b"not a valid jpeg payload").unwrap();
+
+        let cache = DecodeCache::new(1);
+        cache.request_window(1, 0, &[Some(bad_jpg.clone())]);
+        cache.request_thumbnail(bad_jpg.clone(), 320);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let full_err = cache.get_full_error(&bad_jpg);
+            let thumb_failed = cache.is_thumb_failed(&bad_jpg, 320);
+            if full_err.is_some() && thumb_failed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for failed decode to be recorded"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(cache.poll_updates());
+        assert!(cache.get_full(&bad_jpg).is_none());
+        assert!(cache.get_thumbnail(&bad_jpg).is_none());
+
+        // Re-requesting the failed path must NOT re-queue full or thumbnail jobs.
+        cache.request_window(2, 0, &[Some(bad_jpg.clone())]);
+        cache.request_thumbnail(bad_jpg.clone(), 320);
+        {
+            let state = cache.shared.state.lock().unwrap();
+            assert!(state.full_queue.is_empty());
+            assert!(state.in_flight_full.is_empty());
+            assert!(state.thumb_queue.is_empty());
+            assert!(state.in_flight_thumbs.is_empty());
+        }
+
+        // Clearing failures (e.g. on :reload) allows a fixed file to decode on retry.
+        write_solid_jpeg(&bad_jpg, 128, 64, [10, 200, 30]);
+        cache.clear_failures();
+        assert!(cache.get_full_error(&bad_jpg).is_none());
+        assert!(!cache.is_thumb_failed(&bad_jpg, 320));
+
+        cache.request_window(3, 0, &[Some(bad_jpg.clone())]);
+        cache.request_thumbnail(bad_jpg.clone(), 320);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if cache.get_full(&bad_jpg).is_some() && cache.get_thumbnail(&bad_jpg).is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out after clear_failures");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

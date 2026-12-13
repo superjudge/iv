@@ -10,7 +10,7 @@ use crate::shoot::PhotoItem;
 
 const TARGET_CELL_WIDTH: f32 = 220.0;
 const CELL_SPACING: f32 = 12.0;
-const THUMB_REQUEST_EDGE: u32 = 320;
+pub(crate) const THUMB_REQUEST_EDGE: u32 = 320;
 const CELL_FOOTER_HEIGHT: f32 = 26.0;
 
 /// Cached egui texture handles for grid thumbnails.
@@ -199,6 +199,7 @@ pub fn show_grid_view(
                             let rot = photo.edit.rotate_90 % 4;
                             if let Some(path) = display_path {
                                 let tex_key = (path.clone(), rot);
+                                let mut thumb_failed = false;
                                 if !state.textures.contains_key(&tex_key) {
                                     if let Some(thumb) = decode_cache.get_thumbnail(path) {
                                         let color_img = decoded_to_color_image(&thumb, rot);
@@ -208,6 +209,9 @@ pub fn show_grid_view(
                                             egui::TextureOptions::LINEAR,
                                         );
                                         state.textures.insert(tex_key.clone(), tex);
+                                    } else if decode_cache.is_thumb_failed(path, THUMB_REQUEST_EDGE)
+                                    {
+                                        thumb_failed = true;
                                     } else {
                                         decode_cache.request_thumbnail(
                                             path.clone(),
@@ -241,12 +245,21 @@ pub fn show_grid_view(
                                         CornerRadius::same(4),
                                         Color32::from_rgb(30, 34, 42),
                                     );
+                                    let (label, font_size, color) = if thumb_failed {
+                                        (
+                                            "Preview unavailable",
+                                            12.0,
+                                            Color32::from_rgb(248, 113, 113),
+                                        )
+                                    } else {
+                                        ("…", 14.0, Color32::from_gray(120))
+                                    };
                                     ui.painter().text(
                                         thumb_box.center(),
                                         Align2::CENTER_CENTER,
-                                        "…",
-                                        egui::FontId::proportional(14.0),
-                                        Color32::from_gray(120),
+                                        label,
+                                        egui::FontId::proportional(font_size),
+                                        color,
                                     );
                                 }
                             }

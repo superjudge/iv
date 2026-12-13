@@ -962,6 +962,7 @@ impl IvApp {
             self.set_status("Execute in progress");
             return;
         }
+        self.decode_cache.clear_failures();
         if let Some(shoot) = &mut self.shoot {
             let prev_key = self.active_idx.and_then(|i| shoot.photos.get(i)).map(|p| p.key.clone());
             match reconcile_shoot_in_place(shoot) {
@@ -1379,7 +1380,12 @@ impl IvApp {
                 let cached_img = display_path
                     .as_deref()
                     .and_then(|p| self.decode_cache.get_full(p));
-                decode_pending_active = display_path.is_some() && cached_img.is_none();
+                let decode_error = display_path
+                    .as_deref()
+                    .filter(|_| cached_img.is_none())
+                    .and_then(|p| self.decode_cache.get_full_error(p));
+                decode_pending_active =
+                    display_path.is_some() && cached_img.is_none() && decode_error.is_none();
 
                 let photo_key = display_path
                     .as_ref()
@@ -1397,6 +1403,7 @@ impl IvApp {
                     edit_mode,
                     self.straighten_dragging,
                     decode_pending_active,
+                    decode_error.as_deref(),
                 );
                 if changed {
                     self.set_active_edit_direct(draft_edit);
@@ -1823,5 +1830,98 @@ mod tests {
             alt: false,
         });
         assert_eq!(app.mode(), Mode::Command);
+    }
+
+    #[test]
+    fn corrupt_file_stops_retrying_and_shows_preview_unavailable_without_60hz_spin() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let bad_path = shoot_dir.join("CORRUPT.JPG");
+        std::fs::write(&bad_path, b"corrupt-jpeg-data").unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        let ctx = egui::Context::default();
+        let step_out = |ctx: &egui::Context, app: &mut IvApp, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.show_ui(ui));
+            out.textures_delta.clear();
+            out
+        };
+
+        // Wait for single-view full decode failure to settle
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.decode_cache.get_full_error(&bad_path).is_none() {
+            app.poll_background();
+            assert!(Instant::now() < deadline, "timed out waiting for full error");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let has_preview_unavailable = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::epaint::Shape::Text(ts) if ts.galley.text().contains("Preview unavailable")
+                )
+            })
+        };
+
+        // Warm up initial egui panel sizing passes, then verify steady-state does NOT request 60Hz repaint
+        for _ in 0..4 {
+            let _ = step_out(&ctx, &mut app, Vec::new());
+        }
+        let out_single = step_out(&ctx, &mut app, Vec::new());
+        assert!(has_preview_unavailable(&out_single));
+        let delay_single = out_single
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        assert!(
+            delay_single > Duration::from_secs(1),
+            "single view kept spinning after decode error: delay={delay_single:?}"
+        );
+
+        // Switch to grid view ('v'), render once to queue thumbnail, wait for failure
+        let _ = step_out(&ctx, &mut app, vec![egui::Event::Text("v".to_string())]);
+        assert!(app.grid_view());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app
+            .decode_cache
+            .is_thumb_failed(&bad_path, grid::THUMB_REQUEST_EDGE)
+        {
+            app.poll_background();
+            assert!(Instant::now() < deadline, "timed out waiting for thumb failure");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Draining/sizing frames then steady-state frame must NOT request 30Hz repaint or re-queue
+        for _ in 0..4 {
+            let _ = step_out(&ctx, &mut app, Vec::new());
+        }
+        let out_grid = step_out(&ctx, &mut app, Vec::new());
+        assert!(has_preview_unavailable(&out_grid));
+        let delay_grid = out_grid
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        assert!(
+            delay_grid > Duration::from_secs(1),
+            "grid view kept spinning after thumb error: delay={delay_grid:?}"
+        );
     }
 }

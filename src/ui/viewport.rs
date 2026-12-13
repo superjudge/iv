@@ -393,6 +393,7 @@ pub fn show_photo_viewport(
     edit_mode: bool,
     straighten_dragging: bool,
     is_decoding: bool,
+    decode_error: Option<&str>,
 ) -> bool {
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
@@ -400,17 +401,22 @@ pub fn show_photo_viewport(
         .rect_filled(rect, 0.0, Color32::from_rgb(16, 18, 22));
 
     let Some(img) = image else {
-        let label = if is_decoding {
-            "Decoding…"
+        let (label, color) = if let Some(err) = decode_error {
+            (
+                format!("Preview unavailable\n{err}"),
+                Color32::from_rgb(248, 113, 113),
+            )
+        } else if is_decoding {
+            ("Decoding…".to_string(), Color32::from_gray(150))
         } else {
-            "No preview available"
+            ("No preview available".to_string(), Color32::from_gray(150))
         };
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(15.0),
-            Color32::from_gray(150),
+            color,
         );
         return false;
     };
