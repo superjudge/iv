@@ -502,8 +502,10 @@ impl IvApp {
             }
             if ev.key == "Enter" {
                 if self.sidebar_open && self.sidebar_focused {
-                    if let Some(path) = self.sidebar_selected_path.clone() {
-                        self.open_target(&path);
+                    if let Some(path) = self.sidebar_selected_path.clone()
+                        && self.open_target(&path)
+                    {
+                        self.sidebar_open = false;
                     }
                     return;
                 }
@@ -537,7 +539,7 @@ impl IvApp {
             Action::MoveNext(n) => {
                 if sidebar_nav {
                     if let Some(path) = self.sidebar_selected_path.clone() {
-                        self.open_target(&path);
+                        let _ = self.open_target(&path);
                     }
                 } else if zoom_pan_active {
                     self.viewport
@@ -1204,10 +1206,10 @@ impl IvApp {
         self.straighten_dragging = false;
     }
 
-    fn open_target(&mut self, target: &Path) {
+    fn open_target(&mut self, target: &Path) -> bool {
         if self.execute_in_flight {
             self.set_status("Execute in progress; wait for completion before switching shoots");
-            return;
+            return false;
         }
         self.flush_if_dirty();
 
@@ -1293,9 +1295,11 @@ impl IvApp {
                             }
                         });
                 }
+                true
             }
             Err(err) => {
                 self.set_status(format!("Failed to open {}: {err}", target.display()));
+                false
             }
         }
     }
@@ -1733,7 +1737,7 @@ impl IvApp {
                 SidebarAction::None => {}
                 SidebarAction::OpenShoot(path) => {
                     self.sidebar_selected_path = Some(path.clone());
-                    self.open_target(&path);
+                    let _ = self.open_target(&path);
                 }
                 SidebarAction::RefreshLibrary => self.reload_current(),
                 SidebarAction::Collapse => {
@@ -2765,15 +2769,17 @@ mod tests {
             app.shoot().map(|s| s.root.as_path()),
             Some(shoot_2.as_path())
         );
+        assert!(!app.sidebar_open());
         assert!(!app.sidebar_focused());
 
-        // Tab focuses open sidebar, 'k' moves back up to shoot_1, 'l' opens shoot_1 & returns focus
+        // Ctrl+w reopens and focuses hidden sidebar, 'k' moves back up to shoot_1, 'l' opens shoot_1 keeping sidebar open
         app.handle_key_event(KeyEvent {
-            key: "Tab".to_string(),
-            ctrl: false,
+            key: "w".to_string(),
+            ctrl: true,
             shift: false,
             alt: false,
         });
+        assert!(app.sidebar_open());
         assert!(app.sidebar_focused());
         app.handle_key_event(KeyEvent {
             key: "k".to_string(),
@@ -2792,6 +2798,7 @@ mod tests {
             app.shoot().map(|s| s.root.as_path()),
             Some(shoot_1.as_path())
         );
+        assert!(app.sidebar_open());
         assert!(!app.sidebar_focused());
 
         // Normal-mode 'j' switches photos in viewport when sidebar is NOT focused!
@@ -3215,8 +3222,9 @@ enabled = true
             Some(app.online_shoot_paths()[10].as_path())
         );
 
-        // Enter opens the selected shoot and immediately switches focus to the image viewport
+        // Enter opens the selected shoot, hides the sidebar, and focuses the image viewport
         app.handle_key_event(plain_key("Enter"));
+        assert!(!app.sidebar_open());
         assert!(!app.sidebar_focused());
         assert_eq!(
             app.shoot().unwrap().root,
@@ -3232,17 +3240,18 @@ enabled = true
             Some(app.online_shoot_paths()[10].as_path())
         );
 
-        // Ctrl+w switches focus back to the folder sidebar, and again back to the image viewport
-        app.handle_key_event(ctrl_key("w"));
-        assert!(app.sidebar_focused());
-        app.handle_key_event(ctrl_key("w"));
-        assert!(!app.sidebar_focused());
-
-        // If sidebar is closed ('s'), Ctrl+w opens and focuses it
-        app.handle_key_event(plain_key("s"));
-        assert!(!app.sidebar_open());
+        // Ctrl+w reopens and focuses the hidden sidebar, and again switches back to the image viewport
         app.handle_key_event(ctrl_key("w"));
         assert!(app.sidebar_open());
         assert!(app.sidebar_focused());
+        app.handle_key_event(ctrl_key("w"));
+        assert!(app.sidebar_open());
+        assert!(!app.sidebar_focused());
+
+        // Mouse-click shoot open (open_target while sidebar_open) keeps sidebar open
+        let target_11 = app.online_shoot_paths()[11].clone();
+        assert!(app.open_target(&target_11));
+        assert!(app.sidebar_open());
+        assert!(!app.sidebar_focused());
     }
 }
