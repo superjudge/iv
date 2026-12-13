@@ -19,7 +19,14 @@ fn main() -> ExitCode {
         }
     }
 
-    let _ = tracing_subscriber::fmt().try_init();
+    let max_level = std::env::var("IV_LOG")
+        .or_else(|_| std::env::var("RUST_LOG"))
+        .ok()
+        .and_then(|s| s.parse::<tracing::Level>().ok())
+        .unwrap_or(tracing::Level::WARN);
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(max_level)
+        .try_init();
 
     let config_path = default_config_path();
     let (config, config_error) = load_or_init_config(&config_path);

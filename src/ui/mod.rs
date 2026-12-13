@@ -6,20 +6,25 @@ pub mod viewport;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::TryRecvError;
 use egui::{Align2, CentralPanel, Color32, Key, Modifiers, RichText};
+use rayon::prelude::*;
 
 use crate::config::{Config, load_or_init_config};
 use crate::decode::cache::DecodeCache;
-use crate::decode::read_exif_header;
+use crate::decode::{ExifHeader, read_exif_header};
 use crate::model::{
     AspectPreset, EditParams, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
 };
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
 use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
-use crate::shoot::{PhotoItem, Shoot, open_shoot, reconcile_shoot_in_place};
+use crate::shoot::{
+    PhotoItem, Shoot, apply_hydrated_exif, open_shoot_fast, reconcile_shoot_in_place,
+};
 
 use self::grid::{GridState, show_grid_view};
 use self::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
@@ -276,6 +281,8 @@ pub struct IvApp {
     last_execute_error: Option<String>,
     pending_execute_count: usize,
     lazy_exif_checked: HashSet<String>,
+    exif_scan_generation: Arc<AtomicU64>,
+    exif_scan_rx: Option<crossbeam_channel::Receiver<(u64, PathBuf, Vec<(String, ExifHeader)>)>>,
     last_window_title: String,
     egui_ctx: Option<egui::Context>,
 }
@@ -415,6 +422,8 @@ impl IvApp {
             last_execute_error: None,
             pending_execute_count: 0,
             lazy_exif_checked: HashSet::new(),
+            exif_scan_generation: Arc::new(AtomicU64::new(1)),
+            exif_scan_rx: None,
             last_window_title: "iv".to_string(),
             egui_ctx,
         };
@@ -758,6 +767,36 @@ impl IvApp {
                 Err(TryRecvError::Disconnected) => {
                     self.library_scanning = false;
                     self.library_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.exif_scan_rx {
+            match rx.try_recv() {
+                Ok((gen_id, shoot_root, headers)) => {
+                    self.exif_scan_rx = None;
+                    if gen_id == self.exif_scan_generation.load(Ordering::Relaxed)
+                        && let Some(shoot) = &mut self.shoot
+                        && shoot.root == shoot_root
+                    {
+                        let prev_key = self
+                            .active_idx
+                            .and_then(|i| shoot.photos.get(i))
+                            .map(|p| p.key.clone());
+                        if apply_hydrated_exif(shoot, headers) {
+                            if let Some(k) = prev_key
+                                && let Some(new_idx) = shoot.photos.iter().position(|p| p.key == k)
+                            {
+                                self.active_idx = Some(new_idx);
+                            }
+                            self.request_decode_window();
+                            updated = true;
+                        }
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.exif_scan_rx = None;
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -1130,8 +1169,8 @@ impl IvApp {
             (target, None)
         };
 
-        match open_shoot(shoot_dir) {
-            Ok(shoot) => {
+        match open_shoot_fast(shoot_dir) {
+            Ok((shoot, pending_exif)) => {
                 let target_canon = target_file.and_then(|p| std::fs::canonicalize(p).ok());
                 let selected_idx = target_file
                     .and_then(|file| {
@@ -1150,6 +1189,10 @@ impl IvApp {
                         })
                     })
                     .or_else(|| (!shoot.photos.is_empty()).then_some(0));
+
+                let my_gen = self.exif_scan_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                self.exif_scan_rx = None;
+                let shoot_root_clone = shoot.root.clone();
 
                 self.shoot = Some(shoot);
                 self.active_idx = selected_idx;
@@ -1170,6 +1213,32 @@ impl IvApp {
                 self.sync_router_aspect();
                 self.ensure_active_exif_populated();
                 self.request_decode_window();
+
+                if !pending_exif.is_empty() {
+                    let gen_counter = Arc::clone(&self.exif_scan_generation);
+                    let ctx = self.egui_ctx.clone();
+                    let (tx, rx) = crossbeam_channel::bounded(1);
+                    self.exif_scan_rx = Some(rx);
+                    let _ = std::thread::Builder::new()
+                        .name("iv-exif-scan".to_string())
+                        .spawn(move || {
+                            let headers: Vec<(String, ExifHeader)> = pending_exif
+                                .into_par_iter()
+                                .filter_map(|(key, path)| {
+                                    if gen_counter.load(Ordering::Relaxed) != my_gen {
+                                        return None;
+                                    }
+                                    Some((key, read_exif_header(&path)))
+                                })
+                                .collect();
+                            if gen_counter.load(Ordering::Relaxed) == my_gen {
+                                let _ = tx.send((my_gen, shoot_root_clone, headers));
+                                if let Some(ctx) = ctx {
+                                    ctx.request_repaint();
+                                }
+                            }
+                        });
+                }
             }
             Err(err) => {
                 self.set_status(format!("Failed to open {}: {err}", target.display()));
@@ -1189,6 +1258,8 @@ impl IvApp {
             self.key_router.reload_ux(&self.config.ux);
             self.sync_router_aspect();
         }
+        self.exif_scan_generation.fetch_add(1, Ordering::Relaxed);
+        self.exif_scan_rx = None;
         self.decode_cache.clear_failures();
         self.lazy_exif_checked.clear();
         let mut shoot_reloaded = false;
@@ -1777,7 +1848,7 @@ impl IvApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if grid_pending_thumbs > 0 {
             ctx.request_repaint_after(Duration::from_millis(32));
-        } else if self.library_scanning || self.execute_in_flight {
+        } else if self.library_scanning || self.execute_in_flight || self.exif_scan_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -2873,5 +2944,88 @@ enabled = true
         std::fs::write(&config_path, "[[presets]\nbroken = [").unwrap();
         app.apply_action(Action::Reload);
         assert!(app.config_error.is_some());
+    }
+
+    #[test]
+    fn open_target_opens_immediately_and_hydrates_exif_in_background_preserving_active_photo() {
+        use exif::{Field, In, Tag, Value};
+        use img_parts::ImageEXIF;
+        use img_parts::jpeg::Jpeg;
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let make_exif_jpeg = |dt: &str, make: &str, model: &str| -> Vec<u8> {
+            let mut jpeg_bytes = Vec::new();
+            Encoder::new(&mut jpeg_bytes, 85)
+                .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
+                .unwrap();
+            let fields = vec![
+                Field {
+                    tag: Tag::DateTimeOriginal,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
+                },
+                Field {
+                    tag: Tag::Make,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![make.as_bytes().to_vec()]),
+                },
+                Field {
+                    tag: Tag::Model,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![model.as_bytes().to_vec()]),
+                },
+            ];
+            let mut writer = exif::experimental::Writer::new();
+            for f in &fields {
+                writer.push_field(f);
+            }
+            let mut exif_cur = std::io::Cursor::new(Vec::new());
+            writer.write(&mut exif_cur, true).unwrap();
+            let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
+            jpeg.set_exif(Some(exif_cur.into_inner().into()));
+            let mut out = Vec::new();
+            jpeg.encoder().write_to(&mut out).unwrap();
+            out
+        };
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        // Filename order: A_LATE < B_EARLY; EXIF order: B_EARLY (08:00) < A_LATE (12:00)
+        std::fs::write(
+            shoot_dir.join("A_LATE.JPG"),
+            make_exif_jpeg("2026:12:13 12:00:00", "FUJIFILM", "X-T5"),
+        )
+        .unwrap();
+        std::fs::write(
+            shoot_dir.join("B_EARLY.JPG"),
+            make_exif_jpeg("2026:12:13 08:00:00", "RICOH", "GR IV"),
+        )
+        .unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+        // Immediately after open_target, active photo #0 is A_LATE (filename order)
+        assert_eq!(app.active_photo().unwrap().stem, "A_LATE");
+        assert_eq!(app.active_photo().unwrap().exif.make.as_deref(), Some("FUJIFILM"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.exif_scan_rx.is_some() {
+            app.poll_background();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // After background hydration, shoot sorted chronologically (B_EARLY at 0, A_LATE at 1),
+        // and active_idx followed A_LATE so the user's current frame did not jump!
+        assert_eq!(app.shoot().unwrap().photos[0].stem, "B_EARLY");
+        assert_eq!(app.shoot().unwrap().photos[1].stem, "A_LATE");
+        assert_eq!(app.active_photo().unwrap().stem, "A_LATE");
+        assert_eq!(app.active_idx, Some(1));
     }
 }

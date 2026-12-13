@@ -14,6 +14,52 @@ pub enum SidebarAction {
     Collapse,
 }
 
+/// Shortens `text` with a trailing `…` if needed so it fits within `max_width`.
+pub fn truncate_text_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font_id: &egui::FontId,
+    max_width: f32,
+) -> String {
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    let full = painter.layout_no_wrap(text.to_string(), font_id.clone(), Color32::WHITE);
+    if full.size().x <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = painter.layout_no_wrap("…".to_string(), font_id.clone(), Color32::WHITE);
+    if ellipsis.size().x > max_width {
+        return String::new();
+    }
+
+    let boundaries: Vec<usize> = text.char_indices().map(|(idx, _)| idx).collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = if mid == 0 {
+            "…".to_string()
+        } else {
+            format!("{}…", &text[..boundaries[mid]])
+        };
+        let w = painter
+            .layout_no_wrap(candidate, font_id.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "…".to_string()
+    } else {
+        format!("{}…", &text[..boundaries[lo]])
+    }
+}
+
 /// Formats shoot counts cleanly as `"<unhandled> / <kept>"` for sidebar rows.
 pub fn format_shoot_counts_label(counts: &ShootCounts) -> String {
     format!("{} / {}", counts.unhandled, counts.kept)
@@ -123,10 +169,13 @@ pub fn show_library_sidebar(
                             .strong()
                             .color(Color32::from_rgb(148, 163, 184)),
                     );
-                    ui.label(
-                        RichText::new(label)
-                            .monospace()
-                            .color(Color32::from_rgb(125, 211, 252)),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(label)
+                                .monospace()
+                                .color(Color32::from_rgb(125, 211, 252)),
+                        )
+                        .truncate(),
                     )
                     .on_hover_text(active.display().to_string());
                     ui.separator();
@@ -139,30 +188,39 @@ pub fn show_library_sidebar(
                     for drive in drives {
                         let is_offline = drive.status == DriveStatus::Offline;
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let name_color = if is_offline {
-                                Color32::from_gray(120)
-                            } else {
-                                Color32::from_gray(230)
-                            };
-                            ui.label(RichText::new(&drive.name).strong().color(name_color))
+                        egui::Sides::new().shrink_left().show(
+                            ui,
+                            |ui| {
+                                let name_color = if is_offline {
+                                    Color32::from_gray(120)
+                                } else {
+                                    Color32::from_gray(230)
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&drive.name).strong().color(name_color),
+                                    )
+                                    .truncate(),
+                                )
                                 .on_hover_text(drive.root_path.display().to_string());
-
-                            if is_offline {
-                                ui.label(
-                                    RichText::new("[offline]")
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(217, 119, 6)),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new(format!("({})", drive.shoots.len()))
-                                        .size(11.0)
-                                        .color(Color32::from_gray(130)),
-                                );
-                            }
-                        });
+                            },
+                            |ui| {
+                                if is_offline {
+                                    ui.label(
+                                        RichText::new("[offline]")
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(217, 119, 6)),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("({})", drive.shoots.len()))
+                                            .size(11.0)
+                                            .color(Color32::from_gray(130)),
+                                    );
+                                }
+                            },
+                        );
 
                         if drive.shoots.is_empty() {
                             let empty_msg = if is_offline {
@@ -244,23 +302,44 @@ pub fn show_library_sidebar(
                                 Color32::from_rgb(134, 239, 172)
                             };
 
-                            ui.painter().text(
-                                rect.left_center() + vec2(8.0, 0.0),
-                                egui::Align2::LEFT_CENTER,
+                            let count_font = egui::FontId::monospace(11.0);
+                            let name_font = egui::FontId::monospace(12.0);
+                            let count_galley = ui.painter().layout_no_wrap(
+                                counts_label.clone(),
+                                count_font,
+                                count_color,
+                            );
+                            let pad = 8.0;
+                            let gap = 8.0;
+                            let count_x = (rect.max.x - pad - count_galley.size().x).max(rect.min.x);
+                            let name_max_w = (count_x - gap - (rect.min.x + pad)).max(0.0);
+                            let display_name = truncate_text_to_width(
+                                ui.painter(),
                                 &shoot.rel_path,
-                                egui::FontId::monospace(12.0),
+                                &name_font,
+                                name_max_w,
+                            );
+
+                            let name_clip = egui::Rect::from_min_max(
+                                rect.min,
+                                egui::pos2((count_x - gap).max(rect.min.x), rect.max.y),
+                            );
+                            ui.painter().with_clip_rect(name_clip).text(
+                                rect.left_center() + vec2(pad, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                &display_name,
+                                name_font,
                                 text_color,
                             );
-                            ui.painter().text(
-                                rect.right_center() - vec2(8.0, 0.0),
-                                egui::Align2::RIGHT_CENTER,
-                                &counts_label,
-                                egui::FontId::monospace(11.0),
+                            ui.painter().galley(
+                                egui::pos2(count_x, rect.center().y - 0.5 * count_galley.size().y),
+                                count_galley,
                                 count_color,
                             );
 
                             let tooltip = format!(
-                                "{}\ntotal: {} | new: {} | kept: {} | rejected: {} | trash: {}{}",
+                                "{}\n{}\ntotal: {} | new: {} | kept: {} | rejected: {} | trash: {}{}",
+                                shoot.rel_path,
                                 shoot.abs_path.display(),
                                 shoot.counts.total,
                                 shoot.counts.unhandled,
@@ -296,5 +375,64 @@ mod tests {
             trashed: 1,
         };
         assert_eq!(format_shoot_counts_label(&counts), "5 / 4");
+    }
+
+    #[test]
+    fn truncate_text_to_width_fits_long_catalog_names_and_narrow_sidebar_renders() {
+        use crate::shoot::library::ShootSummary;
+
+        let ctx = egui::Context::default();
+        let long_rel = "2026/2026-12-13_very_long_catalog_name_with_extra_details_that_exceeds_sidebar_width";
+        let drives = vec![LibraryDriveState {
+            name: "VeryLongDriveName2026_External_USB_Archive".into(),
+            root_path: PathBuf::from("/mnt/usb2026"),
+            status: DriveStatus::Online,
+            shoots: vec![ShootSummary {
+                rel_path: long_rel.into(),
+                abs_path: PathBuf::from("/mnt/usb2026").join(long_rel),
+                counts: ShootCounts {
+                    total: 120,
+                    unhandled: 99,
+                    kept: 21,
+                    rejected: 0,
+                    trashed: 0,
+                },
+            }],
+        }];
+
+        let mut truncated_val = String::new();
+        let mut measured_w = 0.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(210.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let font = egui::FontId::monospace(12.0);
+                truncated_val = truncate_text_to_width(ui.painter(), long_rel, &font, 110.0);
+                measured_w = ui
+                    .painter()
+                    .layout_no_wrap(truncated_val.clone(), font, Color32::WHITE)
+                    .size()
+                    .x;
+                let _ = show_library_sidebar(
+                    ui,
+                    &drives,
+                    None,
+                    None,
+                    false,
+                    false,
+                    Path::new("config.toml"),
+                    false,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(truncated_val.ends_with('…'));
+        assert!(truncated_val.len() < long_rel.len());
+        assert!(measured_w <= 110.0 + 0.5);
     }
 }

@@ -7,11 +7,12 @@ use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::ExportPreset;
-use crate::decode::{is_jpeg_ext, is_raw_ext, is_supported_ext, read_exif_header};
+use crate::decode::{ExifHeader, is_jpeg_ext, is_raw_ext, is_supported_ext, read_exif_header};
 use crate::export::{compute_export_fingerprint, export_filename};
 use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
 
@@ -390,8 +391,10 @@ fn reconcile_tracked(
     mut tracked: BTreeMap<String, TrackedPhoto>,
     discovered: BTreeMap<String, DiscoveredCandidates>,
     stale_exports_to_clean: &mut Vec<(String, String)>,
+    mut pending_exif_out: Option<&mut Vec<(String, PathBuf)>>,
 ) -> Vec<PhotoItem> {
     let mut photos = Vec::with_capacity(discovered.len());
+    let mut need_parallel_exif: Vec<(usize, PathBuf)> = Vec::new();
 
     for (key, candidates) in discovered {
         let item = if let Some(mut rec) = tracked.remove(&key) {
@@ -404,9 +407,11 @@ fn reconcile_tracked(
             let need_exif = !rec.exif_checked
                 || (!rec.had_jpeg && jpeg_path.is_some() && rec.capture_time.is_none());
             if need_exif && let Some(exif_path) = jpeg_path.as_deref().or(raw_path.as_deref()) {
-                let header = read_exif_header(exif_path);
-                rec.capture_time = header.capture_time;
-                rec.exif = header.summary;
+                if let Some(pending) = pending_exif_out.as_deref_mut() {
+                    pending.push((key.clone(), exif_path.to_path_buf()));
+                } else {
+                    need_parallel_exif.push((photos.len(), exif_path.to_path_buf()));
+                }
             }
 
             PhotoItem {
@@ -430,11 +435,13 @@ fn reconcile_tracked(
                 continue;
             };
 
-            let header = jpeg_path
-                .as_deref()
-                .or(raw_path.as_deref())
-                .map(read_exif_header)
-                .unwrap_or_default();
+            if let Some(exif_path) = jpeg_path.as_deref().or(raw_path.as_deref()) {
+                if let Some(pending) = pending_exif_out.as_deref_mut() {
+                    pending.push((key.clone(), exif_path.to_path_buf()));
+                } else {
+                    need_parallel_exif.push((photos.len(), exif_path.to_path_buf()));
+                }
+            }
 
             PhotoItem {
                 key,
@@ -445,13 +452,26 @@ fn reconcile_tracked(
                 mark,
                 last_executed_folder: Some(physical_folder),
                 mark_dirty: false,
-                capture_time: header.capture_time,
-                exif: header.summary,
+                capture_time: None,
+                exif: ExifSummary::default(),
                 edit: EditParams::default(),
                 exports: BTreeMap::new(),
             }
         };
         photos.push(item);
+    }
+
+    if !need_parallel_exif.is_empty() {
+        let headers: Vec<(usize, ExifHeader)> = need_parallel_exif
+            .into_par_iter()
+            .map(|(idx, path)| (idx, read_exif_header(&path)))
+            .collect();
+        for (idx, header) in headers {
+            if let Some(item) = photos.get_mut(idx) {
+                item.capture_time = header.capture_time;
+                item.exif = header.summary;
+            }
+        }
     }
 
     for (_, missing) in tracked {
@@ -511,7 +531,7 @@ pub fn open_shoot(root: &Path) -> Result<Shoot, ShootError> {
     let tracked = manifest_opt.map(tracked_from_manifest).unwrap_or_default();
 
     let mut stale_exports_to_clean = Vec::new();
-    let photos = reconcile_tracked(tracked, discovered, &mut stale_exports_to_clean);
+    let photos = reconcile_tracked(tracked, discovered, &mut stale_exports_to_clean, None);
 
     Ok(Shoot {
         root: root.to_path_buf(),
@@ -522,13 +542,74 @@ pub fn open_shoot(root: &Path) -> Result<Shoot, ShootError> {
     })
 }
 
+/// Opens `root` immediately without reading EXIF headers from uncached files, returning `(Shoot, pending_exif)`.
+///
+/// Uncached photos initially order by filename until hydrated via `apply_hydrated_exif`.
+pub fn open_shoot_fast(root: &Path) -> Result<(Shoot, Vec<(String, PathBuf)>), ShootError> {
+    let discovered = scan_disk_photos(root)?;
+    let manifest_opt = load_manifest(root)?;
+    let had_manifest_on_disk = manifest_opt.is_some();
+    let tracked = manifest_opt.map(tracked_from_manifest).unwrap_or_default();
+
+    let mut stale_exports_to_clean = Vec::new();
+    let mut pending_exif = Vec::new();
+    let photos = reconcile_tracked(
+        tracked,
+        discovered,
+        &mut stale_exports_to_clean,
+        Some(&mut pending_exif),
+    );
+
+    Ok((
+        Shoot {
+            root: root.to_path_buf(),
+            photos,
+            manifest_dirty: false,
+            had_manifest_on_disk,
+            stale_exports_to_clean,
+        },
+        pending_exif,
+    ))
+}
+
+/// Applies background-read EXIF headers to `shoot` and re-sorts chronologically without dirtying `.iv.json`.
+pub fn apply_hydrated_exif(shoot: &mut Shoot, headers: Vec<(String, ExifHeader)>) -> bool {
+    if headers.is_empty() {
+        return false;
+    }
+    let by_key: BTreeMap<String, ExifHeader> = headers.into_iter().collect();
+    let mut updated = false;
+    for photo in &mut shoot.photos {
+        let Some(header) = by_key.get(&photo.key) else {
+            continue;
+        };
+        if photo.capture_time.is_none() && header.capture_time.is_some() {
+            photo.capture_time = header.capture_time;
+            updated = true;
+        }
+        if photo.exif.is_empty() && !header.summary.is_empty() {
+            photo.exif = header.summary.clone();
+            updated = true;
+        }
+    }
+    if updated {
+        shoot.photos.sort_by(compare_photos);
+    }
+    updated
+}
+
 /// Reconciles external disk additions, moves, and deletions into `shoot` in place
 /// without discarding staged in-memory edits or dirty marks.
 pub fn reconcile_shoot_in_place(shoot: &mut Shoot) -> Result<(), ShootError> {
     let discovered = scan_disk_photos(&shoot.root)?;
     let prev_photos = std::mem::take(&mut shoot.photos);
     let tracked = tracked_from_shoot_photos(prev_photos);
-    shoot.photos = reconcile_tracked(tracked, discovered, &mut shoot.stale_exports_to_clean);
+    shoot.photos = reconcile_tracked(
+        tracked,
+        discovered,
+        &mut shoot.stale_exports_to_clean,
+        None,
+    );
     Ok(())
 }
 
@@ -1332,5 +1413,30 @@ mod tests {
         write_jpeg(&dup_dir.path().join("selected/B.JPG"), None);
         let dup_shoot = open_shoot(dup_dir.path()).unwrap();
         assert_eq!(dup_shoot.pending_change_count(&presets), 1);
+    }
+
+    #[test]
+    fn open_shoot_fast_skips_exif_and_apply_hydrated_exif_sorts_without_dirtying_manifest() {
+        let dir = TempDir::new().unwrap();
+        write_jpeg(&dir.path().join("IMG_LATE_NAME.JPG"), Some("2026:12:13 08:00:00"));
+        write_jpeg(&dir.path().join("IMG_EARLY_NAME.JPG"), Some("2026:12:13 12:00:00"));
+
+        let (mut shoot, pending) = open_shoot_fast(dir.path()).unwrap();
+        assert_eq!(pending.len(), 2);
+        // Before hydration, ordered by filename
+        assert_eq!(shoot.photos[0].stem, "IMG_EARLY_NAME");
+        assert!(shoot.photos[0].capture_time.is_none());
+        assert!(!shoot.manifest_dirty);
+
+        let headers: Vec<_> = pending
+            .into_iter()
+            .map(|(k, p)| (k, read_exif_header(&p)))
+            .collect();
+        assert!(apply_hydrated_exif(&mut shoot, headers));
+        // After hydration, ordered by EXIF capture time without dirtying .iv.json
+        assert_eq!(shoot.photos[0].stem, "IMG_LATE_NAME");
+        assert_eq!(shoot.photos[1].stem, "IMG_EARLY_NAME");
+        assert!(!shoot.manifest_dirty);
+        assert!(!dir.path().join(".iv.json").exists());
     }
 }

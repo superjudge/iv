@@ -95,6 +95,25 @@ pub fn read_exif_header(path: &Path) -> ExifHeader {
 
 fn read_exif_header_inner(path: &Path) -> Option<ExifHeader> {
     let mut file = File::open(path).ok()?;
+    let mut head = [0u8; 16];
+    let n = file.read(&mut head).ok()?;
+    if n < 4 {
+        return None;
+    }
+
+    // Fast path for JPEG: stream only up to the APP1 EXIF segment instead of reading 256 KB.
+    if head[0] == 0xFF && head[1] == 0xD8 {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut reader = std::io::BufReader::with_capacity(16 * 1024, file);
+        let exif = Reader::new()
+            .continue_on_error(true)
+            .read_from_container(&mut reader)
+            .or_else(|err| err.distill_partial_result(|_| {}))
+            .ok()?;
+        return Some(extract_exif_header(&exif));
+    }
+
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut prefix = Vec::new();
     (&mut file)
         .take(EXIF_HEADER_READ_LIMIT as u64)
@@ -125,7 +144,7 @@ fn read_exif_header_inner(path: &Path) -> Option<ExifHeader> {
     }
 
     // Fallback for Canon CR3 ISO-BMFF where EXIF lives in moov/uuid CMT1+CMT2 or PRVW box
-    if prefix.len() >= 12 && &prefix[4..8] == b"ftyp" {
+    if n >= 12 && &head[4..8] == b"ftyp" {
         return read_cr3_exif_header(&mut file);
     }
 
