@@ -650,13 +650,19 @@ pub fn show_status_bar(
                     }
 
                     if mode != Mode::Edit
-                        && active_photo.is_some()
-                        && ui
-                            .small_button("Edit")
-                            .on_hover_text("Enter Edit mode (e / ,e)")
-                            .clicked()
+                        && let Some(photo) = active_photo
                     {
-                        right_action = Some(StatusBarAction::ToggleEdit);
+                        let can_edit = photo.jpeg_path.is_some();
+                        let edit_resp = ui
+                            .add_enabled(
+                                can_edit,
+                                Button::new(RichText::new("Edit").size(11.0)).small(),
+                            )
+                            .on_hover_text("Enter Edit mode (e / ,e)")
+                            .on_disabled_hover_text("RAW-only photo: editing disabled");
+                        if can_edit && edit_resp.clicked() {
+                            right_action = Some(StatusBarAction::ToggleEdit);
+                        }
                     }
 
                     if ui

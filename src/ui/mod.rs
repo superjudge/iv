@@ -497,9 +497,14 @@ impl IvApp {
             Action::EnterEdit => {
                 self.help_open = false;
                 if let Some(photo) = self.active_photo().cloned() {
-                    self.grid_view = false;
-                    self.viewport.reset_view();
-                    self.key_router.set_aspect(photo.edit.aspect);
+                    if photo.jpeg_path.is_none() {
+                        self.exit_edit_mode();
+                        self.set_status("RAW-only photo: editing disabled (no JPEG)");
+                    } else {
+                        self.grid_view = false;
+                        self.viewport.reset_view();
+                        self.key_router.set_aspect(photo.edit.aspect);
+                    }
                 } else {
                     self.exit_edit_mode();
                     self.set_status("No photo selected to edit");
@@ -706,14 +711,24 @@ impl IvApp {
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
             self.active_idx = None;
+            self.exit_edit_mode();
             self.sync_router_aspect();
             return;
         }
         if self.active_idx.is_none_or(|idx| !filtered.contains(&idx)) {
             self.active_idx = Some(filtered[0]);
         }
+        self.exit_edit_if_uneditable();
         self.sync_router_aspect();
         self.ensure_active_exif_populated();
+    }
+
+    fn exit_edit_if_uneditable(&mut self) {
+        if self.key_router.mode() == Mode::Edit
+            && self.active_photo().is_none_or(|p| p.jpeg_path.is_none())
+        {
+            self.exit_edit_mode();
+        }
     }
 
     fn sync_router_aspect(&mut self) {
@@ -796,6 +811,7 @@ impl IvApp {
         self.active_idx = Some(filtered[next_pos]);
         self.viewport.reset_view();
         self.scroll_grid_to_active = true;
+        self.exit_edit_if_uneditable();
         self.sync_router_aspect();
         self.ensure_active_exif_populated();
         self.request_decode_window();
@@ -805,6 +821,7 @@ impl IvApp {
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
             self.active_idx = None;
+            self.exit_edit_mode();
             return;
         }
         let idx = if first {
@@ -815,6 +832,7 @@ impl IvApp {
         self.active_idx = Some(idx);
         self.viewport.reset_view();
         self.scroll_grid_to_active = true;
+        self.exit_edit_if_uneditable();
         self.sync_router_aspect();
         self.ensure_active_exif_populated();
         self.request_decode_window();
@@ -876,6 +894,7 @@ impl IvApp {
 
         self.sync_active_shoot_counts_into_drives();
         self.recompute_pending_count();
+        self.exit_edit_if_uneditable();
         self.sync_router_aspect();
         self.ensure_active_exif_populated();
         self.request_decode_window();
@@ -903,9 +922,15 @@ impl IvApp {
         let Some(shoot) = &mut self.shoot else {
             return;
         };
-        let Some(current) = shoot.photos.get(idx).map(|p| p.edit) else {
+        let Some(photo) = shoot.photos.get(idx) else {
             return;
         };
+        if photo.jpeg_path.is_none() {
+            self.exit_edit_mode();
+            self.set_status("RAW-only photo: editing disabled (no JPEG)");
+            return;
+        }
+        let current = photo.edit;
         let mut next = current;
         f(&mut next, dims);
         if next != current {
@@ -926,9 +951,15 @@ impl IvApp {
         let Some(shoot) = &mut self.shoot else {
             return;
         };
-        let Some(current) = shoot.photos.get(idx).map(|p| p.edit) else {
+        let Some(photo) = shoot.photos.get(idx) else {
             return;
         };
+        if photo.jpeg_path.is_none() {
+            self.exit_edit_mode();
+            self.set_status("RAW-only photo: editing disabled (no JPEG)");
+            return;
+        }
+        let current = photo.edit;
         if next != current {
             self.key_router.set_aspect(next.aspect);
             shoot.set_edit(idx, next);
@@ -1325,6 +1356,7 @@ impl IvApp {
         // 4. Collapsible right-hand Edit drawer
         if self.key_router.mode() == Mode::Edit
             && let Some(active) = self.active_photo()
+            && active.jpeg_path.is_some()
         {
             let dims = self.active_upright_dims();
             let current_edit = active.edit;
@@ -1416,6 +1448,7 @@ impl IvApp {
                 grid_pending_thumbs = grid_out.pending_thumbnails;
                 if let Some(clicked_idx) = grid_out.clicked_photo_idx {
                     self.active_idx = Some(clicked_idx);
+                    self.exit_edit_if_uneditable();
                     self.sync_router_aspect();
                     self.ensure_active_exif_populated();
                     self.request_decode_window();
@@ -1443,7 +1476,7 @@ impl IvApp {
                     .as_ref()
                     .map_or_else(|| active.key.clone(), |p| p.to_string_lossy().into_owned());
                 let mut draft_edit = active.edit;
-                let edit_mode = self.key_router.mode() == Mode::Edit;
+                let edit_mode = self.key_router.mode() == Mode::Edit && active.jpeg_path.is_some();
 
                 let changed = show_photo_viewport(
                     ui,
@@ -2060,5 +2093,99 @@ mod tests {
         assert_eq!(active.exif.iso, Some(400));
         assert!(!app.shoot().unwrap().manifest_dirty);
         assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), legacy_json);
+    }
+
+    #[test]
+    fn raw_only_photo_disables_edit_mode_mutations_and_exits_edit_on_navigation() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+
+        let mut jpg_bytes = Vec::new();
+        Encoder::new(&mut jpg_bytes, 85)
+            .encode(&[120u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(shoot_dir.join("A_JPEG.JPG"), &jpg_bytes).unwrap();
+        std::fs::write(shoot_dir.join("B_RAW_ONLY.RAF"), b"RAW_BYTES").unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir.clone()),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+        // Active is A_JPEG, move to B_RAW_ONLY
+        app.handle_key_event(KeyEvent {
+            key: "l".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().stem, "B_RAW_ONLY");
+        assert!(app.active_photo().unwrap().jpeg_path.is_none());
+
+        // Pressing 'e' or ',e' must NOT enter Edit mode
+        app.handle_key_event(KeyEvent {
+            key: "e".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.mode(), Mode::Normal);
+        assert!(
+            app.status_message
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("RAW-only"))
+        );
+
+        app.handle_key_event(KeyEvent {
+            key: ",".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        app.handle_key_event(KeyEvent {
+            key: "e".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.mode(), Mode::Normal);
+
+        // Programmatic edit mutations must do nothing and keep manifest clean
+        app.mutate_active_edit(|edit, _| edit.exposure_ev = 1.0);
+        app.apply_action(Action::RotateCw);
+        app.set_active_edit_direct(EditParams {
+            exposure_ev: 0.5,
+            ..Default::default()
+        });
+        assert!(app.active_photo().unwrap().edit.is_identity());
+        assert!(!app.shoot().unwrap().manifest_dirty);
+        assert!(!shoot_dir.join(".iv.json").exists());
+
+        // Enter Edit mode on A_JPEG, then navigate/filter onto B_RAW_ONLY -> auto-exits Edit mode
+        app.handle_key_event(KeyEvent {
+            key: "h".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().stem, "A_JPEG");
+        app.handle_key_event(KeyEvent {
+            key: "e".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.mode(), Mode::Edit);
+
+        // Mark A_JPEG as Kept, filter Unhandled -> lands on B_RAW_ONLY -> must exit Edit mode!
+        app.apply_action(Action::SetMark(Mark::Keep));
+        app.apply_action(Action::SetFilter(Filter::Unhandled));
+        assert_eq!(app.active_photo().unwrap().stem, "B_RAW_ONLY");
+        assert_eq!(app.mode(), Mode::Normal);
     }
 }
