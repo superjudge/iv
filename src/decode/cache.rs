@@ -297,10 +297,10 @@ impl DecodeCache {
     /// Returns `true` if thumbnail generation for `(path, max_edge)` already failed.
     pub fn is_thumb_failed(&self, path: &Path, max_edge: u32) -> bool {
         let state = self.shared.state.lock().unwrap();
-        state
-            .failed_thumbs
-            .keys()
-            .any(|(p, edge)| *edge == max_edge && p == path)
+        !state.failed_thumbs.is_empty()
+            && state
+                .failed_thumbs
+                .contains_key(&(path.to_path_buf(), max_edge))
     }
 
     /// Clears cached decode failures so previously broken files can be retried (e.g. on `:reload`).
