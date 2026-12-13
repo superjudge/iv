@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod raw_preview;
 
 use std::fs::File;

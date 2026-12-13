@@ -1,4 +1,5 @@
 pub mod execute;
+pub mod library;
 pub mod manifest;
 
 use std::collections::BTreeMap;
@@ -351,6 +352,39 @@ fn compare_photos(a: &PhotoItem, b: &PhotoItem) -> std::cmp::Ordering {
     }
 }
 
+fn resolve_pair_for_tracked(
+    candidates: DiscoveredCandidates,
+    rec: Option<&mut TrackedPhoto>,
+) -> Option<(String, FolderSlot, Option<PathBuf>, Option<PathBuf>, Mark)> {
+    if let Some(rec) = rec {
+        let preferred = rec.current_folder.or(rec.last_executed_folder);
+        let avoid = if preferred.is_none() && rec.mark_dirty {
+            Some(rec.mark.target_folder())
+        } else {
+            None
+        };
+        let jpeg = pick_candidate(candidates.jpegs, preferred, avoid);
+        let raw = pick_candidate(candidates.raws, preferred, avoid);
+        let (stem, physical_folder, jpeg_path, raw_path) = pair_candidates(jpeg, raw)?;
+        if !rec.mark_dirty && rec.last_executed_folder != Some(physical_folder) {
+            rec.mark = physical_folder.default_mark();
+            rec.last_executed_folder = Some(physical_folder);
+        }
+        Some((stem, physical_folder, jpeg_path, raw_path, rec.mark))
+    } else {
+        let jpeg = candidates.jpegs.into_iter().next();
+        let raw = candidates.raws.into_iter().next();
+        let (stem, physical_folder, jpeg_path, raw_path) = pair_candidates(jpeg, raw)?;
+        Some((
+            stem,
+            physical_folder,
+            jpeg_path,
+            raw_path,
+            physical_folder.default_mark(),
+        ))
+    }
+}
+
 fn reconcile_tracked(
     mut tracked: BTreeMap<String, TrackedPhoto>,
     discovered: BTreeMap<String, DiscoveredCandidates>,
@@ -360,24 +394,11 @@ fn reconcile_tracked(
 
     for (key, candidates) in discovered {
         let item = if let Some(mut rec) = tracked.remove(&key) {
-            let preferred = rec.current_folder.or(rec.last_executed_folder);
-            let avoid = if preferred.is_none() && rec.mark_dirty {
-                Some(rec.mark.target_folder())
-            } else {
-                None
-            };
-            let jpeg = pick_candidate(candidates.jpegs, preferred, avoid);
-            let raw = pick_candidate(candidates.raws, preferred, avoid);
-
-            let Some((stem, physical_folder, jpeg_path, raw_path)) = pair_candidates(jpeg, raw)
+            let Some((stem, physical_folder, jpeg_path, raw_path, mark)) =
+                resolve_pair_for_tracked(candidates, Some(&mut rec))
             else {
                 continue;
             };
-
-            if !rec.mark_dirty && rec.last_executed_folder != Some(physical_folder) {
-                rec.mark = physical_folder.default_mark();
-                rec.last_executed_folder = Some(physical_folder);
-            }
 
             let need_exif = !rec.exif_checked
                 || (!rec.had_jpeg && jpeg_path.is_some() && rec.capture_time.is_none());
@@ -393,7 +414,7 @@ fn reconcile_tracked(
                 jpeg_path,
                 raw_path,
                 physical_folder,
-                mark: rec.mark,
+                mark,
                 last_executed_folder: rec.last_executed_folder,
                 mark_dirty: rec.mark_dirty,
                 capture_time: rec.capture_time,
@@ -402,9 +423,8 @@ fn reconcile_tracked(
                 exports: rec.exports,
             }
         } else {
-            let jpeg = candidates.jpegs.into_iter().next();
-            let raw = candidates.raws.into_iter().next();
-            let Some((stem, physical_folder, jpeg_path, raw_path)) = pair_candidates(jpeg, raw)
+            let Some((stem, physical_folder, jpeg_path, raw_path, mark)) =
+                resolve_pair_for_tracked(candidates, None)
             else {
                 continue;
             };
@@ -421,7 +441,7 @@ fn reconcile_tracked(
                 jpeg_path,
                 raw_path,
                 physical_folder,
-                mark: physical_folder.default_mark(),
+                mark,
                 last_executed_folder: Some(physical_folder),
                 mark_dirty: false,
                 capture_time: header.capture_time,
@@ -444,6 +464,40 @@ fn reconcile_tracked(
 
     photos.sort_by(compare_photos);
     photos
+}
+
+/// Computes `ShootCounts` quickly from directory entries and `.iv.json` without reading EXIF headers or writing disk state.
+pub(crate) fn count_shoot_fast(root: &Path) -> Result<ShootCounts, ShootError> {
+    let discovered = scan_disk_photos(root)?;
+    let mut tracked = match load_manifest(root) {
+        Ok(Some(manifest)) => tracked_from_manifest(manifest),
+        Ok(None) => BTreeMap::new(),
+        Err(err) => {
+            tracing::warn!(
+                path = %root.display(),
+                error = %err,
+                "ignoring unreadable manifest during fast shoot count"
+            );
+            BTreeMap::new()
+        }
+    };
+
+    let mut counts = ShootCounts::default();
+    for (key, candidates) in discovered {
+        let mut rec = tracked.remove(&key);
+        let Some((_, _, _, _, mark)) = resolve_pair_for_tracked(candidates, rec.as_mut()) else {
+            continue;
+        };
+        counts.total += 1;
+        match mark {
+            Mark::Unmarked => counts.unhandled += 1,
+            Mark::Keep => counts.kept += 1,
+            Mark::Reject => counts.rejected += 1,
+            Mark::Trash => counts.trashed += 1,
+        }
+    }
+
+    Ok(counts)
 }
 
 /// Opens `root`, pairs RAW+JPEG stems, reconciles with `.iv.json`, and sorts chronologically.
