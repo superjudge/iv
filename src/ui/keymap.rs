@@ -192,29 +192,34 @@ impl KeyRouter {
     /// Returns `(section, keys, description)` entries for the `?` cheatsheet overlay.
     pub fn cheatsheet_entries(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         vec![
-            ("Normal", "l / j / Right", "Next photo"),
-            ("Normal", "h / k / Left", "Previous photo"),
-            ("Normal", "Up / Down", "Move up / down in grid"),
-            ("Normal", "[count]<motion>", "Repeat motion N times"),
+            ("Normal", "l / Right", "Next photo (pan right when 100% zoomed)"),
+            ("Normal", "h / Left", "Previous photo (pan left when 100% zoomed)"),
+            ("Normal", "j / Down", "Next photo / grid down / pan down when zoomed"),
+            ("Normal", "k / Up", "Prev photo / grid up / pan up when zoomed"),
+            ("Normal", "[count]<motion>", "Repeat motion N times (also scales zoom pan)"),
             ("Normal", "gg / G", "Jump to first / last photo"),
             ("Normal", "a / p", "Mark Keep"),
             ("Normal", "x", "Mark Reject"),
             ("Normal", "d", "Mark Trash"),
             ("Normal", "u", "Clear mark (Unmarked)"),
-            ("Normal", "z", "Toggle 100% zoom"),
+            ("Normal", "z", "Toggle 100% zoom (h/j/k/l or arrows to pan)"),
             ("Normal", "v", "Toggle grid view"),
-            ("Normal", "e / <localleader>e", "Enter Edit mode"),
+            ("Normal", "e / <localleader>e", "Enter Edit mode (JPEG only)"),
             ("Normal", ":", "Enter Command mode"),
             ("Normal", "?", "Toggle help overlay"),
-            ("Normal", "Esc", "Clear pending / exit zoom or mode"),
+            ("Normal", "Esc", "Clear pending / exit zoom, sidebar focus, or mode"),
+            ("Sidebar", "Tab", "Toggle focus between open sidebar and viewport"),
+            ("Sidebar", "j / k / Up / Down", "Move cursor through online shoots"),
+            ("Sidebar", "Enter / l / Right", "Open selected shoot & focus viewport"),
+            ("Sidebar", "Esc / <leader>s", "Unfocus or close sidebar"),
             ("Leader", "<leader>x", "Execute file moves & exports"),
-            ("Leader", "<leader>s", "Toggle library sidebar"),
+            ("Leader", "<leader>s", "Toggle & focus library sidebar"),
             (
                 "Leader",
                 "<leader>fa / fu / fk / fr / ft",
                 "Filter: all / unhandled / kept / rejected / trash",
             ),
-            ("Leader", "<leader>r", "Reload shoot"),
+            ("Leader", "<leader>r", "Reload shoot & config"),
             ("Edit", "r / R", "Rotate 90° CW / CCW"),
             ("Edit", "+ / -", "Adjust exposure ±0.1 EV"),
             ("Edit", "[ / ]", "Straighten -0.5° / +0.5°"),
@@ -225,7 +230,7 @@ impl KeyRouter {
             ("Command", ":w / :exec / :execute", "Execute file moves & exports"),
             ("Command", ":q / :quit", "Quit iv"),
             ("Command", ":filter <kind>", "Set gallery filter"),
-            ("Command", ":reload", "Reload current shoot"),
+            ("Command", ":reload", "Reload current shoot & config"),
             ("Command", ":open <path>", "Open shoot or image path"),
         ]
     }
@@ -292,10 +297,10 @@ impl KeyRouter {
             self.clear_pending();
 
             let action = match k {
-                "l" | "j" | "Right" => Action::MoveNext(count),
-                "h" | "k" | "Left" => Action::MovePrev(count),
-                "Up" => Action::MoveUp(count),
-                "Down" => Action::MoveDown(count),
+                "l" | "Right" => Action::MoveNext(count),
+                "h" | "Left" => Action::MovePrev(count),
+                "k" | "Up" => Action::MoveUp(count),
+                "j" | "Down" => Action::MoveDown(count),
                 "G" => Action::JumpLast,
                 "a" | "p" => Action::SetMark(Mark::Keep),
                 "x" => Action::SetMark(Mark::Reject),
@@ -599,8 +604,8 @@ mod tests {
         let mut r = KeyRouter::new(&UxConfig::default());
         assert_eq!(r.handle_key(key("l")), vec![Action::MoveNext(1)]);
         assert_eq!(r.handle_key(key("h")), vec![Action::MovePrev(1)]);
-        assert_eq!(r.handle_key(key("j")), vec![Action::MoveNext(1)]);
-        assert_eq!(r.handle_key(key("k")), vec![Action::MovePrev(1)]);
+        assert_eq!(r.handle_key(key("j")), vec![Action::MoveDown(1)]);
+        assert_eq!(r.handle_key(key("k")), vec![Action::MoveUp(1)]);
         assert_eq!(r.handle_key(key("Right")), vec![Action::MoveNext(1)]);
         assert_eq!(r.handle_key(key("Left")), vec![Action::MovePrev(1)]);
         assert_eq!(r.handle_key(key("Up")), vec![Action::MoveUp(1)]);

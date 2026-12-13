@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, Panel, RichText, ScrollArea, Sense, vec2};
+use egui::{Color32, Panel, RichText, ScrollArea, Sense, Stroke, vec2};
 
 use crate::shoot::ShootCounts;
 use crate::shoot::library::{DriveStatus, LibraryDriveState};
@@ -20,10 +20,14 @@ pub fn format_shoot_counts_label(counts: &ShootCounts) -> String {
 }
 
 /// Renders the collapsible library sidebar listing configured drives and shoot summaries.
+#[allow(clippy::too_many_arguments)]
 pub fn show_library_sidebar(
     ui: &mut egui::Ui,
     drives: &[LibraryDriveState],
     active_shoot_root: Option<&Path>,
+    selected_shoot_path: Option<&Path>,
+    sidebar_focused: bool,
+    scroll_to_selected: bool,
     config_path: &Path,
     library_scanning: bool,
 ) -> SidebarAction {
@@ -36,12 +40,25 @@ pub fn show_library_sidebar(
         .show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                let header_color = if sidebar_focused {
+                    Color32::from_rgb(56, 189, 248)
+                } else {
+                    Color32::from_rgb(148, 163, 184)
+                };
                 ui.label(
                     RichText::new("LIBRARY")
                         .strong()
                         .size(12.0)
-                        .color(Color32::from_rgb(148, 163, 184)),
+                        .color(header_color),
                 );
+                if sidebar_focused {
+                    ui.label(
+                        RichText::new("[j/k · Enter]")
+                            .monospace()
+                            .size(10.0)
+                            .color(Color32::from_rgb(125, 211, 252)),
+                    );
+                }
                 if library_scanning {
                     ui.spinner();
                 }
@@ -164,6 +181,9 @@ pub fn show_library_sidebar(
                         for shoot in &drive.shoots {
                             let is_active =
                                 active_shoot_root.is_some_and(|p| p == shoot.abs_path);
+                            let is_selected = !is_offline
+                                && sidebar_focused
+                                && selected_shoot_path.is_some_and(|p| p == shoot.abs_path);
                             let counts_label = format_shoot_counts_label(&shoot.counts);
 
                             let row_w = ui.available_width();
@@ -176,17 +196,35 @@ pub fn show_library_sidebar(
                                 },
                             );
 
+                            if is_selected && scroll_to_selected {
+                                resp.scroll_to_me(None);
+                            }
+
                             if is_active {
                                 ui.painter().rect_filled(
                                     rect,
                                     4.0,
                                     Color32::from_rgb(30, 58, 95),
                                 );
+                            } else if is_selected {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    Color32::from_rgb(36, 46, 62),
+                                );
                             } else if !is_offline && resp.hovered() {
                                 ui.painter().rect_filled(
                                     rect,
                                     4.0,
                                     Color32::from_rgb(32, 37, 46),
+                                );
+                            }
+                            if is_selected {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    4.0,
+                                    Stroke::new(1.5, Color32::from_rgb(56, 189, 248)),
+                                    egui::StrokeKind::Inside,
                                 );
                             }
 

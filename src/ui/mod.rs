@@ -69,6 +69,7 @@ fn is_non_text_special_key(key: Key) -> Option<&'static str> {
         Key::Enter => Some("Enter"),
         Key::Escape => Some("Escape"),
         Key::Backspace => Some("Backspace"),
+        Key::Tab => Some("Tab"),
         Key::ArrowLeft => Some("Left"),
         Key::ArrowRight => Some("Right"),
         Key::ArrowUp => Some("Up"),
@@ -258,6 +259,9 @@ pub struct IvApp {
     last_grid_cols: usize,
     scroll_grid_to_active: bool,
     sidebar_open: bool,
+    sidebar_focused: bool,
+    sidebar_selected_path: Option<PathBuf>,
+    scroll_sidebar_to_selected: bool,
     help_open: bool,
     straighten_dragging: bool,
     last_edit_at: Option<Instant>,
@@ -341,6 +345,7 @@ impl IvApp {
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 6));
         let key_router = KeyRouter::new(&config.ux);
         let sidebar_open = launch_target.is_none();
+        let sidebar_focused = sidebar_open;
 
         let drives = if sync_library_scan && !config.library_roots.is_empty() {
             scan_library(&config.library_roots, &library_cache_path)
@@ -368,6 +373,9 @@ impl IvApp {
             last_grid_cols: 4,
             scroll_grid_to_active: false,
             sidebar_open,
+            sidebar_focused,
+            sidebar_selected_path: None,
+            scroll_sidebar_to_selected: false,
             help_open: false,
             straighten_dragging: false,
             last_edit_at: None,
@@ -384,6 +392,7 @@ impl IvApp {
             egui_ctx,
         };
 
+        app.sync_sidebar_selection();
         if let Some(target) = launch_target {
             app.open_target(target);
         }
@@ -416,6 +425,14 @@ impl IvApp {
         self.sidebar_open
     }
 
+    pub fn sidebar_focused(&self) -> bool {
+        self.sidebar_focused
+    }
+
+    pub fn sidebar_selected_path(&self) -> Option<&Path> {
+        self.sidebar_selected_path.as_deref()
+    }
+
     pub fn drives(&self) -> &[LibraryDriveState] {
         &self.drives
     }
@@ -430,16 +447,30 @@ impl IvApp {
 
     /// Processes one `KeyEvent` through `KeyRouter` and applies any emitted actions.
     pub fn handle_key_event(&mut self, ev: KeyEvent) {
-        if self.key_router.mode() == Mode::Normal
-            && !ev.ctrl
-            && !ev.alt
-            && ev.key == "Enter"
-            && self.grid_view
-            && !self.help_open
-        {
-            self.grid_view = false;
-            self.viewport.reset_view();
-            return;
+        if self.key_router.mode() == Mode::Normal && !self.help_open && !ev.ctrl && !ev.alt {
+            if ev.key == "Tab" {
+                if self.sidebar_open {
+                    self.sidebar_focused = !self.sidebar_focused;
+                    if self.sidebar_focused {
+                        self.sync_sidebar_selection();
+                        self.scroll_sidebar_to_selected = true;
+                    }
+                }
+                return;
+            }
+            if ev.key == "Enter" {
+                if self.sidebar_open && self.sidebar_focused {
+                    if let Some(path) = self.sidebar_selected_path.clone() {
+                        self.open_target(&path);
+                    }
+                    return;
+                }
+                if self.grid_view {
+                    self.grid_view = false;
+                    self.viewport.reset_view();
+                    return;
+                }
+            }
         }
 
         let actions = self.key_router.handle_key(ev);
@@ -450,27 +481,83 @@ impl IvApp {
 
     /// Applies a semantic UI `Action`.
     pub fn apply_action(&mut self, action: Action) {
+        const ZOOM_PAN_STEP: f32 = 0.08;
+        let sidebar_nav = self.sidebar_open
+            && self.sidebar_focused
+            && self.key_router.mode() == Mode::Normal
+            && !self.help_open;
+        let zoom_pan_active = !sidebar_nav
+            && !self.grid_view
+            && self.key_router.mode() == Mode::Normal
+            && self.viewport.zoom_toggle;
+
         match action {
-            Action::MoveNext(n) => self.move_in_filtered(n as isize),
-            Action::MovePrev(n) => self.move_in_filtered(-(n as isize)),
-            Action::MoveUp(n) => {
-                let step = if self.grid_view {
-                    n.saturating_mul(self.last_grid_cols.max(1))
+            Action::MoveNext(n) => {
+                if sidebar_nav {
+                    if let Some(path) = self.sidebar_selected_path.clone() {
+                        self.open_target(&path);
+                    }
+                } else if zoom_pan_active {
+                    self.viewport
+                        .pan_by(-ZOOM_PAN_STEP * (n.max(1) as f32), 0.0);
                 } else {
-                    n
-                };
-                self.move_in_filtered(-(step as isize));
+                    self.move_in_filtered(n as isize);
+                }
+            }
+            Action::MovePrev(n) => {
+                if sidebar_nav {
+                    // Left/h in focused sidebar leaves shoot selection untouched
+                } else if zoom_pan_active {
+                    self.viewport
+                        .pan_by(ZOOM_PAN_STEP * (n.max(1) as f32), 0.0);
+                } else {
+                    self.move_in_filtered(-(n as isize));
+                }
+            }
+            Action::MoveUp(n) => {
+                if sidebar_nav {
+                    self.move_sidebar_selection(-(n as isize));
+                } else if zoom_pan_active {
+                    self.viewport
+                        .pan_by(0.0, ZOOM_PAN_STEP * (n.max(1) as f32));
+                } else {
+                    let step = if self.grid_view {
+                        n.saturating_mul(self.last_grid_cols.max(1))
+                    } else {
+                        n
+                    };
+                    self.move_in_filtered(-(step as isize));
+                }
             }
             Action::MoveDown(n) => {
-                let step = if self.grid_view {
-                    n.saturating_mul(self.last_grid_cols.max(1))
+                if sidebar_nav {
+                    self.move_sidebar_selection(n as isize);
+                } else if zoom_pan_active {
+                    self.viewport
+                        .pan_by(0.0, -ZOOM_PAN_STEP * (n.max(1) as f32));
                 } else {
-                    n
-                };
-                self.move_in_filtered(step as isize);
+                    let step = if self.grid_view {
+                        n.saturating_mul(self.last_grid_cols.max(1))
+                    } else {
+                        n
+                    };
+                    self.move_in_filtered(step as isize);
+                }
             }
-            Action::JumpFirst => self.jump_filtered(true),
-            Action::JumpLast => self.jump_filtered(false),
+            Action::JumpFirst => {
+                if sidebar_nav {
+                    self.jump_sidebar_selection(true);
+                } else {
+                    self.jump_filtered(true);
+                }
+            }
+            Action::JumpLast => {
+                if sidebar_nav {
+                    self.jump_sidebar_selection(false);
+                } else {
+                    self.jump_filtered(false);
+                }
+            }
             Action::SetMark(mark) => self.mark_active_photo(mark),
             Action::ToggleZoom => {
                 if self.active_photo().is_some() && self.key_router.mode() == Mode::Normal {
@@ -484,6 +571,7 @@ impl IvApp {
             }
             Action::ToggleGrid => {
                 if self.shoot.is_some() {
+                    self.sidebar_focused = false;
                     self.grid_view = !self.grid_view;
                     self.viewport.reset_view();
                     if self.grid_view {
@@ -493,6 +581,13 @@ impl IvApp {
             }
             Action::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
+                if self.sidebar_open {
+                    self.sidebar_focused = true;
+                    self.sync_sidebar_selection();
+                    self.scroll_sidebar_to_selected = true;
+                } else {
+                    self.sidebar_focused = false;
+                }
             }
             Action::EnterEdit => {
                 self.help_open = false;
@@ -501,6 +596,7 @@ impl IvApp {
                         self.exit_edit_mode();
                         self.set_status("RAW-only photo: editing disabled (no JPEG)");
                     } else {
+                        self.sidebar_focused = false;
                         self.grid_view = false;
                         self.viewport.reset_view();
                         self.key_router.set_aspect(photo.edit.aspect);
@@ -513,6 +609,8 @@ impl IvApp {
             Action::ExitToNormal => {
                 if self.help_open {
                     self.help_open = false;
+                } else if self.sidebar_focused {
+                    self.sidebar_focused = false;
                 } else if self.viewport.is_zoomed() {
                     self.viewport.reset_view();
                 }
@@ -620,6 +718,7 @@ impl IvApp {
                     self.library_scanning = false;
                     self.library_rx = None;
                     self.sync_active_shoot_counts_into_drives();
+                    self.sync_sidebar_selection();
                     updated = true;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -1017,6 +1116,7 @@ impl IvApp {
 
                 self.shoot = Some(shoot);
                 self.active_idx = selected_idx;
+                self.sidebar_focused = false;
                 self.lazy_exif_checked.clear();
                 self.exit_edit_mode();
                 self.filter = Filter::All;
@@ -1028,6 +1128,7 @@ impl IvApp {
                 self.grid.clear();
                 self.viewport.reset_view();
                 self.sync_active_shoot_counts_into_drives();
+                self.sync_sidebar_selection();
                 self.recompute_pending_count();
                 self.sync_router_aspect();
                 self.ensure_active_exif_populated();
@@ -1163,6 +1264,72 @@ impl IvApp {
             .expect("failed to spawn execute thread");
     }
 
+    fn online_shoot_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for drive in &self.drives {
+            if drive.status == DriveStatus::Online {
+                for shoot in &drive.shoots {
+                    paths.push(shoot.abs_path.clone());
+                }
+            }
+        }
+        paths
+    }
+
+    fn sync_sidebar_selection(&mut self) {
+        let online = self.online_shoot_paths();
+        if online.is_empty() {
+            self.sidebar_selected_path = None;
+            return;
+        }
+        if let Some(sel) = &self.sidebar_selected_path
+            && online.iter().any(|p| p == sel)
+        {
+            return;
+        }
+        if let Some(shoot) = &self.shoot
+            && online.iter().any(|p| p == &shoot.root)
+        {
+            self.sidebar_selected_path = Some(shoot.root.clone());
+            return;
+        }
+        self.sidebar_selected_path = online.into_iter().next();
+    }
+
+    fn move_sidebar_selection(&mut self, delta: isize) {
+        let online = self.online_shoot_paths();
+        if online.is_empty() {
+            self.sidebar_selected_path = None;
+            return;
+        }
+        let cur = self
+            .sidebar_selected_path
+            .as_ref()
+            .and_then(|sel| online.iter().position(|p| p == sel))
+            .unwrap_or(0);
+        let next = if delta >= 0 {
+            cur.saturating_add(delta as usize).min(online.len() - 1)
+        } else {
+            cur.saturating_sub((-delta) as usize)
+        };
+        self.sidebar_selected_path = Some(online[next].clone());
+        self.scroll_sidebar_to_selected = true;
+    }
+
+    fn jump_sidebar_selection(&mut self, first: bool) {
+        let online = self.online_shoot_paths();
+        if online.is_empty() {
+            self.sidebar_selected_path = None;
+            return;
+        }
+        self.sidebar_selected_path = if first {
+            online.into_iter().next()
+        } else {
+            online.into_iter().last()
+        };
+        self.scroll_sidebar_to_selected = true;
+    }
+
     fn sync_active_shoot_counts_into_drives(&mut self) {
         let Some(shoot) = &self.shoot else {
             return;
@@ -1264,6 +1431,9 @@ impl IvApp {
                 self.handle_key_event(kev);
             }
             if in_cmd || had_keys {
+                let consume_tab = self.key_router.mode() == Mode::Normal
+                    && self.sidebar_open
+                    && !self.help_open;
                 ctx.input_mut(|i| {
                     i.events.retain(|ev| match ev {
                         egui::Event::Text(_) => false,
@@ -1276,7 +1446,7 @@ impl IvApp {
                             {
                                 true
                             } else {
-                                *key == Key::Tab
+                                *key == Key::Tab && !consume_tab
                             }
                         }
                         _ => true,
@@ -1339,17 +1509,27 @@ impl IvApp {
         // 3. Collapsible Library Sidebar
         if self.sidebar_open {
             let active_root = self.shoot.as_ref().map(|s| s.root.clone());
+            let scroll_sidebar = std::mem::take(&mut self.scroll_sidebar_to_selected);
             match show_library_sidebar(
                 ui,
                 &self.drives,
                 active_root.as_deref(),
+                self.sidebar_selected_path.as_deref(),
+                self.sidebar_focused,
+                scroll_sidebar,
                 &self.config_path,
                 self.library_scanning,
             ) {
                 SidebarAction::None => {}
-                SidebarAction::OpenShoot(path) => self.open_target(&path),
+                SidebarAction::OpenShoot(path) => {
+                    self.sidebar_selected_path = Some(path.clone());
+                    self.open_target(&path);
+                }
                 SidebarAction::RefreshLibrary => self.reload_current(),
-                SidebarAction::Collapse => self.sidebar_open = false,
+                SidebarAction::Collapse => {
+                    self.sidebar_open = false;
+                    self.sidebar_focused = false;
+                }
             }
         }
 
@@ -2187,5 +2367,230 @@ mod tests {
         app.apply_action(Action::SetFilter(Filter::Unhandled));
         assert_eq!(app.active_photo().unwrap().stem, "B_RAW_ONLY");
         assert_eq!(app.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn zoom_toggle_routes_hjkl_and_arrows_to_pan_without_switching_photos() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        for name in ["A.JPG", "B.JPG"] {
+            let mut buf = Vec::new();
+            Encoder::new(&mut buf, 85)
+                .encode(&[128u8; 32 * 24 * 3], 32, 24, ColorType::Rgb)
+                .unwrap();
+            std::fs::write(shoot_dir.join(name), buf).unwrap();
+        }
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+        assert_eq!(app.active_photo().unwrap().stem, "A");
+
+        // Enter 100% zoom with 'z'
+        app.handle_key_event(KeyEvent {
+            key: "z".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(app.viewport.zoom_toggle);
+        assert_eq!(app.viewport.pan, [0.0, 0.0]);
+
+        // h/j/k/l must pan instead of switching to B.JPG
+        app.handle_key_event(KeyEvent {
+            key: "l".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().stem, "A");
+        assert!(app.viewport.pan[0] < 0.0, "expected pan right (pan[0] < 0), got {:?}", app.viewport.pan);
+
+        app.handle_key_event(KeyEvent {
+            key: "h".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!((app.viewport.pan[0]).abs() < 1e-5);
+
+        app.handle_key_event(KeyEvent {
+            key: "j".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().stem, "A");
+        assert!(app.viewport.pan[1] < 0.0, "expected pan down (pan[1] < 0), got {:?}", app.viewport.pan);
+
+        app.handle_key_event(KeyEvent {
+            key: "k".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!((app.viewport.pan[1]).abs() < 1e-5);
+
+        // Count prefix + clamping at [-0.5, 0.5]
+        app.handle_key_event(KeyEvent {
+            key: "9".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        app.handle_key_event(KeyEvent {
+            key: "Left".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.viewport.pan[0], 0.5);
+
+        // Esc exits 100% zoom and resets pan, then l switches photo again
+        app.handle_key_event(KeyEvent {
+            key: "Escape".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(!app.viewport.zoom_toggle);
+        assert_eq!(app.viewport.pan, [0.0, 0.0]);
+        app.handle_key_event(KeyEvent {
+            key: "l".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().stem, "B");
+    }
+
+    #[test]
+    fn sidebar_keyboard_navigation_moves_through_online_shoots_opens_and_unfocuses() {
+        use crate::config::LibraryRoot;
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let online_root = dir.path().join("drive_online");
+        let shoot_1 = online_root.join("2026/01_first");
+        let shoot_2 = online_root.join("2026/02_second");
+        std::fs::create_dir_all(&shoot_1).unwrap();
+        std::fs::create_dir_all(&shoot_2).unwrap();
+
+        for (shoot, name) in [
+            (&shoot_1, "IMG_1A.JPG"),
+            (&shoot_1, "IMG_1B.JPG"),
+            (&shoot_2, "IMG_2A.JPG"),
+        ] {
+            let mut buf = Vec::new();
+            Encoder::new(&mut buf, 85)
+                .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
+                .unwrap();
+            std::fs::write(shoot.join(name), buf).unwrap();
+        }
+
+        let offline_root = dir.path().join("drive_offline_missing");
+        let cfg = Config {
+            library_roots: vec![
+                LibraryRoot {
+                    name: "Online".to_string(),
+                    path: online_root,
+                },
+                LibraryRoot {
+                    name: "Offline".to_string(),
+                    path: offline_root,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Launch in library mode: sidebar open and focused on first online shoot
+        let mut app = IvApp::new_headless(None, cfg, None, dir.path().join("cache.json"));
+        assert!(app.sidebar_open());
+        assert!(app.sidebar_focused());
+        assert_eq!(app.sidebar_selected_path(), Some(shoot_1.as_path()));
+
+        // Move down with 'j' to second online shoot, then open with Enter
+        app.handle_key_event(KeyEvent {
+            key: "j".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.sidebar_selected_path(), Some(shoot_2.as_path()));
+        app.handle_key_event(KeyEvent {
+            key: "Enter".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(
+            app.shoot().map(|s| s.root.as_path()),
+            Some(shoot_2.as_path())
+        );
+        assert!(!app.sidebar_focused());
+
+        // Tab focuses open sidebar, 'k' moves back up to shoot_1, 'l' opens shoot_1 & returns focus
+        app.handle_key_event(KeyEvent {
+            key: "Tab".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(app.sidebar_focused());
+        app.handle_key_event(KeyEvent {
+            key: "k".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.sidebar_selected_path(), Some(shoot_1.as_path()));
+        app.handle_key_event(KeyEvent {
+            key: "l".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(
+            app.shoot().map(|s| s.root.as_path()),
+            Some(shoot_1.as_path())
+        );
+        assert!(!app.sidebar_focused());
+
+        // Normal-mode 'j' switches photos in viewport when sidebar is NOT focused!
+        assert_eq!(app.active_photo().unwrap().stem, "IMG_1A");
+        app.handle_key_event(KeyEvent {
+            key: "j".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().stem, "IMG_1B");
+
+        // Tab focuses sidebar, Esc unfocuses without closing, <leader>s closes
+        app.handle_key_event(KeyEvent {
+            key: "Tab".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(app.sidebar_focused());
+        app.handle_key_event(KeyEvent {
+            key: "Escape".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(!app.sidebar_focused());
+        assert!(app.sidebar_open());
+        app.apply_action(Action::ToggleSidebar);
+        assert!(!app.sidebar_open());
     }
 }

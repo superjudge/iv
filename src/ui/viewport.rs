@@ -66,6 +66,12 @@ impl ViewportState {
         self.pan = [0.0, 0.0];
         self.active_crop_drag = None;
     }
+
+    /// Pans the zoomed viewport by `(dx, dy)` in normalized frame-UV units, clamped to `[-0.5, 0.5]`.
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan[0] = (self.pan[0] + dx).clamp(-0.5, 0.5);
+        self.pan[1] = (self.pan[1] + dy).clamp(-0.5, 0.5);
+    }
 }
 
 /// Computes the zoom factor where 1 source pixel maps to 1 physical framebuffer pixel.
