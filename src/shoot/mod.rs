@@ -1,0 +1,1143 @@
+pub mod manifest;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::DirEntry;
+use std::path::{Path, PathBuf};
+
+use chrono::NaiveDateTime;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::config::{ExportFormat, ExportPreset};
+use crate::decode::{is_jpeg_ext, is_raw_ext, is_supported_ext, read_exif_header};
+use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
+
+use self::manifest::{
+    ExportRecord, MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, load_manifest,
+    save_manifest_atomic,
+};
+
+const ALL_FOLDER_SLOTS: [FolderSlot; 4] = [
+    FolderSlot::Selected,
+    FolderSlot::Rejected,
+    FolderSlot::Trash,
+    FolderSlot::Root,
+];
+
+/// Errors returned while discovering, loading, reconciling, or persisting shoots.
+#[derive(Debug, Error)]
+pub enum ShootError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("manifest JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("shoot path is not a directory: {0}")]
+    NotADirectory(PathBuf),
+
+    #[error("unsupported manifest version: {0}")]
+    UnsupportedManifestVersion(u32),
+}
+
+/// Logical photo item formed by pairing case-insensitive stems across JPEG and RAW files.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhotoItem {
+    pub key: String,
+    pub stem: String,
+    pub jpeg_path: Option<PathBuf>,
+    pub raw_path: Option<PathBuf>,
+    pub physical_folder: FolderSlot,
+    pub mark: Mark,
+    pub last_executed_folder: Option<FolderSlot>,
+    pub mark_dirty: bool,
+    pub capture_time: Option<NaiveDateTime>,
+    pub exif: ExifSummary,
+    pub edit: EditParams,
+    pub exports: BTreeMap<String, ExportRecord>,
+}
+
+/// Per-mark breakdown counts for a shoot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ShootCounts {
+    pub total: usize,
+    pub unhandled: usize,
+    pub kept: usize,
+    pub rejected: usize,
+    pub trashed: usize,
+}
+
+/// Loaded and reconciled shoot directory with staged in-memory edits and marks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shoot {
+    pub root: PathBuf,
+    pub photos: Vec<PhotoItem>,
+    pub manifest_dirty: bool,
+    pub had_manifest_on_disk: bool,
+    pub stale_exports_to_clean: Vec<(String, String)>,
+}
+
+fn canonical_stem_key(stem: &str) -> String {
+    stem.to_lowercase()
+}
+
+fn slot_dir(root: &Path, slot: FolderSlot) -> PathBuf {
+    match slot.subdir_name() {
+        Some(sub) => root.join(sub),
+        None => root.to_path_buf(),
+    }
+}
+
+fn path_folder_slot(root: &Path, file_path: &Path) -> Option<FolderSlot> {
+    let parent = file_path.parent()?;
+    ALL_FOLDER_SLOTS
+        .into_iter()
+        .find(|&slot| parent == slot_dir(root, slot))
+}
+
+fn is_dir_entry_file(entry: &DirEntry) -> bool {
+    entry.file_type().is_ok_and(|ft| {
+        if ft.is_symlink() {
+            entry.path().is_file()
+        } else {
+            ft.is_file()
+        }
+    })
+}
+
+fn is_dir_entry_dir(entry: &DirEntry) -> bool {
+    entry.file_type().is_ok_and(|ft| {
+        if ft.is_symlink() {
+            entry.path().is_dir()
+        } else {
+            ft.is_dir()
+        }
+    })
+}
+
+fn is_visible_photo_entry(entry: &DirEntry) -> bool {
+    let name = entry.file_name();
+    let Some(name_str) = name.to_str() else {
+        return false;
+    };
+    if name_str.starts_with('.') {
+        return false;
+    }
+    if !is_dir_entry_file(entry) {
+        return false;
+    }
+    Path::new(name_str)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_supported_ext)
+}
+
+/// Returns `true` if `dir` directly contains supported images, `.iv.json`, `selected/`, or `rejected/`.
+pub fn is_shoot_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == MANIFEST_FILENAME && is_dir_entry_file(&entry) {
+            return true;
+        }
+        if (name_str == "selected" || name_str == "rejected") && is_dir_entry_dir(&entry) {
+            return true;
+        }
+        if is_visible_photo_entry(&entry) {
+            return true;
+        }
+    }
+
+    false
+}
+
+struct DiscoveredFile {
+    folder: FolderSlot,
+    stem: String,
+    path: PathBuf,
+}
+
+struct DiscoveredPhoto {
+    key: String,
+    stem: String,
+    jpeg_path: Option<PathBuf>,
+    raw_path: Option<PathBuf>,
+    physical_folder: FolderSlot,
+}
+
+fn scan_disk_photos(root: &Path) -> Result<BTreeMap<String, DiscoveredPhoto>, ShootError> {
+    let meta = std::fs::metadata(root)?;
+    if !meta.is_dir() {
+        return Err(ShootError::NotADirectory(root.to_path_buf()));
+    }
+
+    let mut jpegs_by_key: BTreeMap<String, DiscoveredFile> = BTreeMap::new();
+    let mut raws_by_key: BTreeMap<String, DiscoveredFile> = BTreeMap::new();
+
+    for slot in ALL_FOLDER_SLOTS {
+        let dir = slot_dir(root, slot);
+        let read_dir = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(err) if slot != FolderSlot::Root && err.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            Err(_) if slot != FolderSlot::Root && !dir.is_dir() => continue,
+            Err(err) => return Err(ShootError::Io(err)),
+        };
+
+        let mut entries: Vec<DirEntry> = read_dir.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            if !is_visible_photo_entry(&entry) {
+                continue;
+            }
+            let path = entry.path();
+            let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            let key = canonical_stem_key(&stem);
+
+            if is_jpeg_ext(ext) {
+                jpegs_by_key.entry(key).or_insert(DiscoveredFile {
+                    folder: slot,
+                    stem,
+                    path,
+                });
+            } else if is_raw_ext(ext) {
+                raws_by_key.entry(key).or_insert(DiscoveredFile {
+                    folder: slot,
+                    stem,
+                    path,
+                });
+            }
+        }
+    }
+
+    let keys: BTreeSet<String> = jpegs_by_key
+        .keys()
+        .chain(raws_by_key.keys())
+        .cloned()
+        .collect();
+
+    let mut photos = BTreeMap::new();
+    for key in keys {
+        let jpeg = jpegs_by_key.remove(&key);
+        let raw = raws_by_key.remove(&key);
+
+        // When JPEG and RAW reside in different folders (e.g., interrupted manual move),
+        // prefer the JPEG's folder so execute moves the stray RAW alongside its JPEG.
+        let (stem, physical_folder, jpeg_path, raw_path) = match (jpeg, raw) {
+            (Some(j), Some(r)) => (j.stem, j.folder, Some(j.path), Some(r.path)),
+            (Some(j), None) => (j.stem, j.folder, Some(j.path), None),
+            (None, Some(r)) => (r.stem, r.folder, None, Some(r.path)),
+            (None, None) => continue,
+        };
+
+        photos.insert(
+            key.clone(),
+            DiscoveredPhoto {
+                key,
+                stem,
+                jpeg_path,
+                raw_path,
+                physical_folder,
+            },
+        );
+    }
+
+    Ok(photos)
+}
+
+struct TrackedPhoto {
+    had_jpeg: bool,
+    mark: Mark,
+    last_executed_folder: Option<FolderSlot>,
+    mark_dirty: bool,
+    capture_time: Option<NaiveDateTime>,
+    exif: ExifSummary,
+    edit: EditParams,
+    exports: BTreeMap<String, ExportRecord>,
+    exif_checked: bool,
+}
+
+fn tracked_from_manifest(manifest: Manifest) -> BTreeMap<String, TrackedPhoto> {
+    let mut tracked = BTreeMap::new();
+    for (raw_key, rec) in manifest.photos {
+        let key = if rec.stem.is_empty() {
+            canonical_stem_key(&raw_key)
+        } else {
+            canonical_stem_key(&rec.stem)
+        };
+        if raw_key == key || !tracked.contains_key(&key) {
+            tracked.insert(
+                key,
+                TrackedPhoto {
+                    had_jpeg: false,
+                    mark: rec.mark,
+                    last_executed_folder: rec.last_executed_folder,
+                    mark_dirty: rec.mark_dirty,
+                    exif_checked: rec.capture_time.is_some(),
+                    capture_time: rec.capture_time,
+                    exif: ExifSummary::default(),
+                    edit: rec.edit,
+                    exports: rec.exports,
+                },
+            );
+        }
+    }
+    tracked
+}
+
+fn tracked_from_shoot_photos(photos: Vec<PhotoItem>) -> BTreeMap<String, TrackedPhoto> {
+    let mut tracked = BTreeMap::new();
+    for item in photos {
+        tracked.insert(
+            item.key,
+            TrackedPhoto {
+                had_jpeg: item.jpeg_path.is_some(),
+                mark: item.mark,
+                last_executed_folder: item.last_executed_folder,
+                mark_dirty: item.mark_dirty,
+                capture_time: item.capture_time,
+                exif: item.exif,
+                edit: item.edit,
+                exports: item.exports,
+                exif_checked: true,
+            },
+        );
+    }
+    tracked
+}
+
+fn compare_photos(a: &PhotoItem, b: &PhotoItem) -> std::cmp::Ordering {
+    match (a.capture_time, b.capture_time) {
+        (Some(ta), Some(tb)) => ta
+            .cmp(&tb)
+            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.stem.cmp(&b.stem)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.key.cmp(&b.key).then_with(|| a.stem.cmp(&b.stem)),
+    }
+}
+
+fn reconcile_tracked(
+    mut tracked: BTreeMap<String, TrackedPhoto>,
+    discovered: BTreeMap<String, DiscoveredPhoto>,
+    stale_exports_to_clean: &mut Vec<(String, String)>,
+) -> Vec<PhotoItem> {
+    let mut photos = Vec::with_capacity(discovered.len());
+
+    for (key, d) in discovered {
+        let item = if let Some(mut rec) = tracked.remove(&key) {
+            if !rec.mark_dirty && rec.last_executed_folder != Some(d.physical_folder) {
+                rec.mark = d.physical_folder.default_mark();
+                rec.last_executed_folder = Some(d.physical_folder);
+            }
+
+            let need_exif = !rec.exif_checked
+                || (!rec.had_jpeg && d.jpeg_path.is_some() && rec.capture_time.is_none());
+            if need_exif && let Some(exif_path) = d.jpeg_path.as_deref().or(d.raw_path.as_deref()) {
+                let header = read_exif_header(exif_path);
+                rec.capture_time = header.capture_time;
+                rec.exif = header.summary;
+            }
+
+            PhotoItem {
+                key: d.key,
+                stem: d.stem,
+                jpeg_path: d.jpeg_path,
+                raw_path: d.raw_path,
+                physical_folder: d.physical_folder,
+                mark: rec.mark,
+                last_executed_folder: rec.last_executed_folder,
+                mark_dirty: rec.mark_dirty,
+                capture_time: rec.capture_time,
+                exif: rec.exif,
+                edit: rec.edit,
+                exports: rec.exports,
+            }
+        } else {
+            let header = d
+                .jpeg_path
+                .as_deref()
+                .or(d.raw_path.as_deref())
+                .map(read_exif_header)
+                .unwrap_or_default();
+
+            PhotoItem {
+                key: d.key,
+                stem: d.stem,
+                jpeg_path: d.jpeg_path,
+                raw_path: d.raw_path,
+                physical_folder: d.physical_folder,
+                mark: d.physical_folder.default_mark(),
+                last_executed_folder: Some(d.physical_folder),
+                mark_dirty: false,
+                capture_time: header.capture_time,
+                exif: header.summary,
+                edit: EditParams::default(),
+                exports: BTreeMap::new(),
+            }
+        };
+        photos.push(item);
+    }
+
+    for (_, missing) in tracked {
+        for (preset, export_rec) in missing.exports {
+            let pair = (preset, export_rec.filename);
+            if !stale_exports_to_clean.contains(&pair) {
+                stale_exports_to_clean.push(pair);
+            }
+        }
+    }
+
+    photos.sort_by(compare_photos);
+    photos
+}
+
+/// Opens `root`, pairs RAW+JPEG stems, reconciles with `.iv.json`, and sorts chronologically.
+///
+/// Never creates or modifies `.iv.json` on disk.
+pub fn open_shoot(root: &Path) -> Result<Shoot, ShootError> {
+    let discovered = scan_disk_photos(root)?;
+    let manifest_opt = load_manifest(root)?;
+    let had_manifest_on_disk = manifest_opt.is_some();
+    let tracked = manifest_opt.map(tracked_from_manifest).unwrap_or_default();
+
+    let mut stale_exports_to_clean = Vec::new();
+    let photos = reconcile_tracked(tracked, discovered, &mut stale_exports_to_clean);
+
+    Ok(Shoot {
+        root: root.to_path_buf(),
+        photos,
+        manifest_dirty: false,
+        had_manifest_on_disk,
+        stale_exports_to_clean,
+    })
+}
+
+/// Reconciles external disk additions, moves, and deletions into `shoot` in place
+/// without discarding staged in-memory edits or dirty marks.
+pub fn reconcile_shoot_in_place(shoot: &mut Shoot) -> Result<(), ShootError> {
+    let discovered = scan_disk_photos(&shoot.root)?;
+    let prev_photos = std::mem::take(&mut shoot.photos);
+    let tracked = tracked_from_shoot_photos(prev_photos);
+    shoot.photos = reconcile_tracked(tracked, discovered, &mut shoot.stale_exports_to_clean);
+    Ok(())
+}
+
+fn export_matches_format(filename: &str, format: ExportFormat) -> bool {
+    let Some(ext) = Path::new(filename).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    match format {
+        ExportFormat::Jpeg => is_jpeg_ext(ext),
+        ExportFormat::Webp => ext.eq_ignore_ascii_case("webp"),
+    }
+}
+
+impl Shoot {
+    /// Serializes current in-memory shoot state into a `Manifest`.
+    pub fn to_manifest(&self) -> Manifest {
+        let mut photos = BTreeMap::new();
+        for item in &self.photos {
+            photos.insert(
+                item.key.clone(),
+                PhotoRecord {
+                    stem: item.stem.clone(),
+                    mark: item.mark,
+                    last_executed_folder: item.last_executed_folder,
+                    mark_dirty: item.mark_dirty,
+                    capture_time: item.capture_time,
+                    edit: item.edit,
+                    exports: item.exports.clone(),
+                },
+            );
+        }
+        Manifest {
+            version: MANIFEST_VERSION,
+            photos,
+        }
+    }
+
+    /// Computes effective photo counts across culling marks.
+    pub fn counts(&self) -> ShootCounts {
+        let mut counts = ShootCounts {
+            total: self.photos.len(),
+            ..Default::default()
+        };
+        for photo in &self.photos {
+            match photo.mark {
+                Mark::Unmarked => counts.unhandled += 1,
+                Mark::Keep => counts.kept += 1,
+                Mark::Reject => counts.rejected += 1,
+                Mark::Trash => counts.trashed += 1,
+            }
+        }
+        counts
+    }
+
+    /// Counts pending execute work: pending moves, enabled presets needing export,
+    /// and stale tracked exports queued for cleanup.
+    pub fn pending_change_count(&self, enabled_presets: &[ExportPreset]) -> usize {
+        let mut count = self.stale_exports_to_clean.len();
+
+        for photo in &self.photos {
+            let target = photo.mark.target_folder();
+            let jpeg_needs_move = photo.jpeg_path.is_some() && photo.physical_folder != target;
+            let raw_needs_move = photo
+                .raw_path
+                .as_deref()
+                .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
+            if jpeg_needs_move || raw_needs_move {
+                count += 1;
+            }
+
+            if photo.mark == Mark::Keep && photo.jpeg_path.is_some() {
+                for preset in enabled_presets.iter().filter(|p| p.enabled) {
+                    let is_up_to_date = photo.exports.get(&preset.name).is_some_and(|rec| {
+                        !rec.fingerprint.is_empty()
+                            && export_matches_format(&rec.filename, preset.format)
+                            && self
+                                .root
+                                .join("exported")
+                                .join(&preset.name)
+                                .join(&rec.filename)
+                                .is_file()
+                    });
+                    if !is_up_to_date {
+                        count += 1;
+                    }
+                }
+            } else if !photo.exports.is_empty() {
+                count += photo.exports.len();
+            }
+        }
+
+        count
+    }
+
+    /// Stages a culling mark change at `index`.
+    pub fn set_mark(&mut self, index: usize, mark: Mark) {
+        let Some(photo) = self.photos.get_mut(index) else {
+            return;
+        };
+        if photo.mark == mark {
+            return;
+        }
+        photo.mark = mark;
+        let target = mark.target_folder();
+        photo.mark_dirty =
+            photo.physical_folder != target || photo.last_executed_folder != Some(target);
+        self.manifest_dirty = true;
+    }
+
+    /// Stages non-destructive edits at `index`.
+    pub fn set_edit(&mut self, index: usize, edit: EditParams) {
+        let Some(photo) = self.photos.get_mut(index) else {
+            return;
+        };
+        if photo.edit == edit {
+            return;
+        }
+        photo.edit = edit;
+        for rec in photo.exports.values_mut() {
+            rec.fingerprint.clear();
+        }
+        self.manifest_dirty = true;
+    }
+
+    /// Atomically persists `.iv.json` if in-memory changes are dirty.
+    pub fn save_if_dirty(&mut self) -> Result<(), ShootError> {
+        if !self.manifest_dirty {
+            return Ok(());
+        }
+        let manifest = self.to_manifest();
+        save_manifest_atomic(&self.root, &manifest)?;
+        self.manifest_dirty = false;
+        self.had_manifest_on_disk = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ExportFormat;
+    use crate::shoot::manifest::{
+        MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, save_manifest_atomic,
+    };
+    use chrono::NaiveDate;
+    use exif::{Field, In, Tag, Value};
+    use img_parts::ImageEXIF;
+    use img_parts::jpeg::Jpeg;
+    use jpeg_encoder::{ColorType, Encoder};
+    use tempfile::TempDir;
+
+    fn make_jpeg_bytes(datetime_original: Option<&str>) -> Vec<u8> {
+        let mut jpeg_bytes = Vec::new();
+        let encoder = Encoder::new(&mut jpeg_bytes, 85);
+        encoder
+            .encode(&[128u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
+            .unwrap();
+
+        if let Some(dt) = datetime_original {
+            let mut writer = exif::experimental::Writer::new();
+            let field = Field {
+                tag: Tag::DateTimeOriginal,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
+            };
+            writer.push_field(&field);
+            let mut exif_cur = std::io::Cursor::new(Vec::new());
+            writer.write(&mut exif_cur, true).unwrap();
+
+            let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
+            jpeg.set_exif(Some(exif_cur.into_inner().into()));
+            let mut out = Vec::new();
+            jpeg.encoder().write_to(&mut out).unwrap();
+            out
+        } else {
+            jpeg_bytes
+        }
+    }
+
+    fn write_jpeg(path: &Path, datetime_original: Option<&str>) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, make_jpeg_bytes(datetime_original)).unwrap();
+    }
+
+    fn write_dummy_raw(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"DUMMY_RAW").unwrap();
+    }
+
+    fn sample_presets() -> Vec<ExportPreset> {
+        vec![
+            ExportPreset {
+                name: "social".to_string(),
+                format: ExportFormat::Jpeg,
+                max_long_edge: 2048,
+                quality: 88,
+                keep_exif: true,
+                strip_gps: true,
+                enabled: true,
+            },
+            ExportPreset {
+                name: "web".to_string(),
+                format: ExportFormat::Webp,
+                max_long_edge: 2560,
+                quality: 90,
+                keep_exif: true,
+                strip_gps: true,
+                enabled: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn pairs_case_insensitive_raw_and_jpeg_even_when_split_across_folders() {
+        let dir = TempDir::new().unwrap();
+        write_jpeg(&dir.path().join("selected/DSCF0123.JPG"), None);
+        write_dummy_raw(&dir.path().join("dscf0123.raf"));
+
+        let shoot = open_shoot(dir.path()).unwrap();
+        assert_eq!(shoot.photos.len(), 1);
+        let photo = &shoot.photos[0];
+        assert!(photo.jpeg_path.is_some());
+        assert!(photo.raw_path.is_some());
+        assert_eq!(photo.physical_folder, FolderSlot::Selected);
+        assert_eq!(photo.mark, Mark::Keep);
+        assert_eq!(photo.last_executed_folder, Some(FolderSlot::Selected));
+        assert_eq!(photo.stem, "DSCF0123");
+        assert_eq!(photo.key, "dscf0123");
+        // Stray RAW in root still needs moving into selected/
+        assert_eq!(shoot.pending_change_count(&[]), 1);
+
+        // Reverse split: JPEG in root, RAW in selected -> prefer JPEG's folder (Root)
+        let dir2 = TempDir::new().unwrap();
+        write_jpeg(&dir2.path().join("R0000100.jpg"), None);
+        write_dummy_raw(&dir2.path().join("selected/r0000100.DNG"));
+        let shoot2 = open_shoot(dir2.path()).unwrap();
+        assert_eq!(shoot2.photos.len(), 1);
+        assert_eq!(shoot2.photos[0].physical_folder, FolderSlot::Root);
+        assert_eq!(shoot2.photos[0].mark, Mark::Unmarked);
+        assert_eq!(shoot2.pending_change_count(&[]), 1);
+    }
+
+    #[test]
+    fn sorts_by_exif_capture_time_interleaving_two_cameras_with_filename_fallback() {
+        let dir = TempDir::new().unwrap();
+        write_jpeg(
+            &dir.path().join("DSCF0002.JPG"),
+            Some("2026:12:13 10:00:05"),
+        );
+        write_jpeg(
+            &dir.path().join("R0000001.JPG"),
+            Some("2026:12:13 10:00:02"),
+        );
+        write_jpeg(&dir.path().join("B_NO_EXIF.JPG"), None);
+        write_jpeg(&dir.path().join("A_NO_EXIF.JPG"), None);
+
+        let shoot = open_shoot(dir.path()).unwrap();
+        let stems: Vec<&str> = shoot.photos.iter().map(|p| p.stem.as_str()).collect();
+        assert_eq!(
+            stems,
+            vec!["R0000001", "DSCF0002", "A_NO_EXIF", "B_NO_EXIF"]
+        );
+    }
+
+    #[test]
+    fn read_only_open_never_creates_manifest() {
+        let dir = TempDir::new().unwrap();
+        write_jpeg(&dir.path().join("IMG_0001.JPG"), None);
+
+        let mut shoot = open_shoot(dir.path()).unwrap();
+        assert!(!shoot.manifest_dirty);
+        assert!(!shoot.had_manifest_on_disk);
+        // Setting the same mark it already has must remain a no-op
+        shoot.set_mark(0, Mark::Unmarked);
+        shoot.save_if_dirty().unwrap();
+
+        assert!(!dir.path().join(MANIFEST_FILENAME).exists());
+    }
+
+    #[test]
+    fn reconcile_adopts_external_move_when_not_dirty_and_preserves_staged_mark_when_dirty() {
+        // Case A: mark_dirty == false, file manually moved from selected/ to rejected/
+        let dir_a = TempDir::new().unwrap();
+        write_jpeg(&dir_a.path().join("rejected/IMG_A.JPG"), None);
+        let mut photos_a = BTreeMap::new();
+        photos_a.insert(
+            "IMG_A".to_string(),
+            PhotoRecord {
+                stem: "IMG_A".to_string(),
+                mark: Mark::Keep,
+                last_executed_folder: Some(FolderSlot::Selected),
+                mark_dirty: false,
+                ..Default::default()
+            },
+        );
+        save_manifest_atomic(
+            dir_a.path(),
+            &Manifest {
+                version: MANIFEST_VERSION,
+                photos: photos_a,
+            },
+        )
+        .unwrap();
+
+        let shoot_a = open_shoot(dir_a.path()).unwrap();
+        assert_eq!(shoot_a.photos.len(), 1);
+        assert_eq!(shoot_a.photos[0].physical_folder, FolderSlot::Rejected);
+        assert_eq!(shoot_a.photos[0].mark, Mark::Reject);
+        assert_eq!(
+            shoot_a.photos[0].last_executed_folder,
+            Some(FolderSlot::Rejected)
+        );
+        assert!(!shoot_a.photos[0].mark_dirty);
+
+        // Case B: mark_dirty == true, file still in selected/ while staged mark is Reject
+        let dir_b = TempDir::new().unwrap();
+        write_jpeg(&dir_b.path().join("selected/IMG_B.JPG"), None);
+        let mut photos_b = BTreeMap::new();
+        photos_b.insert(
+            "img_b".to_string(),
+            PhotoRecord {
+                stem: "IMG_B".to_string(),
+                mark: Mark::Reject,
+                last_executed_folder: Some(FolderSlot::Selected),
+                mark_dirty: true,
+                ..Default::default()
+            },
+        );
+        save_manifest_atomic(
+            dir_b.path(),
+            &Manifest {
+                version: MANIFEST_VERSION,
+                photos: photos_b,
+            },
+        )
+        .unwrap();
+
+        let shoot_b = open_shoot(dir_b.path()).unwrap();
+        assert_eq!(shoot_b.photos.len(), 1);
+        assert_eq!(shoot_b.photos[0].physical_folder, FolderSlot::Selected);
+        assert_eq!(shoot_b.photos[0].mark, Mark::Reject);
+        assert!(shoot_b.photos[0].mark_dirty);
+    }
+
+    #[test]
+    fn prunes_externally_deleted_photos_and_queues_their_stale_exports() {
+        let dir = TempDir::new().unwrap();
+        write_jpeg(&dir.path().join("KEEP_IMG.JPG"), None);
+
+        let mut old_exports = BTreeMap::new();
+        old_exports.insert(
+            "social".to_string(),
+            ExportRecord {
+                filename: "OLD_IMG.jpg".to_string(),
+                fingerprint: "abc123".to_string(),
+            },
+        );
+        let mut photos = BTreeMap::new();
+        photos.insert(
+            "old_img".to_string(),
+            PhotoRecord {
+                stem: "OLD_IMG".to_string(),
+                mark: Mark::Keep,
+                last_executed_folder: Some(FolderSlot::Selected),
+                mark_dirty: false,
+                exports: old_exports,
+                ..Default::default()
+            },
+        );
+        save_manifest_atomic(
+            dir.path(),
+            &Manifest {
+                version: MANIFEST_VERSION,
+                photos,
+            },
+        )
+        .unwrap();
+
+        let shoot = open_shoot(dir.path()).unwrap();
+        assert_eq!(shoot.photos.len(), 1);
+        assert_eq!(shoot.photos[0].stem, "KEEP_IMG");
+        assert!(
+            shoot
+                .stale_exports_to_clean
+                .contains(&("social".to_string(), "OLD_IMG.jpg".to_string()))
+        );
+    }
+
+    #[test]
+    fn cached_capture_time_skips_exif_header_read_on_open() {
+        let dir = TempDir::new().unwrap();
+        // Put different EXIF timestamps on disk than cached in .iv.json
+        write_jpeg(&dir.path().join("A.JPG"), Some("2026:12:13 23:59:59"));
+        write_jpeg(&dir.path().join("B.JPG"), Some("2026:12:13 00:00:01"));
+
+        let t_a = NaiveDate::from_ymd_opt(2026, 1, 1)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let t_b = NaiveDate::from_ymd_opt(2026, 1, 1)
+            .unwrap()
+            .and_hms_opt(10, 0, 5)
+            .unwrap();
+
+        let mut photos = BTreeMap::new();
+        photos.insert(
+            "a".to_string(),
+            PhotoRecord {
+                stem: "A".to_string(),
+                capture_time: Some(t_a),
+                last_executed_folder: Some(FolderSlot::Root),
+                ..Default::default()
+            },
+        );
+        photos.insert(
+            "b".to_string(),
+            PhotoRecord {
+                stem: "B".to_string(),
+                capture_time: Some(t_b),
+                last_executed_folder: Some(FolderSlot::Root),
+                ..Default::default()
+            },
+        );
+        save_manifest_atomic(
+            dir.path(),
+            &Manifest {
+                version: MANIFEST_VERSION,
+                photos,
+            },
+        )
+        .unwrap();
+
+        let shoot = open_shoot(dir.path()).unwrap();
+        let stems: Vec<&str> = shoot.photos.iter().map(|p| p.stem.as_str()).collect();
+        assert_eq!(stems, vec!["A", "B"]);
+        assert_eq!(shoot.photos[0].capture_time, Some(t_a));
+        assert_eq!(shoot.photos[1].capture_time, Some(t_b));
+    }
+
+    #[test]
+    fn reconcile_shoot_in_place_preserves_staged_edits_and_marks_across_disk_changes() {
+        let dir = TempDir::new().unwrap();
+        write_jpeg(&dir.path().join("A.JPG"), None);
+        write_jpeg(&dir.path().join("selected/B.JPG"), None);
+        write_jpeg(&dir.path().join("D.JPG"), None);
+
+        let mut b_exports = BTreeMap::new();
+        b_exports.insert(
+            "social".to_string(),
+            ExportRecord {
+                filename: "B.jpg".to_string(),
+                fingerprint: "fp_b".to_string(),
+            },
+        );
+        let mut photos = BTreeMap::new();
+        photos.insert(
+            "b".to_string(),
+            PhotoRecord {
+                stem: "B".to_string(),
+                mark: Mark::Keep,
+                last_executed_folder: Some(FolderSlot::Selected),
+                exports: b_exports,
+                ..Default::default()
+            },
+        );
+        save_manifest_atomic(
+            dir.path(),
+            &Manifest {
+                version: MANIFEST_VERSION,
+                photos,
+            },
+        )
+        .unwrap();
+
+        let mut shoot = open_shoot(dir.path()).unwrap();
+        let idx_a = shoot.photos.iter().position(|p| p.stem == "A").unwrap();
+        shoot.set_mark(idx_a, Mark::Keep);
+        shoot.set_edit(
+            idx_a,
+            EditParams {
+                exposure_ev: 0.75,
+                ..Default::default()
+            },
+        );
+
+        // External disk mutations before calling reconcile_shoot_in_place (without saving .iv.json!)
+        std::fs::remove_file(dir.path().join("selected/B.JPG")).unwrap();
+        std::fs::create_dir_all(dir.path().join("rejected")).unwrap();
+        std::fs::rename(dir.path().join("D.JPG"), dir.path().join("rejected/D.JPG")).unwrap();
+        write_jpeg(&dir.path().join("C.JPG"), None);
+
+        reconcile_shoot_in_place(&mut shoot).unwrap();
+
+        let stems: Vec<&str> = shoot.photos.iter().map(|p| p.stem.as_str()).collect();
+        assert_eq!(stems, vec!["A", "C", "D"]);
+
+        let a = shoot.photos.iter().find(|p| p.stem == "A").unwrap();
+        assert_eq!(a.mark, Mark::Keep);
+        assert!(a.mark_dirty);
+        assert_eq!(a.edit.exposure_ev, 0.75);
+
+        let d = shoot.photos.iter().find(|p| p.stem == "D").unwrap();
+        assert_eq!(d.physical_folder, FolderSlot::Rejected);
+        assert_eq!(d.mark, Mark::Reject);
+        assert_eq!(d.last_executed_folder, Some(FolderSlot::Rejected));
+
+        assert_eq!(
+            shoot.stale_exports_to_clean,
+            vec![("social".to_string(), "B.jpg".to_string())]
+        );
+    }
+
+    #[test]
+    fn is_shoot_dir_counts_pending_changes_and_save_if_dirty_work_end_to_end() {
+        let empty = TempDir::new().unwrap();
+        assert!(!is_shoot_dir(empty.path()));
+
+        // Dotfile AppleDouble files and exported/ alone must not count as a shoot
+        std::fs::write(empty.path().join("._IMG_0001.JPG"), b"junk").unwrap();
+        std::fs::create_dir_all(empty.path().join("exported/social")).unwrap();
+        assert!(!is_shoot_dir(empty.path()));
+
+        let shoot_with_selected = TempDir::new().unwrap();
+        std::fs::create_dir(shoot_with_selected.path().join("selected")).unwrap();
+        assert!(is_shoot_dir(shoot_with_selected.path()));
+
+        let dir = TempDir::new().unwrap();
+        write_jpeg(&dir.path().join("A.JPG"), Some("2026:12:13 09:00:00"));
+        write_dummy_raw(&dir.path().join("B.RAF"));
+        write_jpeg(&dir.path().join("selected/C.JPG"), None);
+        assert!(is_shoot_dir(dir.path()));
+
+        // Pretend C was already exported cleanly for `social`
+        std::fs::create_dir_all(dir.path().join("exported/social")).unwrap();
+        std::fs::write(dir.path().join("exported/social/C.jpg"), b"exported").unwrap();
+        let mut c_exports = BTreeMap::new();
+        c_exports.insert(
+            "social".to_string(),
+            ExportRecord {
+                filename: "C.jpg".to_string(),
+                fingerprint: "fp_c".to_string(),
+            },
+        );
+        let mut init_photos = BTreeMap::new();
+        init_photos.insert(
+            "c".to_string(),
+            PhotoRecord {
+                stem: "C".to_string(),
+                mark: Mark::Keep,
+                last_executed_folder: Some(FolderSlot::Selected),
+                exports: c_exports,
+                ..Default::default()
+            },
+        );
+        save_manifest_atomic(
+            dir.path(),
+            &Manifest {
+                version: MANIFEST_VERSION,
+                photos: init_photos,
+            },
+        )
+        .unwrap();
+
+        let presets = sample_presets();
+        let mut shoot = open_shoot(dir.path()).unwrap();
+        assert_eq!(
+            shoot.counts(),
+            ShootCounts {
+                total: 3,
+                unhandled: 2,
+                kept: 1,
+                rejected: 0,
+                trashed: 0,
+            }
+        );
+        assert_eq!(shoot.pending_change_count(&presets), 0);
+
+        let idx_a = shoot.photos.iter().position(|p| p.stem == "A").unwrap();
+        let idx_b = shoot.photos.iter().position(|p| p.stem == "B").unwrap();
+        let idx_c = shoot.photos.iter().position(|p| p.stem == "C").unwrap();
+
+        // Mark JPEG A as Keep -> 1 move + 1 enabled preset export (`web` is disabled) = 2
+        shoot.set_mark(idx_a, Mark::Keep);
+        // Mark RAW-only B as Trash -> 1 move + 0 exports = 1
+        shoot.set_mark(idx_b, Mark::Trash);
+        // Edit already-exported C -> invalidates C's `social` fingerprint -> +1 export
+        shoot.set_edit(
+            idx_c,
+            EditParams {
+                exposure_ev: 0.4,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            shoot.counts(),
+            ShootCounts {
+                total: 3,
+                unhandled: 0,
+                kept: 2,
+                rejected: 0,
+                trashed: 1,
+            }
+        );
+        assert_eq!(shoot.pending_change_count(&presets), 4);
+
+        // Now mark C as Reject -> 1 move (selected->rejected) + 1 stale export cleanup (`C.jpg`) = 2
+        shoot.set_mark(idx_c, Mark::Reject);
+        assert_eq!(shoot.pending_change_count(&presets), 5);
+
+        assert!(shoot.manifest_dirty);
+        shoot.save_if_dirty().unwrap();
+        assert!(!shoot.manifest_dirty);
+        assert!(shoot.had_manifest_on_disk);
+
+        // Verify persisted manifest cached A's parsed EXIF capture_time and staged marks
+        let persisted = manifest::load_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            persisted.photos["a"].capture_time,
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 13)
+                    .unwrap()
+                    .and_hms_opt(9, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(persisted.photos["a"].mark, Mark::Keep);
+        assert!(persisted.photos["a"].mark_dirty);
+        assert_eq!(persisted.photos["b"].mark, Mark::Trash);
+        assert_eq!(persisted.photos["c"].mark, Mark::Reject);
+    }
+
+    #[test]
+    fn equal_capture_times_tiebreak_by_case_insensitive_stem_and_errors_on_non_dir() {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("not_a_dir.jpg");
+        write_jpeg(&file_path, None);
+        assert!(matches!(
+            open_shoot(&file_path),
+            Err(ShootError::NotADirectory(_))
+        ));
+        assert!(matches!(
+            open_shoot(&dir.path().join("missing_dir")),
+            Err(ShootError::Io(_))
+        ));
+
+        let shoot_dir = TempDir::new().unwrap();
+        write_jpeg(
+            &shoot_dir.path().join("b_same.jpg"),
+            Some("2026:12:13 12:00:00"),
+        );
+        write_jpeg(
+            &shoot_dir.path().join("A_SAME.JPG"),
+            Some("2026:12:13 12:00:00"),
+        );
+
+        let mut shoot = open_shoot(shoot_dir.path()).unwrap();
+        let stems: Vec<&str> = shoot.photos.iter().map(|p| p.stem.as_str()).collect();
+        assert_eq!(stems, vec!["A_SAME", "b_same"]);
+
+        // Toggling mark away and back to physical folder clears mark_dirty
+        shoot.set_mark(0, Mark::Keep);
+        assert!(shoot.photos[0].mark_dirty);
+        shoot.set_mark(0, Mark::Unmarked);
+        assert!(!shoot.photos[0].mark_dirty);
+    }
+
+    #[test]
+    fn reconcile_in_place_pairs_newly_added_jpeg_to_existing_raw_and_reads_exif() {
+        let dir = TempDir::new().unwrap();
+        write_dummy_raw(&dir.path().join("DSCF0777.RAF"));
+        let mut shoot = open_shoot(dir.path()).unwrap();
+        assert_eq!(shoot.photos[0].capture_time, None);
+        assert!(shoot.photos[0].jpeg_path.is_none());
+
+        write_jpeg(
+            &dir.path().join("selected/DSCF0777.JPG"),
+            Some("2026:12:13 15:30:00"),
+        );
+        reconcile_shoot_in_place(&mut shoot).unwrap();
+        assert_eq!(shoot.photos.len(), 1);
+        assert!(shoot.photos[0].jpeg_path.is_some());
+        assert!(shoot.photos[0].raw_path.is_some());
+        assert_eq!(shoot.photos[0].physical_folder, FolderSlot::Selected);
+        assert_eq!(shoot.photos[0].mark, Mark::Keep);
+        assert_eq!(
+            shoot.photos[0].capture_time,
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 13)
+                    .unwrap()
+                    .and_hms_opt(15, 30, 0)
+                    .unwrap()
+            )
+        );
+    }
+}
