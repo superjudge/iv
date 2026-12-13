@@ -1,0 +1,1090 @@
+pub mod raw_preview;
+
+use std::fs::File;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use chrono::{NaiveDate, NaiveDateTime};
+use exif::{Exif, In, Reader, Tag, Value};
+use thiserror::Error;
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+
+use crate::model::{ExifSummary, apply_exif_orientation_dims};
+
+const EXIF_HEADER_READ_LIMIT: usize = 256 * 1024;
+const FUJI_RAF_MAGIC: &[u8] = b"FUJIFILMCCD-RAW";
+const RAW_EXTENSIONS: &[&str] = &[
+    "raf", "dng", "arw", "cr2", "cr3", "nef", "orf", "rw2", "pef", "srw",
+];
+
+/// Errors produced while decoding JPEG files, extracting RAW previews, or reading photo files.
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JPEG decode error: {0}")]
+    Jpeg(String),
+
+    #[error("unsupported photo format: {0}")]
+    UnsupportedFormat(String),
+
+    #[error("no valid embedded JPEG preview found in RAW file: {0}")]
+    NoEmbeddedPreview(String),
+
+    #[error("invalid decoded image dimensions: {0}")]
+    InvalidDimensions(String),
+}
+
+/// Decoded upright RGBA8 sRGB image buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Header-only EXIF metadata extracted from an image or RAW file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExifHeader {
+    pub orientation: u16,
+    pub capture_time: Option<NaiveDateTime>,
+    pub summary: ExifSummary,
+}
+
+impl Default for ExifHeader {
+    fn default() -> Self {
+        Self {
+            orientation: 1,
+            capture_time: None,
+            summary: ExifSummary::default(),
+        }
+    }
+}
+
+/// Returns `true` for supported JPEG file extensions (case-insensitive, optional leading dot).
+pub fn is_jpeg_ext(ext: &str) -> bool {
+    let ext = ext.strip_prefix('.').unwrap_or(ext);
+    ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
+}
+
+/// Returns `true` for supported RAW camera file extensions (case-insensitive, optional leading dot).
+pub fn is_raw_ext(ext: &str) -> bool {
+    let ext = ext.strip_prefix('.').unwrap_or(ext);
+    RAW_EXTENSIONS
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+/// Returns `true` if `ext` is either a supported JPEG or RAW extension.
+pub fn is_supported_ext(ext: &str) -> bool {
+    is_jpeg_ext(ext) || is_raw_ext(ext)
+}
+
+/// Reads EXIF orientation, capture timestamp, and camera/exposure metadata from a file header.
+///
+/// Reads only a bounded header prefix (up to 256 KB) and never fails; missing or corrupt EXIF
+/// returns default values (`orientation = 1`).
+pub fn read_exif_header(path: &Path) -> ExifHeader {
+    read_exif_header_inner(path).unwrap_or_default()
+}
+
+fn read_exif_header_inner(path: &Path) -> Option<ExifHeader> {
+    let mut file = File::open(path).ok()?;
+    let mut prefix = Vec::new();
+    (&mut file)
+        .take(EXIF_HEADER_READ_LIMIT as u64)
+        .read_to_end(&mut prefix)
+        .ok()?;
+
+    if prefix.starts_with(FUJI_RAF_MAGIC) && prefix.len() >= 0x5C {
+        let jpeg_off = u64::from(u32::from_be_bytes([
+            prefix[0x54],
+            prefix[0x55],
+            prefix[0x56],
+            prefix[0x57],
+        ]));
+        if (jpeg_off as usize) < prefix.len() {
+            return parse_exif_from_container_bytes(&prefix[jpeg_off as usize..]);
+        }
+        file.seek(SeekFrom::Start(jpeg_off)).ok()?;
+        let mut jpeg_prefix = Vec::new();
+        (&mut file)
+            .take(EXIF_HEADER_READ_LIMIT as u64)
+            .read_to_end(&mut jpeg_prefix)
+            .ok()?;
+        return parse_exif_from_container_bytes(&jpeg_prefix);
+    }
+
+    if let Some(parsed) = parse_exif_from_container_bytes(&prefix) {
+        return Some(parsed);
+    }
+
+    // Fallback for Canon CR3 ISO-BMFF where EXIF lives in moov/uuid CMT1+CMT2 or PRVW box
+    if prefix.len() >= 12 && &prefix[4..8] == b"ftyp" {
+        return read_cr3_exif_header(&mut file);
+    }
+
+    None
+}
+
+fn parse_exif_from_container_bytes(bytes: &[u8]) -> Option<ExifHeader> {
+    let mut cursor = Cursor::new(bytes);
+    let exif = Reader::new()
+        .continue_on_error(true)
+        .read_from_container(&mut cursor)
+        .or_else(|err| err.distill_partial_result(|_| {}))
+        .ok()?;
+    Some(extract_exif_header(&exif))
+}
+
+fn exif_orientation_tag_from_bytes(bytes: &[u8]) -> Option<u16> {
+    let mut cursor = Cursor::new(bytes);
+    let exif = Reader::new()
+        .continue_on_error(true)
+        .read_from_container(&mut cursor)
+        .or_else(|err| err.distill_partial_result(|_| {}))
+        .ok()?;
+    let val = exif
+        .get_field(Tag::Orientation, In::PRIMARY)?
+        .value
+        .get_uint(0)?;
+    (1..=8).contains(&val).then_some(val as u16)
+}
+
+fn read_cr3_exif_header(file: &mut File) -> Option<ExifHeader> {
+    let file_len = file.metadata().ok()?.len();
+    let mut header = ExifHeader::default();
+    let mut found_any = false;
+    scan_cr3_exif_boxes(file, 0, file_len, 0, &mut header, &mut found_any);
+    found_any.then_some(header)
+}
+
+fn scan_cr3_exif_boxes(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    depth: u8,
+    out: &mut ExifHeader,
+    found_any: &mut bool,
+) {
+    if depth > 8 {
+        return;
+    }
+    let mut pos = start;
+    while let Some((box_type, payload_start, box_end)) =
+        raw_preview::read_isobmff_box_header(file, pos, end)
+    {
+        match &box_type {
+            b"moov" => scan_cr3_exif_boxes(file, payload_start, box_end, depth + 1, out, found_any),
+            b"uuid" if payload_start + 24 <= box_end => {
+                scan_cr3_exif_boxes(file, payload_start + 16, box_end, depth + 1, out, found_any);
+            }
+            b"CMT1" | b"CMT2" => {
+                let len = box_end - payload_start;
+                if len <= EXIF_HEADER_READ_LIMIT as u64
+                    && file.seek(SeekFrom::Start(payload_start)).is_ok()
+                {
+                    let mut raw = vec![0u8; len as usize];
+                    if file.read_exact(&mut raw).is_ok()
+                        && let Ok(exif) = Reader::new()
+                            .continue_on_error(true)
+                            .read_raw(raw)
+                            .or_else(|e| e.distill_partial_result(|_| {}))
+                    {
+                        let part = extract_exif_header(&exif);
+                        merge_exif_headers(out, part);
+                        *found_any = true;
+                    }
+                }
+            }
+            b"PRVW" if !*found_any => {
+                let len = (box_end - payload_start).min(EXIF_HEADER_READ_LIMIT as u64);
+                if len >= 4 && file.seek(SeekFrom::Start(payload_start)).is_ok() {
+                    let mut buf = vec![0u8; len as usize];
+                    if file.read_exact(&mut buf).is_ok()
+                        && let Some(soi) = buf.windows(2).position(|w| w == [0xFF, 0xD8])
+                        && let Some(part) = parse_exif_from_container_bytes(&buf[soi..])
+                    {
+                        merge_exif_headers(out, part);
+                        *found_any = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+}
+
+fn merge_exif_headers(dst: &mut ExifHeader, src: ExifHeader) {
+    if dst.orientation == 1 && src.orientation != 1 {
+        dst.orientation = src.orientation;
+    }
+    if dst.capture_time.is_none() {
+        dst.capture_time = src.capture_time;
+    }
+    if dst.summary.make.is_none() {
+        dst.summary.make = src.summary.make;
+    }
+    if dst.summary.model.is_none() {
+        dst.summary.model = src.summary.model;
+    }
+    if dst.summary.lens.is_none() {
+        dst.summary.lens = src.summary.lens;
+    }
+    if dst.summary.focal_length_mm.is_none() {
+        dst.summary.focal_length_mm = src.summary.focal_length_mm;
+    }
+    if dst.summary.aperture_f.is_none() {
+        dst.summary.aperture_f = src.summary.aperture_f;
+    }
+    if dst.summary.exposure_time_sec.is_none() {
+        dst.summary.exposure_time_sec = src.summary.exposure_time_sec;
+    }
+    if dst.summary.shutter.is_none() {
+        dst.summary.shutter = src.summary.shutter;
+    }
+    if dst.summary.iso.is_none() {
+        dst.summary.iso = src.summary.iso;
+    }
+    if dst.summary.copyright.is_none() {
+        dst.summary.copyright = src.summary.copyright;
+    }
+}
+
+fn extract_exif_header(exif: &Exif) -> ExifHeader {
+    let orientation = exif
+        .get_field(Tag::Orientation, In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .filter(|&v| (1..=8).contains(&v))
+        .map_or(1, |v| v as u16);
+
+    let capture_time = [Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime]
+        .into_iter()
+        .find_map(|tag| parse_exif_datetime_tag(exif, tag));
+
+    let make = read_ascii_tag(exif, Tag::Make, false);
+    let model = read_ascii_tag(exif, Tag::Model, false);
+    let lens = read_ascii_tag(exif, Tag::LensModel, false);
+    let focal_length_mm = read_positive_rational_f32(exif, Tag::FocalLength);
+    let aperture_f = read_positive_rational_f32(exif, Tag::FNumber).or_else(|| {
+        read_rational_f32(exif, Tag::ApertureValue).map(|apex| 2.0_f32.powf(apex * 0.5))
+    });
+    let exposure_time_sec = exif
+        .get_field(Tag::ExposureTime, In::PRIMARY)
+        .and_then(|f| match &f.value {
+            Value::Rational(rats) => rats
+                .iter()
+                .find(|r| r.num > 0 && r.denom > 0)
+                .map(|r| (r.num, r.denom)),
+            _ => None,
+        });
+    let shutter = exposure_time_sec.and_then(|(num, denom)| format_shutter(num, denom));
+    let iso = [
+        Tag::PhotographicSensitivity,
+        Tag::RecommendedExposureIndex,
+        Tag::StandardOutputSensitivity,
+    ]
+    .into_iter()
+    .find_map(|tag| {
+        exif.get_field(tag, In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0))
+            .filter(|&v| v > 0)
+    });
+    let copyright = read_ascii_tag(exif, Tag::Copyright, true);
+
+    ExifHeader {
+        orientation,
+        capture_time,
+        summary: ExifSummary {
+            make,
+            model,
+            lens,
+            focal_length_mm,
+            aperture_f,
+            exposure_time_sec,
+            shutter,
+            iso,
+            copyright,
+        },
+    }
+}
+
+fn read_ascii_tag(exif: &Exif, tag: Tag, join_multiple: bool) -> Option<String> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    let Value::Ascii(parts) = &field.value else {
+        return None;
+    };
+    let cleaned: Vec<String> = parts
+        .iter()
+        .filter_map(|raw| {
+            let s = String::from_utf8_lossy(raw);
+            let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if join_multiple {
+        Some(cleaned.join(" / "))
+    } else {
+        Some(cleaned.into_iter().next().unwrap())
+    }
+}
+
+fn read_positive_rational_f32(exif: &Exif, tag: Tag) -> Option<f32> {
+    read_rational_f32(exif, tag).filter(|&v| v > 0.0)
+}
+
+fn read_rational_f32(exif: &Exif, tag: Tag) -> Option<f32> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    match &field.value {
+        Value::Rational(rats) => rats
+            .iter()
+            .find(|r| r.denom != 0)
+            .map(|r| (f64::from(r.num) / f64::from(r.denom)) as f32),
+        Value::SRational(rats) => rats
+            .iter()
+            .find(|r| r.denom != 0)
+            .map(|r| (f64::from(r.num) / f64::from(r.denom)) as f32),
+        _ => None,
+    }
+}
+
+fn parse_exif_datetime_tag(exif: &Exif, tag: Tag) -> Option<NaiveDateTime> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    let Value::Ascii(parts) = &field.value else {
+        return None;
+    };
+    for raw in parts {
+        if let Ok(dt) = exif::DateTime::from_ascii(raw)
+            && let Some(date) =
+                NaiveDate::from_ymd_opt(i32::from(dt.year), u32::from(dt.month), u32::from(dt.day))
+            && let Some(ndt) = date.and_hms_opt(
+                u32::from(dt.hour),
+                u32::from(dt.minute),
+                u32::from(dt.second),
+            )
+        {
+            return Some(ndt);
+        }
+        let s = String::from_utf8_lossy(raw);
+        let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+        for fmt in ["%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+            if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+                return Some(ndt);
+            }
+        }
+    }
+    None
+}
+
+fn format_shutter(num: u32, denom: u32) -> Option<String> {
+    if num == 0 || denom == 0 {
+        return None;
+    }
+    let sec = f64::from(num) / f64::from(denom);
+    if num >= denom {
+        if num.is_multiple_of(denom) {
+            Some(format!("{}s", num / denom))
+        } else {
+            let formatted = format!("{sec:.1}");
+            let clean = formatted.strip_suffix(".0").unwrap_or(&formatted);
+            Some(format!("{clean}s"))
+        }
+    } else if denom.is_multiple_of(num) {
+        Some(format!("1/{}s", denom / num))
+    } else if sec >= 0.3 {
+        let formatted = format!("{sec:.1}");
+        let clean = formatted.strip_suffix(".0").unwrap_or(&formatted);
+        Some(format!("{clean}s"))
+    } else {
+        let recip = (f64::from(denom) / f64::from(num)).round().max(1.0) as u32;
+        Some(format!("1/{recip}s"))
+    }
+}
+
+/// Decodes JPEG bytes into an upright tightly packed RGBA8 sRGB `DecodedImage`.
+///
+/// Handles 1-channel grayscale (`ColorSpace::Luma`) and 3-channel RGB/YCbCr JPEGs cleanly,
+/// expanding them to RGBA8 (`alpha = 255`), and applies EXIF orientation `1..=8`.
+pub fn decode_jpeg_bytes_srgb(bytes: &[u8], orientation: u16) -> Result<DecodedImage, DecodeError> {
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder
+        .decode_headers()
+        .map_err(|e| DecodeError::Jpeg(e.to_string()))?;
+
+    let info = decoder
+        .info()
+        .ok_or_else(|| DecodeError::Jpeg("missing JPEG header info".to_string()))?;
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    if width == 0 || height == 0 {
+        return Err(DecodeError::InvalidDimensions(format!("{width}x{height}")));
+    }
+
+    match decoder.input_colorspace() {
+        Some(ColorSpace::Luma) => {
+            let opts = decoder.options().jpeg_set_out_colorspace(ColorSpace::Luma);
+            decoder.set_options(opts);
+        }
+        Some(ColorSpace::RGB) => {
+            // zune-jpeg supports RGB->RGB directly (RGB->RGBA is unimplemented in zune-jpeg)
+            let opts = decoder.options().jpeg_set_out_colorspace(ColorSpace::RGB);
+            decoder.set_options(opts);
+        }
+        _ => {}
+    }
+
+    let raw_pixels = decoder
+        .decode()
+        .map_err(|e| DecodeError::Jpeg(e.to_string()))?;
+
+    let pixel_count = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .ok_or_else(|| DecodeError::InvalidDimensions(format!("{width}x{height}")))?;
+
+    let rgba = expand_to_rgba8(raw_pixels, pixel_count)?;
+    Ok(apply_exif_orientation(width, height, rgba, orientation))
+}
+
+fn expand_to_rgba8(pixels: Vec<u8>, pixel_count: usize) -> Result<Vec<u8>, DecodeError> {
+    if pixels.len() == pixel_count * 4 {
+        return Ok(pixels);
+    }
+    if pixels.len() == pixel_count * 3 {
+        let mut rgba = Vec::with_capacity(pixel_count * 4);
+        for rgb in pixels.as_chunks::<3>().0 {
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        return Ok(rgba);
+    }
+    if pixels.len() == pixel_count {
+        let mut rgba = Vec::with_capacity(pixel_count * 4);
+        for &y in &pixels {
+            rgba.extend_from_slice(&[y, y, y, 255]);
+        }
+        return Ok(rgba);
+    }
+    Err(DecodeError::Jpeg(format!(
+        "unexpected decoded byte count {} for {pixel_count} pixels",
+        pixels.len()
+    )))
+}
+
+fn apply_exif_orientation(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    orientation: u16,
+) -> DecodedImage {
+    if !(2..=8).contains(&orientation) {
+        return DecodedImage {
+            width,
+            height,
+            rgba,
+        };
+    }
+
+    let (out_w, out_h) = apply_exif_orientation_dims(width, height, orientation);
+    let w = width as usize;
+    let h = height as usize;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+
+    let mut out = vec![0u8; rgba.len()];
+    let (src, _) = rgba.as_chunks::<4>();
+    let (dst, _) = out.as_chunks_mut::<4>();
+
+    match orientation {
+        2 => {
+            for oy in 0..oh {
+                let srow = &src[oy * w..(oy + 1) * w];
+                let drow = &mut dst[oy * ow..(oy + 1) * ow];
+                for (d, s) in drow.iter_mut().zip(srow.iter().rev()) {
+                    *d = *s;
+                }
+            }
+        }
+        3 => {
+            for (d, s) in dst.iter_mut().zip(src.iter().rev()) {
+                *d = *s;
+            }
+        }
+        4 => {
+            for oy in 0..oh {
+                let sy = h - 1 - oy;
+                dst[oy * ow..(oy + 1) * ow].copy_from_slice(&src[sy * w..(sy + 1) * w]);
+            }
+        }
+        5 => {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    dst[oy * ow + ox] = src[ox * w + oy];
+                }
+            }
+        }
+        6 => {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    dst[oy * ow + ox] = src[(h - 1 - ox) * w + oy];
+                }
+            }
+        }
+        7 => {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    dst[oy * ow + ox] = src[(h - 1 - ox) * w + (w - 1 - oy)];
+                }
+            }
+        }
+        8 => {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    dst[oy * ow + ox] = src[ox * w + (w - 1 - oy)];
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    DecodedImage {
+        width: out_w,
+        height: out_h,
+        rgba: out,
+    }
+}
+
+/// Decodes a JPEG or RAW photo file (via embedded JPEG preview) into an upright RGBA8 sRGB image.
+///
+/// Reads EXIF orientation from the photo (or embedded JPEG bytes) and applies it so the
+/// returned `DecodedImage` is always upright.
+pub fn decode_photo_file(path: &Path) -> Result<DecodedImage, DecodeError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+
+    if is_jpeg_ext(ext) {
+        let bytes = std::fs::read(path)?;
+        let orientation = exif_orientation_tag_from_bytes(&bytes).unwrap_or(1);
+        decode_jpeg_bytes_srgb(&bytes, orientation)
+    } else if is_raw_ext(ext) {
+        let jpeg_bytes = raw_preview::extract_raw_embedded_jpeg(path)?;
+        let orientation = exif_orientation_tag_from_bytes(&jpeg_bytes)
+            .unwrap_or_else(|| read_exif_header(path).orientation);
+        decode_jpeg_bytes_srgb(&jpeg_bytes, orientation)
+    } else {
+        Err(DecodeError::UnsupportedFormat(path.display().to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use exif::{Field, In, Rational, Tag, Value};
+    use img_parts::ImageEXIF;
+    use img_parts::jpeg::Jpeg;
+    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    use tempfile::TempDir;
+
+    fn encode_rgb_jpeg(w: u16, h: u16, pixels: &[u8], quality: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = Encoder::new(&mut out, quality);
+        encoder.set_sampling_factor(SamplingFactor::F_1_1);
+        encoder.encode(pixels, w, h, ColorType::Rgb).unwrap();
+        out
+    }
+
+    fn encode_luma_jpeg(w: u16, h: u16, pixels: &[u8], quality: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        let encoder = Encoder::new(&mut out, quality);
+        encoder.encode(pixels, w, h, ColorType::Luma).unwrap();
+        out
+    }
+
+    fn build_exif_bytes(fields: Vec<Field>) -> Vec<u8> {
+        let mut writer = exif::experimental::Writer::new();
+        for f in &fields {
+            writer.push_field(f);
+        }
+        let mut cur = std::io::Cursor::new(Vec::new());
+        writer.write(&mut cur, true).unwrap();
+        cur.into_inner()
+    }
+
+    fn inject_exif_into_jpeg(jpeg_bytes: Vec<u8>, exif_tiff_bytes: Vec<u8>) -> Vec<u8> {
+        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
+        jpeg.set_exif(Some(exif_tiff_bytes.into()));
+        let mut out = Vec::new();
+        jpeg.encoder().write_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn decodes_rgb_jpeg_to_rgba8() {
+        let w = 16u16;
+        let h = 10u16;
+        let mut rgb = Vec::with_capacity(usize::from(w) * usize::from(h) * 3);
+        for _ in 0..(usize::from(w) * usize::from(h)) {
+            rgb.extend_from_slice(&[20, 140, 220]);
+        }
+        let jpeg = encode_rgb_jpeg(w, h, &rgb, 98);
+        let img = decode_jpeg_bytes_srgb(&jpeg, 1).unwrap();
+        assert_eq!(img.width, 16);
+        assert_eq!(img.height, 10);
+        assert_eq!(img.rgba.len(), 16 * 10 * 4);
+        for px in img.rgba.as_chunks::<4>().0 {
+            assert_eq!(px[3], 255);
+            assert!((px[0] as i16 - 20).abs() <= 5);
+            assert!((px[1] as i16 - 140).abs() <= 5);
+            assert!((px[2] as i16 - 220).abs() <= 5);
+        }
+    }
+
+    #[test]
+    fn decodes_grayscale_monochrome_jpeg_to_rgba8() {
+        let w = 16u16;
+        let h = 10u16;
+        let luma: Vec<u8> = (0..(usize::from(w) * usize::from(h)))
+            .map(|i| ((i * 7) % 256) as u8)
+            .collect();
+        let jpeg = encode_luma_jpeg(w, h, &luma, 98);
+        let img = decode_jpeg_bytes_srgb(&jpeg, 1).unwrap();
+        assert_eq!(img.width, 16);
+        assert_eq!(img.height, 10);
+        assert_eq!(img.rgba.len(), 16 * 10 * 4);
+        for px in img.rgba.as_chunks::<4>().0 {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    #[test]
+    fn applies_exif_orientation_6_to_portrait_jpeg() {
+        let w = 12u16;
+        let h = 8u16;
+        let mut rgb = vec![0u8; usize::from(w) * usize::from(h) * 3];
+        for px in rgb.as_chunks_mut::<3>().0 {
+            px.copy_from_slice(&[0, 0, 240]);
+        }
+        rgb[0..3].copy_from_slice(&[240, 0, 0]);
+
+        let jpeg = encode_rgb_jpeg(w, h, &rgb, 100);
+        let img = decode_jpeg_bytes_srgb(&jpeg, 6).unwrap();
+        assert_eq!(img.width, 8);
+        assert_eq!(img.height, 12);
+        let tr = 7 * 4;
+        assert!(
+            img.rgba[tr] > 180,
+            "expected red at top-right, got {:?}",
+            &img.rgba[tr..tr + 4]
+        );
+        assert!(img.rgba[tr + 2] < 80);
+        assert!(img.rgba[2] > 180);
+    }
+
+    #[test]
+    fn applies_all_exif_orientations_1_through_8() {
+        let w = 16u16;
+        let h = 8u16;
+        let mut rgb = vec![0u8; usize::from(w) * usize::from(h) * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let color = match (x < 8, y < 4) {
+                    (true, true) => [240, 0, 0],
+                    (false, true) => [0, 240, 0],
+                    (true, false) => [0, 0, 240],
+                    (false, false) => [240, 240, 0],
+                };
+                let idx = (usize::from(y) * usize::from(w) + usize::from(x)) * 3;
+                rgb[idx..idx + 3].copy_from_slice(&color);
+            }
+        }
+        let jpeg = encode_rgb_jpeg(w, h, &rgb, 100);
+
+        let corner_rgb = |img: &DecodedImage, cx: u32, cy: u32| -> [u8; 3] {
+            let i = ((cy * img.width + cx) * 4) as usize;
+            [img.rgba[i], img.rgba[i + 1], img.rgba[i + 2]]
+        };
+        let is_color = |actual: [u8; 3], target: [u8; 3]| -> bool {
+            (actual[0] as i16 - target[0] as i16).abs() < 40
+                && (actual[1] as i16 - target[1] as i16).abs() < 40
+                && (actual[2] as i16 - target[2] as i16).abs() < 40
+        };
+        const R: [u8; 3] = [240, 0, 0];
+        const G: [u8; 3] = [0, 240, 0];
+        const B: [u8; 3] = [0, 0, 240];
+        const Y: [u8; 3] = [240, 240, 0];
+
+        let cases = [
+            (1, (16, 8), (R, G, B, Y)),
+            (2, (16, 8), (G, R, Y, B)),
+            (3, (16, 8), (Y, B, G, R)),
+            (4, (16, 8), (B, Y, R, G)),
+            (5, (8, 16), (R, B, G, Y)),
+            (6, (8, 16), (B, R, Y, G)),
+            (7, (8, 16), (Y, G, B, R)),
+            (8, (8, 16), (G, Y, R, B)),
+        ];
+
+        for (orient, (ew, eh), (e_tl, e_tr, e_bl, e_br)) in cases {
+            let img = decode_jpeg_bytes_srgb(&jpeg, orient).unwrap();
+            assert_eq!((img.width, img.height), (ew, eh), "orient {orient}");
+            assert!(is_color(corner_rgb(&img, 0, 0), e_tl), "orient {orient} TL");
+            assert!(
+                is_color(corner_rgb(&img, ew - 1, 0), e_tr),
+                "orient {orient} TR"
+            );
+            assert!(
+                is_color(corner_rgb(&img, 0, eh - 1), e_bl),
+                "orient {orient} BL"
+            );
+            assert!(
+                is_color(corner_rgb(&img, ew - 1, eh - 1), e_br),
+                "orient {orient} BR"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_exif_datetime_and_orientation_from_jpeg_header() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("photo.jpg");
+
+        let base_jpeg = encode_rgb_jpeg(8, 8, &[128u8; 8 * 8 * 3], 90);
+        let exif_bytes = build_exif_bytes(vec![
+            Field {
+                tag: Tag::Orientation,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![6]),
+            },
+            Field {
+                tag: Tag::DateTimeOriginal,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"2026:12:13 10:15:30".to_vec()]),
+            },
+        ]);
+        let with_exif = inject_exif_into_jpeg(base_jpeg, exif_bytes);
+        std::fs::write(&path, with_exif).unwrap();
+
+        let header = read_exif_header(&path);
+        assert_eq!(header.orientation, 6);
+        assert_eq!(
+            header.capture_time,
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 13)
+                    .unwrap()
+                    .and_hms_opt(10, 15, 30)
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn reads_all_exif_summary_fields_and_defaults_on_missing_or_corrupt() {
+        let dir = TempDir::new().unwrap();
+        let full_path = dir.path().join("full_meta.jpg");
+        let base_jpeg = encode_rgb_jpeg(8, 8, &[100u8; 8 * 8 * 3], 90);
+        let exif_bytes = build_exif_bytes(vec![
+            Field {
+                tag: Tag::Orientation,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![8]),
+            },
+            Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"FUJIFILM ".to_vec()]),
+            },
+            Field {
+                tag: Tag::Model,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"X-T5".to_vec()]),
+            },
+            Field {
+                tag: Tag::LensModel,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"XF23mmF1.4 R LM WR".to_vec()]),
+            },
+            Field {
+                tag: Tag::FocalLength,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational::from((230, 10))]),
+            },
+            Field {
+                tag: Tag::FNumber,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational::from((28, 10))]),
+            },
+            Field {
+                tag: Tag::ExposureTime,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational::from((1, 500))]),
+            },
+            Field {
+                tag: Tag::PhotographicSensitivity,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![640]),
+            },
+            Field {
+                tag: Tag::Copyright,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"Jane Doe".to_vec()]),
+            },
+            Field {
+                tag: Tag::DateTimeOriginal,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"2026:12:13 14:05:09".to_vec()]),
+            },
+        ]);
+        std::fs::write(
+            &full_path,
+            inject_exif_into_jpeg(base_jpeg.clone(), exif_bytes),
+        )
+        .unwrap();
+
+        let h = read_exif_header(&full_path);
+        assert_eq!(h.orientation, 8);
+        assert_eq!(h.summary.make.as_deref(), Some("FUJIFILM"));
+        assert_eq!(h.summary.model.as_deref(), Some("X-T5"));
+        assert_eq!(h.summary.lens.as_deref(), Some("XF23mmF1.4 R LM WR"));
+        assert!((h.summary.focal_length_mm.unwrap() - 23.0).abs() < 1e-4);
+        assert!((h.summary.aperture_f.unwrap() - 2.8).abs() < 1e-4);
+        assert_eq!(h.summary.exposure_time_sec, Some((1, 500)));
+        assert_eq!(h.summary.shutter.as_deref(), Some("1/500s"));
+        assert_eq!(h.summary.iso, Some(640));
+        assert_eq!(h.summary.copyright.as_deref(), Some("Jane Doe"));
+
+        let no_exif_path = dir.path().join("no_exif.jpg");
+        std::fs::write(&no_exif_path, &base_jpeg).unwrap();
+        assert_eq!(read_exif_header(&no_exif_path), ExifHeader::default());
+
+        let corrupt_path = dir.path().join("corrupt.jpg");
+        std::fs::write(&corrupt_path, b"not a valid image at all").unwrap();
+        assert_eq!(read_exif_header(&corrupt_path), ExifHeader::default());
+        assert_eq!(
+            read_exif_header(&dir.path().join("missing.jpg")),
+            ExifHeader::default()
+        );
+    }
+
+    #[test]
+    fn reads_exif_header_from_fuji_raf_and_large_truncated_tiff_dng() {
+        let dir = TempDir::new().unwrap();
+
+        let raf_path = dir.path().join("DSCF1000.RAF");
+        let base_jpeg = encode_rgb_jpeg(12, 8, &vec![80u8; 12 * 8 * 3], 90);
+        let exif_bytes = build_exif_bytes(vec![
+            Field {
+                tag: Tag::Orientation,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![6]),
+            },
+            Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"FUJIFILM".to_vec()]),
+            },
+            Field {
+                tag: Tag::DateTimeOriginal,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"2026:12:13 08:30:00".to_vec()]),
+            },
+        ]);
+        let embedded = inject_exif_into_jpeg(base_jpeg, exif_bytes);
+        let mut raf = vec![0u8; 0x100];
+        raf[0..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        raf[0x54..0x58].copy_from_slice(&0x100u32.to_be_bytes());
+        raf[0x58..0x5C].copy_from_slice(&(embedded.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&embedded);
+        std::fs::write(&raf_path, &raf).unwrap();
+
+        let raf_hdr = read_exif_header(&raf_path);
+        assert_eq!(raf_hdr.orientation, 6);
+        assert_eq!(raf_hdr.summary.make.as_deref(), Some("FUJIFILM"));
+        assert!(raf_hdr.capture_time.is_some());
+
+        let dng_path = dir.path().join("R0001000.DNG");
+        let mut writer = exif::experimental::Writer::new();
+        let orient = Field {
+            tag: Tag::Orientation,
+            ifd_num: In::PRIMARY,
+            value: Value::Short(vec![6]),
+        };
+        let make = Field {
+            tag: Tag::Make,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"RICOH IMAGING COMPANY, LTD.".to_vec()]),
+        };
+        let dt = Field {
+            tag: Tag::DateTimeOriginal,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"2026:12:13 09:00:00".to_vec()]),
+        };
+        let thumb_make = Field {
+            tag: Tag::Make,
+            ifd_num: In::THUMBNAIL,
+            value: Value::Ascii(vec![b"IGNORED".to_vec()]),
+        };
+        writer.push_field(&orient);
+        writer.push_field(&make);
+        writer.push_field(&dt);
+        writer.push_field(&thumb_make);
+        let mut cur = std::io::Cursor::new(Vec::new());
+        writer.write(&mut cur, true).unwrap();
+        let mut dng_bytes = cur.into_inner();
+        let ifd0_count = u16::from_le_bytes([dng_bytes[8], dng_bytes[9]]) as usize;
+        let next_ifd_pos = 8 + 2 + ifd0_count * 12;
+        dng_bytes[next_ifd_pos..next_ifd_pos + 4].copy_from_slice(&350_000u32.to_le_bytes());
+        dng_bytes.resize(360_000, 0);
+        std::fs::write(&dng_path, &dng_bytes).unwrap();
+
+        let dng_hdr = read_exif_header(&dng_path);
+        assert_eq!(dng_hdr.orientation, 6);
+        assert_eq!(
+            dng_hdr.summary.make.as_deref(),
+            Some("RICOH IMAGING COMPANY, LTD.")
+        );
+        assert!(dng_hdr.capture_time.is_some());
+    }
+
+    #[test]
+    fn decode_photo_file_returns_upright_srgb_for_portrait_jpeg_and_raw() {
+        let dir = TempDir::new().unwrap();
+        let mut rgb = vec![0u8; 12 * 8 * 3];
+        for px in rgb.as_chunks_mut::<3>().0 {
+            px.copy_from_slice(&[0, 0, 230]);
+        }
+        rgb[0..3].copy_from_slice(&[230, 0, 0]);
+        let base_jpeg = encode_rgb_jpeg(12, 8, &rgb, 100);
+        let exif_bytes = build_exif_bytes(vec![Field {
+            tag: Tag::Orientation,
+            ifd_num: In::PRIMARY,
+            value: Value::Short(vec![6]),
+        }]);
+        let portrait_jpeg = inject_exif_into_jpeg(base_jpeg.clone(), exif_bytes);
+
+        let jpg_path = dir.path().join("portrait.JPG");
+        std::fs::write(&jpg_path, &portrait_jpeg).unwrap();
+        let decoded_jpg = decode_photo_file(&jpg_path).unwrap();
+        assert_eq!((decoded_jpg.width, decoded_jpg.height), (8, 12));
+
+        let raf_path = dir.path().join("portrait.RAF");
+        let mut raf = vec![0u8; 0x100];
+        raf[0..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        raf[0x54..0x58].copy_from_slice(&0x100u32.to_be_bytes());
+        raf[0x58..0x5C].copy_from_slice(&(portrait_jpeg.len() as u32).to_be_bytes());
+        raf.extend_from_slice(&portrait_jpeg);
+        std::fs::write(&raf_path, &raf).unwrap();
+        let decoded_raf = decode_photo_file(&raf_path).unwrap();
+        assert_eq!((decoded_raf.width, decoded_raf.height), (8, 12));
+
+        let dng_path = dir.path().join("portrait.DNG");
+        let mut dng_ifd = Vec::new();
+        let jpeg_off = 8 + 2 + 3 * 12 + 4;
+        dng_ifd.extend_from_slice(b"II\x2A\x00");
+        dng_ifd.extend_from_slice(&8u32.to_le_bytes());
+        dng_ifd.extend_from_slice(&3u16.to_le_bytes());
+        for (tag, typ, cnt, val) in [
+            (0x0112u16, 3u16, 1u32, 6u32),
+            (0x0201u16, 4u16, 1u32, jpeg_off as u32),
+            (0x0202u16, 4u16, 1u32, base_jpeg.len() as u32),
+        ] {
+            dng_ifd.extend_from_slice(&tag.to_le_bytes());
+            dng_ifd.extend_from_slice(&typ.to_le_bytes());
+            dng_ifd.extend_from_slice(&cnt.to_le_bytes());
+            dng_ifd.extend_from_slice(&val.to_le_bytes());
+        }
+        dng_ifd.extend_from_slice(&0u32.to_le_bytes());
+        dng_ifd.extend_from_slice(&base_jpeg);
+        std::fs::write(&dng_path, &dng_ifd).unwrap();
+
+        let decoded_dng = decode_photo_file(&dng_path).unwrap();
+        assert_eq!((decoded_dng.width, decoded_dng.height), (8, 12));
+    }
+
+    #[test]
+    fn extension_helpers_handle_case_and_leading_dot() {
+        assert!(is_jpeg_ext("jpg"));
+        assert!(is_jpeg_ext("JPG"));
+        assert!(is_jpeg_ext(".jpeg"));
+        assert!(!is_jpeg_ext("raf"));
+
+        assert!(is_raw_ext("raf"));
+        assert!(is_raw_ext("DNG"));
+        assert!(is_raw_ext(".CR3"));
+        assert!(is_raw_ext("nef"));
+        assert!(is_raw_ext("arw"));
+        assert!(is_raw_ext("cr2"));
+        assert!(is_raw_ext("orf"));
+        assert!(is_raw_ext("rw2"));
+        assert!(!is_raw_ext("jpg"));
+
+        assert!(is_supported_ext("JPG"));
+        assert!(is_supported_ext("raf"));
+        assert!(!is_supported_ext("txt"));
+        assert!(!is_supported_ext("xmp"));
+    }
+
+    #[test]
+    fn decodes_progressive_and_odd_dimension_jpegs_and_rejects_invalid_inputs() {
+        let dir = TempDir::new().unwrap();
+
+        // Odd dimensions 17x13 (non-MCU-aligned) progressive RGB and Luma JPEGs
+        let mut rgb = vec![0u8; 17 * 13 * 3];
+        for (i, px) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            px[0] = ((i * 13) % 255) as u8;
+            px[1] = ((i * 7) % 255) as u8;
+            px[2] = ((i * 3) % 255) as u8;
+        }
+        let mut prog_rgb = Vec::new();
+        let mut enc = Encoder::new(&mut prog_rgb, 92);
+        enc.set_progressive(true);
+        enc.encode(&rgb, 17, 13, ColorType::Rgb).unwrap();
+        let dec_rgb = decode_jpeg_bytes_srgb(&prog_rgb, 1).unwrap();
+        assert_eq!((dec_rgb.width, dec_rgb.height), (17, 13));
+        assert_eq!(dec_rgb.rgba.len(), 17 * 13 * 4);
+
+        let luma: Vec<u8> = (0..(17 * 13)).map(|i| ((i * 9) % 256) as u8).collect();
+        let mut prog_luma = Vec::new();
+        let mut enc_luma = Encoder::new(&mut prog_luma, 92);
+        enc_luma.set_progressive(true);
+        enc_luma.encode(&luma, 17, 13, ColorType::Luma).unwrap();
+        let dec_luma = decode_jpeg_bytes_srgb(&prog_luma, 5).unwrap();
+        assert_eq!((dec_luma.width, dec_luma.height), (13, 17));
+        assert_eq!(dec_luma.rgba.len(), 13 * 17 * 4);
+        assert!(
+            dec_luma
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[0] == px[1] && px[1] == px[2] && px[3] == 255)
+        );
+
+        assert!(matches!(
+            decode_jpeg_bytes_srgb(b"not a jpeg", 1),
+            Err(DecodeError::Jpeg(_))
+        ));
+
+        let unsupported = dir.path().join("notes.txt");
+        std::fs::write(&unsupported, b"hello").unwrap();
+        assert!(matches!(
+            decode_photo_file(&unsupported),
+            Err(DecodeError::UnsupportedFormat(_))
+        ));
+    }
+}
