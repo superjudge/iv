@@ -140,7 +140,7 @@ mod tests {
     fn cli_version_flag_reports_crate_version() {
         let err = parse_args_from(["iv", "--version"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
-        assert!(err.to_string().contains("0.1.0"));
+        assert!(err.to_string().contains(env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
