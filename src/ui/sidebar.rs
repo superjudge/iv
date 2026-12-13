@@ -85,46 +85,49 @@ pub fn show_library_sidebar(
         .size_range(200.0..=420.0)
         .show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let header_color = if sidebar_focused {
-                    Color32::from_rgb(56, 189, 248)
-                } else {
-                    Color32::from_rgb(148, 163, 184)
-                };
-                ui.label(
-                    RichText::new("LIBRARY")
-                        .strong()
-                        .size(12.0)
-                        .color(header_color),
-                );
-                if sidebar_focused {
+            egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    let header_color = if sidebar_focused {
+                        Color32::from_rgb(56, 189, 248)
+                    } else {
+                        Color32::from_rgb(148, 163, 184)
+                    };
                     ui.label(
-                        RichText::new("[j/k · Enter]")
-                            .monospace()
-                            .size(10.0)
-                            .color(Color32::from_rgb(125, 211, 252)),
+                        RichText::new("LIBRARY")
+                            .strong()
+                            .size(12.0)
+                            .color(header_color),
                     );
-                }
-                if library_scanning {
-                    ui.spinner();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if sidebar_focused {
+                        ui.label(
+                            RichText::new("[j/k · Enter]")
+                                .monospace()
+                                .size(10.0)
+                                .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                    }
+                    if library_scanning {
+                        ui.spinner();
+                    }
+                },
+                |ui| {
                     if ui
-                        .small_button("«")
-                        .on_hover_text("Hide sidebar (<leader>s)")
+                        .small_button("Hide")
+                        .on_hover_text("Hide folder list (s / <leader>s)")
                         .clicked()
                     {
                         action = SidebarAction::Collapse;
                     }
                     if ui
-                        .small_button("↻")
+                        .small_button("Rescan")
                         .on_hover_text("Rescan library (<leader>r)")
                         .clicked()
                     {
                         action = SidebarAction::RefreshLibrary;
                     }
-                });
-            });
+                },
+            );
             ui.separator();
 
             if drives.is_empty() {

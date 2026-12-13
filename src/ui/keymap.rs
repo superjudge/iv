@@ -168,6 +168,12 @@ impl KeyRouter {
                 }
                 Ok(Action::Quit)
             }
+            "sidebar" => {
+                if !rest.is_empty() {
+                    return Err("Unexpected arguments for :sidebar".to_string());
+                }
+                Ok(Action::ToggleSidebar)
+            }
             "reload" => {
                 if !rest.is_empty() {
                     return Err("Unexpected arguments for :reload".to_string());
@@ -211,6 +217,7 @@ impl KeyRouter {
             ("Normal", "d", "Mark Trash"),
             ("Normal", "u", "Clear mark (Unmarked)"),
             ("Normal", "z", "Toggle 100% zoom (h/j/k/l or arrows to pan)"),
+            ("Normal", "s / <leader>s", "Toggle & focus folder sidebar"),
             ("Normal", "v", "Toggle grid view"),
             ("Normal", "e / <localleader>e", "Enter Edit mode (JPEG only)"),
             ("Normal", ":", "Enter Command mode"),
@@ -219,7 +226,7 @@ impl KeyRouter {
             ("Sidebar", "Tab", "Toggle focus between open sidebar and viewport"),
             ("Sidebar", "j / k / Up / Down", "Move cursor through online shoots"),
             ("Sidebar", "Enter / l / Right", "Open selected shoot & focus viewport"),
-            ("Sidebar", "Esc / <leader>s", "Unfocus or close sidebar"),
+            ("Sidebar", "Esc / s / <leader>s", "Unfocus or close sidebar"),
             ("Leader", "<leader>x", "Execute file moves & exports"),
             ("Leader", "<leader>s", "Toggle & focus library sidebar"),
             (
@@ -237,6 +244,7 @@ impl KeyRouter {
             ("Edit", "Esc", "Return to Normal mode"),
             ("Command", ":w / :exec / :execute", "Execute file moves & exports"),
             ("Command", ":q / :quit", "Quit iv"),
+            ("Command", ":sidebar", "Toggle folder sidebar"),
             ("Command", ":filter <kind>", "Set gallery filter"),
             ("Command", ":reload", "Reload current shoot & config"),
             ("Command", ":open <path>", "Open shoot or image path"),
@@ -316,6 +324,7 @@ impl KeyRouter {
                 "u" => Action::SetMark(Mark::Unmarked),
                 "z" => Action::ToggleZoom,
                 "v" => Action::ToggleGrid,
+                "s" => Action::ToggleSidebar,
                 "e" => Action::EnterEdit,
                 ":" => Action::EnterCommand,
                 "?" => Action::ToggleHelp,
@@ -766,7 +775,13 @@ mod tests {
         );
         assert_eq!(r.handle_key(key("z")), vec![Action::ToggleZoom]);
         assert_eq!(r.handle_key(key("v")), vec![Action::ToggleGrid]);
+        assert_eq!(r.handle_key(key("s")), vec![Action::ToggleSidebar]);
         assert_eq!(r.handle_key(key("?")), vec![Action::ToggleHelp]);
+        assert_eq!(
+            KeyRouter::parse_command("sidebar"),
+            Ok(Action::ToggleSidebar)
+        );
+        assert!(KeyRouter::parse_command("sidebar extra").is_err());
 
         // Esc clears pending sequence without emitting ExitToNormal
         assert!(r.handle_key(key("g")).is_empty());

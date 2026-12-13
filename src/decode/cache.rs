@@ -9,15 +9,18 @@ use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer
 
 use crate::decode::{DecodedImage, decode_photo_file};
 
-const FULL_CACHE_CAPACITY: usize = 12;
+const FULL_CACHE_CAPACITY: usize = 10;
+const FULL_CACHE_MAX_BYTES: usize = 768 * 1024 * 1024;
 const THUMB_CACHE_CAPACITY: usize = 512;
 const PREFETCH_BEFORE: usize = 2;
-const PREFETCH_AFTER: usize = 5;
+const PREFETCH_AFTER: usize = 3;
 
 struct LruCache<V> {
     capacity: usize,
+    max_bytes: Option<usize>,
+    total_bytes: usize,
     next_seq: u64,
-    entries: HashMap<PathBuf, (u64, V)>,
+    entries: HashMap<PathBuf, (u64, usize, V)>,
     order: BTreeMap<u64, PathBuf>,
 }
 
@@ -25,6 +28,19 @@ impl<V> LruCache<V> {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            max_bytes: None,
+            total_bytes: 0,
+            next_seq: 0,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    fn with_byte_budget(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            capacity,
+            max_bytes: Some(max_bytes),
+            total_bytes: 0,
             next_seq: 0,
             entries: HashMap::new(),
             order: BTreeMap::new(),
@@ -47,40 +63,77 @@ impl<V> LruCache<V> {
         entry.0 = new_seq;
         self.order.remove(&old_seq);
         self.order.insert(new_seq, key.to_path_buf());
-        Some(&entry.1)
+        Some(&entry.2)
     }
 
     fn peek(&self, key: &Path) -> Option<&V> {
-        self.entries.get(key).map(|(_, v)| v)
+        self.entries.get(key).map(|(_, _, v)| v)
     }
 
     fn insert(&mut self, key: PathBuf, value: V) {
+        self.insert_with_options(key, value, 0, None, 0);
+    }
+
+    fn insert_with_options(
+        &mut self,
+        key: PathBuf,
+        value: V,
+        size_bytes: usize,
+        protected: Option<&Path>,
+        min_entries: usize,
+    ) {
         if self.capacity == 0 {
             return;
         }
         let new_seq = self.alloc_seq();
-        if let Some((old_seq, old_val)) = self.entries.get_mut(&key) {
+        if let Some((old_seq, old_bytes, old_val)) = self.entries.get_mut(&key) {
             self.order.remove(old_seq);
+            self.total_bytes = self.total_bytes.saturating_sub(*old_bytes);
             *old_seq = new_seq;
+            *old_bytes = size_bytes;
             *old_val = value;
-            self.order.insert(new_seq, key);
-            return;
+            self.total_bytes = self.total_bytes.saturating_add(size_bytes);
+            self.order.insert(new_seq, key.clone());
+        } else {
+            self.total_bytes = self.total_bytes.saturating_add(size_bytes);
+            self.order.insert(new_seq, key.clone());
+            self.entries.insert(key.clone(), (new_seq, size_bytes, value));
         }
 
-        while self.entries.len() >= self.capacity {
-            let Some((_, oldest_key)) = self.order.pop_first() else {
+        loop {
+            let over_count = self.entries.len() > self.capacity;
+            let over_bytes = self
+                .max_bytes
+                .is_some_and(|mb| self.total_bytes > mb && self.entries.len() > min_entries);
+            if !over_count && !over_bytes {
+                break;
+            }
+            let evict_entry = self
+                .order
+                .iter()
+                .find(|(_, candidate)| {
+                    candidate.as_path() != key.as_path()
+                        && protected.is_none_or(|prot| candidate.as_path() != prot)
+                })
+                .map(|(&seq, candidate)| (seq, candidate.clone()));
+            let Some((evict_seq, evict_key)) = evict_entry else {
                 break;
             };
-            self.entries.remove(&oldest_key);
+            self.order.remove(&evict_seq);
+            if let Some((_, evicted_bytes, _)) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+            }
         }
-
-        self.order.insert(new_seq, key.clone());
-        self.entries.insert(key, (new_seq, value));
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -104,6 +157,7 @@ enum WorkerJob {
 struct CacheState {
     shutdown: bool,
     current_generation: u64,
+    active_path: Option<PathBuf>,
     current_window_paths: HashSet<PathBuf>,
     full_cache: LruCache<Arc<DecodedImage>>,
     thumb_cache: LruCache<(u32, Arc<DecodedImage>)>,
@@ -117,12 +171,13 @@ struct CacheState {
 }
 
 impl CacheState {
-    fn new(full_cap: usize, thumb_cap: usize) -> Self {
+    fn new(full_cap: usize, full_max_bytes: usize, thumb_cap: usize) -> Self {
         Self {
             shutdown: false,
             current_generation: 0,
+            active_path: None,
             current_window_paths: HashSet::new(),
-            full_cache: LruCache::new(full_cap),
+            full_cache: LruCache::with_byte_budget(full_cap, full_max_bytes),
             thumb_cache: LruCache::new(thumb_cap),
             failed_full: HashMap::new(),
             failed_thumbs: HashMap::new(),
@@ -162,10 +217,22 @@ impl CacheState {
     }
 }
 
+type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
+
 struct DecodeShared {
     state: Mutex<CacheState>,
     condvar: Condvar,
     has_updates: AtomicBool,
+    repaint_cb: Mutex<Option<RepaintCallback>>,
+}
+
+impl DecodeShared {
+    fn notify_repaint(&self) {
+        let cb = self.repaint_cb.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
 }
 
 /// Background decode pool and bounded LRU cache for full-resolution frames and grid thumbnails.
@@ -177,15 +244,31 @@ pub struct DecodeCache {
 impl DecodeCache {
     /// Creates a new decode cache backed by `worker_threads` background worker threads.
     pub fn new(worker_threads: usize) -> Self {
-        Self::with_capacities(worker_threads, FULL_CACHE_CAPACITY, THUMB_CACHE_CAPACITY)
+        Self::with_capacities_and_bytes(
+            worker_threads,
+            FULL_CACHE_CAPACITY,
+            FULL_CACHE_MAX_BYTES,
+            THUMB_CACHE_CAPACITY,
+        )
     }
 
+    #[cfg(test)]
     fn with_capacities(worker_threads: usize, full_cap: usize, thumb_cap: usize) -> Self {
+        Self::with_capacities_and_bytes(worker_threads, full_cap, FULL_CACHE_MAX_BYTES, thumb_cap)
+    }
+
+    fn with_capacities_and_bytes(
+        worker_threads: usize,
+        full_cap: usize,
+        full_max_bytes: usize,
+        thumb_cap: usize,
+    ) -> Self {
         let count = worker_threads.max(1);
         let shared = Arc::new(DecodeShared {
-            state: Mutex::new(CacheState::new(full_cap, thumb_cap)),
+            state: Mutex::new(CacheState::new(full_cap, full_max_bytes, thumb_cap)),
             condvar: Condvar::new(),
             has_updates: AtomicBool::new(false),
+            repaint_cb: Mutex::new(None),
         });
 
         let mut workers = Vec::with_capacity(count);
@@ -201,7 +284,12 @@ impl DecodeCache {
         Self { shared, workers }
     }
 
-    /// Requests decoding of the active photo and prefetching of neighbors in `[i-2 .. i+5]`.
+    /// Registers a callback invoked on background decode or thumbnail completion to wake the UI.
+    pub fn set_repaint_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.shared.repaint_cb.lock().unwrap() = Some(cb);
+    }
+
+    /// Requests decoding of the active photo and prefetching of neighbors in `[i-2 .. i+3]`.
     pub fn request_window(&self, generation: u64, active_idx: usize, paths: &[Option<PathBuf>]) {
         let mut state = self.shared.state.lock().unwrap();
         if generation < state.current_generation {
@@ -210,6 +298,7 @@ impl DecodeCache {
         state.current_generation = generation;
         state.full_queue.clear();
         state.current_window_paths.clear();
+        state.active_path = paths.get(active_idx).and_then(|p| p.clone());
 
         if paths.is_empty() {
             return;
@@ -257,6 +346,32 @@ impl DecodeCache {
         if !state.full_queue.is_empty() {
             self.shared.condvar.notify_all();
         }
+    }
+
+    /// Ensures `path` is queued for full-resolution decode if missing from cache, failures,
+    /// in-flight jobs, and pending queue (e.g. if evicted while still active in the UI).
+    pub fn ensure_full_requested(&self, generation: u64, path: &Path) {
+        let mut state = self.shared.state.lock().unwrap();
+        if state.full_cache.peek(path).is_some()
+            || state.failed_full.contains_key(path)
+            || state.in_flight_full.contains(path)
+            || state.full_queue.iter().any(|j| j.path == path)
+        {
+            return;
+        }
+        state.current_generation = state.current_generation.max(generation);
+        let gen_id = state.current_generation;
+        state.active_path = Some(path.to_path_buf());
+        state.current_window_paths.insert(path.to_path_buf());
+        let seq = state.next_job_seq;
+        state.next_job_seq += 1;
+        state.full_queue.push(FullJob {
+            path: path.to_path_buf(),
+            generation: gen_id,
+            priority: 0,
+            seq,
+        });
+        self.shared.condvar.notify_all();
     }
 
     /// Returns a cached full-resolution image if already decoded.
@@ -359,32 +474,66 @@ fn worker_loop(shared: Arc<DecodeShared>) {
     }
 }
 
-fn process_full_job(shared: &DecodeShared, job: FullJob) {
-    let decoded = decode_photo_file(&job.path);
+fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("decoder panicked: {s}")
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("decoder panicked: {s}")
+    } else {
+        "decoder panicked: unknown panic".to_string()
+    }
+}
 
-    let mut state = shared.state.lock().unwrap();
-    state.in_flight_full.remove(&job.path);
+fn decode_photo_catch_unwind(path: &Path) -> Result<DecodedImage, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_photo_file(path))) {
+        Ok(Ok(img)) => Ok(img),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(payload) => Err(format_panic_payload(payload)),
+    }
+}
 
-    match decoded {
-        Ok(img) => {
-            state.failed_full.remove(&job.path);
-            if job.generation >= state.current_generation
-                || state.current_window_paths.contains(&job.path)
-            {
-                state.full_cache.insert(job.path, Arc::new(img));
+fn record_full_job_outcome(
+    shared: &DecodeShared,
+    path: PathBuf,
+    decoded: Result<DecodedImage, String>,
+) {
+    {
+        let mut state = shared.state.lock().unwrap();
+        state.in_flight_full.remove(&path);
+
+        match decoded {
+            Ok(img) => {
+                state.failed_full.remove(&path);
+                if state.current_window_paths.contains(&path) {
+                    let size_bytes = img.rgba.len();
+                    let protected = state.active_path.clone();
+                    state.full_cache.insert_with_options(
+                        path,
+                        Arc::new(img),
+                        size_bytes,
+                        protected.as_deref(),
+                        2,
+                    );
+                    shared.has_updates.store(true, Ordering::Release);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "background photo decode failed"
+                );
+                state.failed_full.insert(path, err);
                 shared.has_updates.store(true, Ordering::Release);
             }
         }
-        Err(err) => {
-            tracing::warn!(
-                path = %job.path.display(),
-                error = %err,
-                "background photo decode failed"
-            );
-            state.failed_full.insert(job.path, err.to_string());
-            shared.has_updates.store(true, Ordering::Release);
-        }
     }
+    shared.notify_repaint();
+}
+
+fn process_full_job(shared: &DecodeShared, job: FullJob) {
+    let decoded = decode_photo_catch_unwind(&job.path);
+    record_full_job_outcome(shared, job.path, decoded);
 }
 
 fn process_thumb_job(shared: &DecodeShared, job: ThumbJob) {
@@ -394,37 +543,49 @@ fn process_thumb_job(shared: &DecodeShared, job: ThumbJob) {
     };
 
     let thumb_res = match cached_full {
-        Some(full) => Ok(downscale_thumbnail(&full, job.max_edge)),
-        None => decode_photo_file(&job.path).map(|full| downscale_thumbnail(&full, job.max_edge)),
+        Some(full) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            downscale_thumbnail(&full, job.max_edge)
+        })) {
+            Ok(thumb) => Ok(thumb),
+            Err(payload) => Err(format_panic_payload(payload)),
+        },
+        None => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decode_photo_file(&job.path).map(|full| downscale_thumbnail(&full, job.max_edge))
+        })) {
+            Ok(Ok(thumb)) => Ok(thumb),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(payload) => Err(format_panic_payload(payload)),
+        },
     };
 
-    let mut state = shared.state.lock().unwrap();
-    state
-        .in_flight_thumbs
-        .remove(&(job.path.clone(), job.max_edge));
+    {
+        let mut state = shared.state.lock().unwrap();
+        state
+            .in_flight_thumbs
+            .remove(&(job.path.clone(), job.max_edge));
 
-    match thumb_res {
-        Ok(thumb) => {
-            state
-                .failed_thumbs
-                .remove(&(job.path.clone(), job.max_edge));
-            state
-                .thumb_cache
-                .insert(job.path, (job.max_edge, Arc::new(thumb)));
-            shared.has_updates.store(true, Ordering::Release);
-        }
-        Err(err) => {
-            tracing::warn!(
-                path = %job.path.display(),
-                error = %err,
-                "background thumbnail generation failed"
-            );
-            state
-                .failed_thumbs
-                .insert((job.path, job.max_edge), err.to_string());
-            shared.has_updates.store(true, Ordering::Release);
+        match thumb_res {
+            Ok(thumb) => {
+                state
+                    .failed_thumbs
+                    .remove(&(job.path.clone(), job.max_edge));
+                state
+                    .thumb_cache
+                    .insert(job.path, (job.max_edge, Arc::new(thumb)));
+                shared.has_updates.store(true, Ordering::Release);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %job.path.display(),
+                    error = %err,
+                    "background thumbnail generation failed"
+                );
+                state.failed_thumbs.insert((job.path, job.max_edge), err);
+                shared.has_updates.store(true, Ordering::Release);
+            }
         }
     }
+    shared.notify_repaint();
 }
 
 fn downscale_thumbnail(src: &DecodedImage, max_edge: u32) -> DecodedImage {
@@ -620,5 +781,108 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out after clear_failures");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn active_photo_is_protected_from_byte_eviction_and_off_window_completions_are_dropped() {
+        let dir = TempDir::new().unwrap();
+        let active_path = dir.path().join("ACTIVE.JPG");
+        let n1 = dir.path().join("N1.JPG");
+        let n2 = dir.path().join("N2.JPG");
+        let off_window = dir.path().join("OFF_WINDOW.JPG");
+
+        // 100x100 RGBA = 40,000 bytes each; byte budget = 85,000 bytes (fits 2 frames).
+        let make_img = |val: u8| DecodedImage {
+            width: 100,
+            height: 100,
+            rgba: vec![val; 100 * 100 * 4],
+        };
+
+        let cache = DecodeCache::with_capacities_and_bytes(1, 10, 85_000, 16);
+        let paths = vec![
+            Some(active_path.clone()),
+            Some(n1.clone()),
+            Some(n2.clone()),
+        ];
+        cache.request_window(1, 0, &paths);
+
+        // Mark all three as in-flight and feed completions directly via record_full_job_outcome.
+        {
+            let mut state = cache.shared.state.lock().unwrap();
+            state.full_queue.clear();
+            state.in_flight_full.insert(active_path.clone());
+            state.in_flight_full.insert(n1.clone());
+            state.in_flight_full.insert(n2.clone());
+            state.in_flight_full.insert(off_window.clone());
+        }
+
+        // Complete active_path first (oldest seq), then n1 and n2 (exceeding 85,000 byte budget).
+        record_full_job_outcome(&cache.shared, active_path.clone(), Ok(make_img(10)));
+        record_full_job_outcome(&cache.shared, n1.clone(), Ok(make_img(20)));
+        record_full_job_outcome(&cache.shared, n2.clone(), Ok(make_img(30)));
+        // Stale off-window completion must be discarded without polluting full_cache.
+        record_full_job_outcome(&cache.shared, off_window.clone(), Ok(make_img(40)));
+
+        // active_path must remain cached (protected) while n1 (oldest evictable) was evicted.
+        assert!(cache.get_full(&active_path).is_some());
+        assert!(cache.get_full(&n1).is_none());
+        assert!(cache.get_full(&n2).is_some());
+        assert!(cache.get_full(&off_window).is_none());
+        let state = cache.shared.state.lock().unwrap();
+        assert!(state.full_cache.total_bytes() <= 85_000);
+    }
+
+    #[test]
+    fn ensure_full_requested_recovers_missing_active_photo_and_invokes_repaint_cb() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new().unwrap();
+        let img_path = dir.path().join("RECOVER.JPG");
+        write_solid_jpeg(&img_path, 64, 48, [120, 40, 200]);
+
+        let cache = DecodeCache::new(1);
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        cache.set_repaint_callback(Arc::new(move || {
+            repaints_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        // Simulate missing active photo not present in full_cache / queue / in_flight.
+        cache.ensure_full_requested(5, &img_path);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.get_full(&img_path).is_none() {
+            assert!(Instant::now() < deadline, "timed out waiting for ensure_full_requested");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(repaints.load(Ordering::Relaxed) >= 1);
+        assert!(cache.poll_updates());
+    }
+
+    #[test]
+    fn caught_worker_panic_records_failure_and_clears_in_flight() {
+        let dir = TempDir::new().unwrap();
+        let bad_path = dir.path().join("PANIC.JPG");
+
+        let cache = DecodeCache::new(1);
+        {
+            let mut state = cache.shared.state.lock().unwrap();
+            state.in_flight_full.insert(bad_path.clone());
+        }
+
+        let panic_res: Result<DecodedImage, String> =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> DecodedImage {
+                panic!("simulated decoder crash");
+            })) {
+                Ok(img) => Ok(img),
+                Err(payload) => Err(format_panic_payload(payload)),
+            };
+
+        record_full_job_outcome(&cache.shared, bad_path.clone(), panic_res);
+
+        let err = cache.get_full_error(&bad_path).expect("panic must record error");
+        assert!(err.contains("decoder panicked: simulated decoder crash"));
+        let state = cache.shared.state.lock().unwrap();
+        assert!(!state.in_flight_full.contains(&bad_path));
     }
 }

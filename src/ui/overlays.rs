@@ -417,6 +417,7 @@ pub fn show_status_bar(
     active_photo: Option<&PhotoItem>,
     zoomed: bool,
     grid_view: bool,
+    sidebar_open: bool,
     pending_execute_count: usize,
     execute_in_flight: bool,
     status_message: Option<&str>,
@@ -462,9 +463,26 @@ pub fn show_status_bar(
                         return None;
                     }
 
+                    let (folders_fill, folders_fg, folders_tip) = if sidebar_open {
+                        (
+                            Color32::from_rgb(30, 58, 95),
+                            Color32::WHITE,
+                            "Hide folder list (s / <leader>s)",
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(38, 44, 54),
+                            Color32::from_gray(210),
+                            "Show folder list (s / <leader>s)",
+                        )
+                    };
                     if ui
-                        .small_button("☰")
-                        .on_hover_text("Toggle library sidebar (<leader>s)")
+                        .add(
+                            Button::new(RichText::new("Folders").size(11.0).color(folders_fg))
+                                .fill(folders_fill)
+                                .small(),
+                        )
+                        .on_hover_text(folders_tip)
                         .clicked()
                     {
                         left_action = Some(StatusBarAction::ToggleSidebar);

@@ -594,31 +594,43 @@ fn apply_exif_orientation(
                 dst[oy * ow..(oy + 1) * ow].copy_from_slice(&src[sy * w..(sy + 1) * w]);
             }
         }
-        5 => {
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    dst[oy * ow + ox] = src[ox * w + oy];
-                }
-            }
-        }
-        6 => {
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    dst[oy * ow + ox] = src[(h - 1 - ox) * w + oy];
-                }
-            }
-        }
-        7 => {
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    dst[oy * ow + ox] = src[(h - 1 - ox) * w + (w - 1 - oy)];
-                }
-            }
-        }
-        8 => {
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    dst[oy * ow + ox] = src[ox * w + (w - 1 - oy)];
+        5..=8 => {
+            const TILE: usize = 32;
+            for oy0 in (0..oh).step_by(TILE) {
+                let oy1 = (oy0 + TILE).min(oh);
+                for ox0 in (0..ow).step_by(TILE) {
+                    let ox1 = (ox0 + TILE).min(ow);
+                    match orientation {
+                        5 => {
+                            for oy in oy0..oy1 {
+                                for ox in ox0..ox1 {
+                                    dst[oy * ow + ox] = src[ox * w + oy];
+                                }
+                            }
+                        }
+                        6 => {
+                            for oy in oy0..oy1 {
+                                for ox in ox0..ox1 {
+                                    dst[oy * ow + ox] = src[(h - 1 - ox) * w + oy];
+                                }
+                            }
+                        }
+                        7 => {
+                            for oy in oy0..oy1 {
+                                for ox in ox0..ox1 {
+                                    dst[oy * ow + ox] = src[(h - 1 - ox) * w + (w - 1 - oy)];
+                                }
+                            }
+                        }
+                        8 => {
+                            for oy in oy0..oy1 {
+                                for ox in ox0..ox1 {
+                                    dst[oy * ow + ox] = src[ox * w + (w - 1 - oy)];
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
                 }
             }
         }
@@ -823,6 +835,51 @@ mod tests {
                 is_color(corner_rgb(&img, ew - 1, eh - 1), e_br),
                 "orient {orient} BR"
             );
+        }
+    }
+
+    #[test]
+    fn tiled_exif_orientation_matches_reference_on_non_tile_aligned_dimensions() {
+        let w = 53u32;
+        let h = 37u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for sy in 0..h {
+            for sx in 0..w {
+                let idx = ((sy * w + sx) * 4) as usize;
+                rgba[idx] = (sx & 0xFF) as u8;
+                rgba[idx + 1] = (sy & 0xFF) as u8;
+                rgba[idx + 2] = ((sx * 7 + sy * 13) & 0xFF) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+
+        for orient in 1u16..=8 {
+            let rotated = apply_exif_orientation(w, h, rgba.clone(), orient);
+            let (ew, eh) = apply_exif_orientation_dims(w, h, orient);
+            assert_eq!((rotated.width, rotated.height), (ew, eh), "orient {orient}");
+
+            for oy in 0..eh {
+                for ox in 0..ew {
+                    let (sx, sy) = match orient {
+                        1 => (ox, oy),
+                        2 => (w - 1 - ox, oy),
+                        3 => (w - 1 - ox, h - 1 - oy),
+                        4 => (ox, h - 1 - oy),
+                        5 => (oy, ox),
+                        6 => (oy, h - 1 - ox),
+                        7 => (w - 1 - oy, h - 1 - ox),
+                        8 => (w - 1 - oy, ox),
+                        _ => unreachable!(),
+                    };
+                    let got = ((oy * ew + ox) * 4) as usize;
+                    let exp = ((sy * w + sx) * 4) as usize;
+                    assert_eq!(
+                        &rotated.rgba[got..got + 4],
+                        &rgba[exp..exp + 4],
+                        "orient {orient} at ({ox}, {oy})"
+                    );
+                }
+            }
         }
     }
 

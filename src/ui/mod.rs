@@ -374,7 +374,7 @@ impl IvApp {
         egui_ctx: Option<egui::Context>,
         sync_library_scan: bool,
     ) -> Self {
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 6));
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 3));
         let key_router = KeyRouter::new(&config.ux);
         let sidebar_open = launch_target.is_none();
         let sidebar_focused = sidebar_open;
@@ -384,6 +384,11 @@ impl IvApp {
         } else {
             Vec::new()
         };
+
+        let decode_cache = DecodeCache::new(workers);
+        if let Some(ctx_wake) = egui_ctx.clone() {
+            decode_cache.set_repaint_callback(Arc::new(move || ctx_wake.request_repaint()));
+        }
 
         let mut app = Self {
             config,
@@ -398,7 +403,7 @@ impl IvApp {
             active_idx: None,
             filter: Filter::All,
             key_router,
-            decode_cache: DecodeCache::new(workers),
+            decode_cache,
             decode_generation: 1,
             viewport: ViewportState::default(),
             grid: GridState::default(),
@@ -1540,6 +1545,9 @@ impl IvApp {
         let ctx = ui.ctx().clone();
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ctx.clone());
+            let ctx_wake = ctx.clone();
+            self.decode_cache
+                .set_repaint_callback(Arc::new(move || ctx_wake.request_repaint()));
         }
 
         let bg_updated = self.poll_background();
@@ -1624,6 +1632,7 @@ impl IvApp {
             self.active_photo(),
             self.viewport.is_zoomed(),
             self.grid_view,
+            self.sidebar_open,
             pending_exec,
             self.execute_in_flight,
             status_msg,
@@ -1790,6 +1799,10 @@ impl IvApp {
                     .and_then(|p| self.decode_cache.get_full_error(p));
                 decode_pending_active =
                     display_path.is_some() && cached_img.is_none() && decode_error.is_none();
+                if decode_pending_active && let Some(path) = display_path.as_deref() {
+                    self.decode_cache
+                        .ensure_full_requested(self.decode_generation, path);
+                }
 
                 let photo_key = display_path
                     .as_ref()
@@ -3027,5 +3040,40 @@ enabled = true
         assert_eq!(app.shoot().unwrap().photos[1].stem, "A_LATE");
         assert_eq!(app.active_photo().unwrap().stem, "A_LATE");
         assert_eq!(app.active_idx, Some(1));
+    }
+
+    #[test]
+    fn single_key_s_toggles_folder_sidebar_open_and_closed() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+        assert!(!app.sidebar_open());
+
+        app.handle_key_event(KeyEvent {
+            key: "s".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(app.sidebar_open());
+        assert!(app.sidebar_focused());
+
+        app.handle_key_event(KeyEvent {
+            key: "s".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert!(!app.sidebar_open());
+        assert!(!app.sidebar_focused());
     }
 }
