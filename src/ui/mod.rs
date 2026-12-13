@@ -1,1 +1,1662 @@
+pub mod grid;
 pub mod keymap;
+pub mod overlays;
+pub mod sidebar;
+pub mod viewport;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::TryRecvError;
+use egui::{Align2, CentralPanel, Color32, Key, Modifiers, RichText};
+
+use crate::config::Config;
+use crate::decode::cache::DecodeCache;
+use crate::model::{
+    AspectPreset, EditParams, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
+};
+use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
+use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
+use crate::shoot::{PhotoItem, Shoot, open_shoot, reconcile_shoot_in_place};
+
+use self::grid::{GridState, show_grid_view};
+use self::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
+use self::overlays::{
+    StatusBarAction, show_config_error_banner, show_edit_drawer, show_execute_toast,
+    show_help_modal, show_status_bar,
+};
+use self::sidebar::{SidebarAction, show_library_sidebar};
+use self::viewport::{ViewportState, show_photo_viewport};
+
+const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+const STATUS_MSG_TTL: Duration = Duration::from_secs(5);
+
+fn photo_display_path(photo: &PhotoItem) -> Option<PathBuf> {
+    photo
+        .jpeg_path
+        .as_ref()
+        .or(photo.raw_path.as_ref())
+        .cloned()
+}
+
+fn photo_matches_filter(photo: &PhotoItem, filter: Filter) -> bool {
+    match filter {
+        Filter::All => true,
+        Filter::Unhandled => photo.mark == Mark::Unmarked,
+        Filter::Kept => photo.mark == Mark::Keep,
+        Filter::Rejected => photo.mark == Mark::Reject,
+        Filter::Trash => photo.mark == Mark::Trash,
+    }
+}
+
+fn rotated_aspect(upright_dims: (u32, u32), rotate_90: u8) -> f32 {
+    let (w, h) = if rotate_90 % 2 == 1 {
+        (upright_dims.1, upright_dims.0)
+    } else {
+        upright_dims
+    };
+    (w.max(1) as f32) / (h.max(1) as f32)
+}
+
+fn round_ev(ev: f32) -> f32 {
+    ((ev * 100.0).round() / 100.0).clamp(-2.0, 2.0)
+}
+
+fn is_non_text_special_key(key: Key) -> Option<&'static str> {
+    match key {
+        Key::Enter => Some("Enter"),
+        Key::Escape => Some("Escape"),
+        Key::Backspace => Some("Backspace"),
+        Key::ArrowLeft => Some("Left"),
+        Key::ArrowRight => Some("Right"),
+        Key::ArrowUp => Some("Up"),
+        Key::ArrowDown => Some("Down"),
+        _ => None,
+    }
+}
+
+fn fallback_key_name(key: Key, shift: bool) -> Option<String> {
+    if let Some(special) = is_non_text_special_key(key) {
+        return Some(special.to_string());
+    }
+    let ch = match key {
+        Key::Space => " ",
+        Key::Colon => ":",
+        Key::Semicolon => {
+            if shift {
+                ":"
+            } else {
+                ";"
+            }
+        }
+        Key::Comma => ",",
+        Key::Backslash => "\\",
+        Key::Slash => {
+            if shift {
+                "?"
+            } else {
+                "/"
+            }
+        }
+        Key::Questionmark => "?",
+        Key::Exclamationmark => "!",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Minus => "-",
+        Key::Period => ".",
+        Key::Plus => "+",
+        Key::Equals => {
+            if shift {
+                "+"
+            } else {
+                "="
+            }
+        }
+        Key::Quote => "'",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::A => "a",
+        Key::B => "b",
+        Key::C => "c",
+        Key::D => "d",
+        Key::E => "e",
+        Key::F => "f",
+        Key::G => "g",
+        Key::H => "h",
+        Key::I => "i",
+        Key::J => "j",
+        Key::K => "k",
+        Key::L => "l",
+        Key::M => "m",
+        Key::N => "n",
+        Key::O => "o",
+        Key::P => "p",
+        Key::Q => "q",
+        Key::R => "r",
+        Key::S => "s",
+        Key::T => "t",
+        Key::U => "u",
+        Key::V => "v",
+        Key::W => "w",
+        Key::X => "x",
+        Key::Y => "y",
+        Key::Z => "z",
+        _ => return None,
+    };
+    Some(ch.to_string())
+}
+
+fn has_paired_text_ahead(events: &[egui::Event], key_idx: usize) -> bool {
+    for ev in &events[key_idx + 1..] {
+        match ev {
+            egui::Event::Text(t) if t.chars().any(|c| !c.is_control()) => return true,
+            egui::Event::Key { pressed: true, .. } => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Translates `egui` frame input events into `KeyRouter` events without double-dispatching.
+///
+/// Printable keys prefer `Event::Text` (supporting layout-shifted punctuation like `:`, `?`, `+`)
+/// and suppress the matching `Event::Key` on the same frame, while non-text keys (`Enter`, `Escape`,
+/// `Backspace`, arrows) and `Event::Key` fallbacks when `Event::Text` is absent are preserved.
+pub fn translate_egui_events(events: &[egui::Event], frame_modifiers: Modifiers) -> Vec<KeyEvent> {
+    let mut out = Vec::new();
+    let mut active_mods = frame_modifiers;
+
+    for (idx, ev) in events.iter().enumerate() {
+        match ev {
+            egui::Event::ModifiersChanged(mods) => {
+                active_mods = *mods;
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                active_mods = *modifiers;
+                let has_cmd =
+                    modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd;
+                if let Some(special) = is_non_text_special_key(*key) {
+                    out.push(KeyEvent {
+                        key: special.to_string(),
+                        ctrl: modifiers.ctrl || modifiers.command || modifiers.mac_cmd,
+                        shift: modifiers.shift,
+                        alt: modifiers.alt,
+                    });
+                    continue;
+                }
+
+                if !has_cmd && has_paired_text_ahead(events, idx) {
+                    continue;
+                }
+
+                if let Some(name) = fallback_key_name(*key, modifiers.shift) {
+                    out.push(KeyEvent {
+                        key: name,
+                        ctrl: modifiers.ctrl || modifiers.command || modifiers.mac_cmd,
+                        shift: modifiers.shift,
+                        alt: modifiers.alt,
+                    });
+                }
+            }
+            egui::Event::Text(text) => {
+                let has_cmd = active_mods.ctrl
+                    || active_mods.alt
+                    || active_mods.command
+                    || active_mods.mac_cmd;
+                if has_cmd {
+                    continue;
+                }
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    out.push(KeyEvent {
+                        key: ch.to_string(),
+                        ctrl: false,
+                        shift: ch.is_ascii_uppercase(),
+                        alt: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+/// Main `iv` desktop application state implementing `eframe::App`.
+pub struct IvApp {
+    config: Config,
+    config_path: PathBuf,
+    config_error: Option<String>,
+    library_cache_path: PathBuf,
+    drives: Vec<LibraryDriveState>,
+    library_rx: Option<crossbeam_channel::Receiver<Vec<LibraryDriveState>>>,
+    library_scanning: bool,
+    shoot: Option<Shoot>,
+    active_idx: Option<usize>,
+    filter: Filter,
+    key_router: KeyRouter,
+    decode_cache: DecodeCache,
+    decode_generation: u64,
+    viewport: ViewportState,
+    grid: GridState,
+    grid_view: bool,
+    last_grid_cols: usize,
+    scroll_grid_to_active: bool,
+    sidebar_open: bool,
+    help_open: bool,
+    straighten_dragging: bool,
+    last_edit_at: Option<Instant>,
+    status_message: Option<(String, Instant)>,
+    execute_in_flight: bool,
+    execute_progress: Option<ExecuteProgress>,
+    execute_progress_rx: Option<crossbeam_channel::Receiver<ExecuteProgress>>,
+    execute_done_rx: Option<crossbeam_channel::Receiver<Result<(Shoot, ExecuteSummary), String>>>,
+    last_execute_summary: Option<ExecuteSummary>,
+    last_execute_error: Option<String>,
+    last_window_title: String,
+    egui_ctx: Option<egui::Context>,
+}
+
+impl IvApp {
+    /// Creates the GUI application, registering `PhotoRenderResources` in `cc.wgpu_render_state`.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        launch_target: Option<PathBuf>,
+        config: Config,
+        config_path: PathBuf,
+        config_error: Option<String>,
+        library_cache_path: PathBuf,
+    ) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let resources =
+                crate::gpu::PhotoRenderResources::new(&render_state.device, render_state.target_format);
+            render_state
+                .renderer
+                .write()
+                .callback_resources
+                .insert(resources);
+        }
+
+        let mut app = Self::build_core(
+            launch_target.as_deref(),
+            config,
+            config_path,
+            config_error,
+            library_cache_path,
+            Some(cc.egui_ctx.clone()),
+            false,
+        );
+        if launch_target.is_none() {
+            app.start_library_scan();
+        }
+        app
+    }
+
+    /// Creates a headless `IvApp` instance for testing without a window or GPU surface.
+    pub fn new_headless(
+        launch_target: Option<PathBuf>,
+        config: Config,
+        config_error: Option<String>,
+        library_cache_path: PathBuf,
+    ) -> Self {
+        Self::build_core(
+            launch_target.as_deref(),
+            config,
+            PathBuf::from("config.toml"),
+            config_error,
+            library_cache_path,
+            None,
+            true,
+        )
+    }
+
+    fn build_core(
+        launch_target: Option<&Path>,
+        config: Config,
+        config_path: PathBuf,
+        config_error: Option<String>,
+        library_cache_path: PathBuf,
+        egui_ctx: Option<egui::Context>,
+        sync_library_scan: bool,
+    ) -> Self {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 6));
+        let key_router = KeyRouter::new(&config.ux);
+        let sidebar_open = launch_target.is_none();
+
+        let drives = if sync_library_scan && !config.library_roots.is_empty() {
+            scan_library(&config.library_roots, &library_cache_path)
+        } else {
+            Vec::new()
+        };
+
+        let mut app = Self {
+            config,
+            config_path,
+            config_error,
+            library_cache_path,
+            drives,
+            library_rx: None,
+            library_scanning: false,
+            shoot: None,
+            active_idx: None,
+            filter: Filter::All,
+            key_router,
+            decode_cache: DecodeCache::new(workers),
+            decode_generation: 1,
+            viewport: ViewportState::default(),
+            grid: GridState::default(),
+            grid_view: false,
+            last_grid_cols: 4,
+            scroll_grid_to_active: false,
+            sidebar_open,
+            help_open: false,
+            straighten_dragging: false,
+            last_edit_at: None,
+            status_message: None,
+            execute_in_flight: false,
+            execute_progress: None,
+            execute_progress_rx: None,
+            execute_done_rx: None,
+            last_execute_summary: None,
+            last_execute_error: None,
+            last_window_title: "iv".to_string(),
+            egui_ctx,
+        };
+
+        if let Some(target) = launch_target {
+            app.open_target(target);
+        }
+        app
+    }
+
+    pub fn shoot(&self) -> Option<&Shoot> {
+        self.shoot.as_ref()
+    }
+
+    pub fn active_photo(&self) -> Option<&PhotoItem> {
+        let shoot = self.shoot.as_ref()?;
+        let idx = self.active_idx?;
+        shoot.photos.get(idx)
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.key_router.mode()
+    }
+
+    pub fn filter(&self) -> Filter {
+        self.filter
+    }
+
+    pub fn grid_view(&self) -> bool {
+        self.grid_view
+    }
+
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar_open
+    }
+
+    pub fn drives(&self) -> &[LibraryDriveState] {
+        &self.drives
+    }
+
+    pub fn execute_in_flight(&self) -> bool {
+        self.execute_in_flight
+    }
+
+    pub fn last_execute_summary(&self) -> Option<&ExecuteSummary> {
+        self.last_execute_summary.as_ref()
+    }
+
+    /// Processes one `KeyEvent` through `KeyRouter` and applies any emitted actions.
+    pub fn handle_key_event(&mut self, ev: KeyEvent) {
+        if self.key_router.mode() == Mode::Normal
+            && !ev.ctrl
+            && !ev.alt
+            && ev.key == "Enter"
+            && self.grid_view
+            && !self.help_open
+        {
+            self.grid_view = false;
+            self.viewport.reset_view();
+            return;
+        }
+
+        let actions = self.key_router.handle_key(ev);
+        for action in actions {
+            self.apply_action(action);
+        }
+    }
+
+    /// Applies a semantic UI `Action`.
+    pub fn apply_action(&mut self, action: Action) {
+        match action {
+            Action::MoveNext(n) => self.move_in_filtered(n as isize),
+            Action::MovePrev(n) => self.move_in_filtered(-(n as isize)),
+            Action::MoveUp(n) => {
+                let step = if self.grid_view {
+                    n.saturating_mul(self.last_grid_cols.max(1))
+                } else {
+                    n
+                };
+                self.move_in_filtered(-(step as isize));
+            }
+            Action::MoveDown(n) => {
+                let step = if self.grid_view {
+                    n.saturating_mul(self.last_grid_cols.max(1))
+                } else {
+                    n
+                };
+                self.move_in_filtered(step as isize);
+            }
+            Action::JumpFirst => self.jump_filtered(true),
+            Action::JumpLast => self.jump_filtered(false),
+            Action::SetMark(mark) => self.mark_active_photo(mark),
+            Action::ToggleZoom => {
+                if self.active_photo().is_some() && self.key_router.mode() == Mode::Normal {
+                    if self.grid_view {
+                        self.grid_view = false;
+                    }
+                    self.viewport.zoom_toggle = !self.viewport.zoom_toggle;
+                    self.viewport.hold_zoom = false;
+                    self.viewport.pan = [0.0, 0.0];
+                }
+            }
+            Action::ToggleGrid => {
+                if self.shoot.is_some() {
+                    self.grid_view = !self.grid_view;
+                    self.viewport.reset_view();
+                    if self.grid_view {
+                        self.scroll_grid_to_active = true;
+                    }
+                }
+            }
+            Action::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+            }
+            Action::EnterEdit => {
+                self.help_open = false;
+                if let Some(photo) = self.active_photo().cloned() {
+                    self.grid_view = false;
+                    self.viewport.reset_view();
+                    self.key_router.set_aspect(photo.edit.aspect);
+                } else {
+                    let _ = self.key_router.handle_key(KeyEvent {
+                        key: "Escape".to_string(),
+                        ctrl: false,
+                        shift: false,
+                        alt: false,
+                    });
+                    self.set_status("No photo selected to edit");
+                }
+            }
+            Action::ExitToNormal => {
+                if self.help_open {
+                    self.help_open = false;
+                } else if self.viewport.is_zoomed() {
+                    self.viewport.reset_view();
+                }
+            }
+            Action::EnterCommand => {
+                self.help_open = false;
+            }
+            Action::ToggleHelp => {
+                self.help_open = !self.help_open;
+            }
+            Action::SetFilter(f) => {
+                self.set_filter(f);
+            }
+            Action::RotateCw => self.mutate_active_edit(|edit, _| {
+                edit.rotate_90 = (edit.rotate_90 + 1) % 4;
+            }),
+            Action::RotateCcw => self.mutate_active_edit(|edit, _| {
+                edit.rotate_90 = (edit.rotate_90 + 3) % 4;
+            }),
+            Action::AdjustExposure(delta) => self.mutate_active_edit(|edit, _| {
+                edit.exposure_ev = round_ev(edit.exposure_ev + delta);
+            }),
+            Action::AdjustStraighten(delta) => self.mutate_active_edit(|edit, dims| {
+                edit.straighten_deg =
+                    ((edit.straighten_deg + delta) * 10.0).round().clamp(-150.0, 150.0) / 10.0;
+                let rot_a = rotated_aspect(dims, edit.rotate_90);
+                edit.crop = clamp_crop_to_rotated_bounds(edit.crop, rot_a, edit.straighten_deg);
+            }),
+            Action::SetAspect(preset) => {
+                self.key_router.set_aspect(preset);
+                self.mutate_active_edit(|edit, dims| {
+                    edit.aspect = preset;
+                    let rot_a = rotated_aspect(dims, edit.rotate_90);
+                    edit.crop = apply_aspect_preset(
+                        edit.crop,
+                        preset,
+                        edit.aspect_portrait,
+                        rot_a,
+                        edit.straighten_deg,
+                    );
+                });
+            }
+            Action::FlipAspect => self.mutate_active_edit(|edit, dims| {
+                edit.aspect_portrait = !edit.aspect_portrait;
+                let rot_a = rotated_aspect(dims, edit.rotate_90);
+                edit.crop = apply_aspect_preset(
+                    edit.crop,
+                    edit.aspect,
+                    edit.aspect_portrait,
+                    rot_a,
+                    edit.straighten_deg,
+                );
+            }),
+            Action::ResetEdits => {
+                self.key_router.set_aspect(AspectPreset::Free);
+                self.mutate_active_edit(|edit, _| edit.reset());
+            }
+            Action::Execute => {
+                self.start_execute();
+            }
+            Action::Reload => {
+                self.reload_current();
+            }
+            Action::OpenPath(path) => {
+                self.open_target(&path);
+            }
+            Action::Quit => {
+                self.flush_if_dirty();
+                if let Some(ctx) = &self.egui_ctx {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Action::StatusMessage(msg) => {
+                self.set_status(msg);
+            }
+        }
+    }
+
+    /// Synchronously writes `.iv.json` if the active shoot has uncommitted edits/marks.
+    pub fn flush_if_dirty(&mut self) {
+        self.last_edit_at = None;
+        let Some(shoot) = &mut self.shoot else {
+            return;
+        };
+        if !shoot.manifest_dirty {
+            return;
+        }
+        if let Err(err) = shoot.save_if_dirty() {
+            tracing::warn!(error = %err, "failed to save .iv.json");
+            let msg = format!("Failed to save .iv.json: {err}");
+            self.status_message = Some((msg, Instant::now()));
+        } else {
+            self.sync_active_shoot_counts_into_drives();
+        }
+    }
+
+    /// Polls background decode, library scan, and `execute` channels. Returns `true` if state updated.
+    pub fn poll_background(&mut self) -> bool {
+        let mut updated = self.decode_cache.poll_updates();
+
+        if let Some(rx) = &self.library_rx {
+            match rx.try_recv() {
+                Ok(drives) => {
+                    self.drives = drives;
+                    self.library_scanning = false;
+                    self.library_rx = None;
+                    self.sync_active_shoot_counts_into_drives();
+                    updated = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.library_scanning = false;
+                    self.library_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.execute_progress_rx {
+            while let Ok(progress) = rx.try_recv() {
+                self.execute_progress = Some(progress);
+                updated = true;
+            }
+        }
+
+        let done_msg = self.execute_done_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(res) => Some(Ok(res)),
+            Err(TryRecvError::Disconnected) => Some(Err(())),
+            Err(TryRecvError::Empty) => None,
+        });
+
+        if let Some(done) = done_msg {
+            self.execute_in_flight = false;
+            self.execute_progress = None;
+            self.execute_progress_rx = None;
+            self.execute_done_rx = None;
+            match done {
+                Ok(Ok((updated_shoot, summary))) => {
+                    let prev_key = self.active_photo().map(|p| p.key.clone());
+                    let next_active = prev_key
+                        .as_deref()
+                        .and_then(|k| updated_shoot.photos.iter().position(|p| p.key == k))
+                        .or_else(|| (!updated_shoot.photos.is_empty()).then_some(0));
+
+                    self.shoot = Some(updated_shoot);
+                    self.active_idx = next_active;
+                    self.ensure_active_in_filter();
+                    self.decode_generation += 1;
+                    self.grid.clear();
+                    self.sync_active_shoot_counts_into_drives();
+                    self.request_decode_window();
+                    self.last_execute_summary = Some(summary);
+                    self.last_execute_error = None;
+                    updated = true;
+                }
+                Ok(Err(err_msg)) => {
+                    self.last_execute_error = Some(err_msg);
+                    updated = true;
+                }
+                Err(()) => {
+                    self.last_execute_error = Some("Execute worker disconnected unexpectedly".into());
+                    updated = true;
+                }
+            }
+        }
+
+        if let Some((_, at)) = &self.status_message
+            && at.elapsed() > STATUS_MSG_TTL
+        {
+            self.status_message = None;
+        }
+
+        updated
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((msg.into(), Instant::now()));
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        let Some(shoot) = &self.shoot else {
+            return Vec::new();
+        };
+        shoot
+            .photos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| photo_matches_filter(p, self.filter).then_some(i))
+            .collect()
+    }
+
+    fn ensure_active_in_filter(&mut self) {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            self.active_idx = None;
+            return;
+        }
+        if self.active_idx.is_none_or(|idx| !filtered.contains(&idx)) {
+            self.active_idx = Some(filtered[0]);
+        }
+        self.sync_router_aspect();
+    }
+
+    fn sync_router_aspect(&mut self) {
+        if let Some(photo) = self.active_photo() {
+            self.key_router.set_aspect(photo.edit.aspect);
+        } else {
+            self.key_router.set_aspect(AspectPreset::Free);
+        }
+    }
+
+    fn set_filter(&mut self, filter: Filter) {
+        self.filter = filter;
+        self.ensure_active_in_filter();
+        self.viewport.reset_view();
+        self.scroll_grid_to_active = true;
+        self.request_decode_window();
+    }
+
+    fn cycle_filter(&mut self) {
+        let next = match self.filter {
+            Filter::All => Filter::Unhandled,
+            Filter::Unhandled => Filter::Kept,
+            Filter::Kept => Filter::Rejected,
+            Filter::Rejected => Filter::Trash,
+            Filter::Trash => Filter::All,
+        };
+        self.set_filter(next);
+    }
+
+    fn move_in_filtered(&mut self, delta: isize) {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            self.active_idx = None;
+            return;
+        }
+        let current_pos = self
+            .active_idx
+            .and_then(|idx| filtered.iter().position(|&p| p == idx))
+            .unwrap_or(0);
+        let next_pos = if delta >= 0 {
+            current_pos
+                .saturating_add(delta as usize)
+                .min(filtered.len() - 1)
+        } else {
+            current_pos.saturating_sub((-delta) as usize)
+        };
+        self.active_idx = Some(filtered[next_pos]);
+        self.viewport.reset_view();
+        self.scroll_grid_to_active = true;
+        self.sync_router_aspect();
+        self.request_decode_window();
+    }
+
+    fn jump_filtered(&mut self, first: bool) {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            self.active_idx = None;
+            return;
+        }
+        let idx = if first {
+            filtered[0]
+        } else {
+            *filtered.last().unwrap()
+        };
+        self.active_idx = Some(idx);
+        self.viewport.reset_view();
+        self.scroll_grid_to_active = true;
+        self.sync_router_aspect();
+        self.request_decode_window();
+    }
+
+    fn mark_active_photo(&mut self, mark: Mark) {
+        if self.execute_in_flight {
+            self.set_status("Execute in progress; wait for completion before marking");
+            return;
+        }
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+
+        let filtered_before = self.filtered_indices();
+        let pos_before = filtered_before.iter().position(|&p| p == idx);
+
+        let Some(shoot) = &mut self.shoot else {
+            return;
+        };
+        let was_dirty = shoot.manifest_dirty;
+        let prev_mark = shoot.photos.get(idx).map(|p| p.mark);
+        shoot.set_mark(idx, mark);
+        if shoot.manifest_dirty && (!was_dirty || prev_mark != Some(mark)) {
+            self.last_edit_at = Some(Instant::now());
+        }
+
+        let filtered_after = self.filtered_indices();
+        if filtered_after.is_empty() {
+            self.active_idx = None;
+        } else if !filtered_after.contains(&idx) {
+            // Current photo left the active filter (e.g. marked Keep while viewing Unhandled)
+            let fallback = pos_before
+                .and_then(|pos| {
+                    filtered_before[pos + 1..]
+                        .iter()
+                        .copied()
+                        .find(|cand| filtered_after.contains(cand))
+                        .or_else(|| {
+                            filtered_before[..pos]
+                                .iter()
+                                .rev()
+                                .copied()
+                                .find(|cand| filtered_after.contains(cand))
+                        })
+                })
+                .unwrap_or(filtered_after[0]);
+            self.active_idx = Some(fallback);
+            self.viewport.reset_view();
+            self.scroll_grid_to_active = true;
+        } else if self.config.ux.auto_advance_on_mark && !self.grid_view {
+            if let Some(pos) = filtered_after.iter().position(|&p| p == idx)
+                && pos + 1 < filtered_after.len()
+            {
+                self.active_idx = Some(filtered_after[pos + 1]);
+                self.viewport.reset_view();
+            }
+        }
+
+        self.sync_active_shoot_counts_into_drives();
+        self.sync_router_aspect();
+        self.request_decode_window();
+    }
+
+    fn active_upright_dims(&self) -> (u32, u32) {
+        if let Some(photo) = self.active_photo()
+            && let Some(path) = photo_display_path(photo)
+            && let Some(img) = self.decode_cache.get_full(&path)
+        {
+            return (img.width, img.height);
+        }
+        (3, 2)
+    }
+
+    fn mutate_active_edit(&mut self, mut f: impl FnMut(&mut EditParams, (u32, u32))) {
+        if self.execute_in_flight {
+            self.set_status("Execute in progress; wait for completion before editing");
+            return;
+        }
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+        let dims = self.active_upright_dims();
+        let Some(shoot) = &mut self.shoot else {
+            return;
+        };
+        let Some(current) = shoot.photos.get(idx).map(|p| p.edit) else {
+            return;
+        };
+        let mut next = current;
+        f(&mut next, dims);
+        if next != current {
+            shoot.set_edit(idx, next);
+            self.last_edit_at = Some(Instant::now());
+        }
+    }
+
+    fn set_active_edit_direct(&mut self, next: EditParams) {
+        if self.execute_in_flight {
+            self.set_status("Execute in progress; wait for completion before editing");
+            return;
+        }
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+        let Some(shoot) = &mut self.shoot else {
+            return;
+        };
+        let Some(current) = shoot.photos.get(idx).map(|p| p.edit) else {
+            return;
+        };
+        if next != current {
+            self.key_router.set_aspect(next.aspect);
+            shoot.set_edit(idx, next);
+            self.last_edit_at = Some(Instant::now());
+        }
+    }
+
+    fn open_target(&mut self, target: &Path) {
+        if self.execute_in_flight {
+            self.set_status("Execute in progress; wait for completion before switching shoots");
+            return;
+        }
+        self.flush_if_dirty();
+
+        let (shoot_dir, target_file): (&Path, Option<&Path>) = if target.is_file() {
+            let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            (parent, Some(target))
+        } else {
+            (target, None)
+        };
+
+        match open_shoot(shoot_dir) {
+            Ok(shoot) => {
+                let target_canon = target_file.and_then(|p| std::fs::canonicalize(p).ok());
+                let selected_idx = target_file
+                    .and_then(|file| {
+                        let file_name = file.file_name();
+                        shoot.photos.iter().position(|p| {
+                            let matches_path = |candidate: Option<&PathBuf>| {
+                                candidate.is_some_and(|c| {
+                                    c == file
+                                        || target_canon.as_ref().is_some_and(|tc| {
+                                            std::fs::canonicalize(c).ok().as_ref() == Some(tc)
+                                        })
+                                        || c.file_name() == file_name
+                                })
+                            };
+                            matches_path(p.jpeg_path.as_ref()) || matches_path(p.raw_path.as_ref())
+                        })
+                    })
+                    .or_else(|| (!shoot.photos.is_empty()).then_some(0));
+
+                self.shoot = Some(shoot);
+                self.active_idx = selected_idx;
+                self.filter = Filter::All;
+                self.grid_view = false;
+                self.last_edit_at = None;
+                self.last_execute_summary = None;
+                self.last_execute_error = None;
+                self.decode_generation += 1;
+                self.grid.clear();
+                self.viewport.reset_view();
+                self.sync_active_shoot_counts_into_drives();
+                self.sync_router_aspect();
+                self.request_decode_window();
+            }
+            Err(err) => {
+                self.set_status(format!("Failed to open {}: {err}", target.display()));
+            }
+        }
+    }
+
+    fn reload_current(&mut self) {
+        if self.execute_in_flight {
+            self.set_status("Execute in progress");
+            return;
+        }
+        if let Some(shoot) = &mut self.shoot {
+            let prev_key = self.active_idx.and_then(|i| shoot.photos.get(i)).map(|p| p.key.clone());
+            match reconcile_shoot_in_place(shoot) {
+                Ok(()) => {
+                    self.active_idx = prev_key
+                        .as_deref()
+                        .and_then(|k| shoot.photos.iter().position(|p| p.key == k))
+                        .or_else(|| (!shoot.photos.is_empty()).then_some(0));
+                    self.ensure_active_in_filter();
+                    self.decode_generation += 1;
+                    self.grid.clear();
+                    self.sync_active_shoot_counts_into_drives();
+                    self.request_decode_window();
+                    self.set_status("Shoot reloaded");
+                }
+                Err(err) => {
+                    self.set_status(format!("Reload failed: {err}"));
+                }
+            }
+        }
+        if !self.config.library_roots.is_empty() {
+            self.start_library_scan();
+        }
+    }
+
+    fn start_library_scan(&mut self) {
+        if self.library_scanning {
+            return;
+        }
+        let roots = self.config.library_roots.clone();
+        let cache_path = self.library_cache_path.clone();
+        let ctx = self.egui_ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.library_rx = Some(rx);
+        self.library_scanning = true;
+
+        std::thread::Builder::new()
+            .name("iv-library-scan".to_string())
+            .spawn(move || {
+                let states = scan_library(&roots, &cache_path);
+                let _ = tx.send(states);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            })
+            .expect("failed to spawn library scan thread");
+    }
+
+    fn start_execute(&mut self) {
+        if self.execute_in_flight {
+            self.set_status("Execute already in progress");
+            return;
+        }
+        let Some(_) = &self.shoot else {
+            self.set_status("No shoot open to execute");
+            return;
+        };
+        self.flush_if_dirty();
+
+        let mut shoot_clone = self.shoot.clone().unwrap();
+        let presets = self.config.presets.clone();
+        let ctx = self.egui_ctx.clone();
+
+        let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        self.execute_in_flight = true;
+        self.execute_progress = Some(ExecuteProgress {
+            stage: "starting".to_string(),
+            completed: 0,
+            total: 0,
+        });
+        self.execute_progress_rx = Some(prog_rx);
+        self.execute_done_rx = Some(done_rx);
+        self.last_execute_summary = None;
+        self.last_execute_error = None;
+
+        std::thread::Builder::new()
+            .name("iv-execute".to_string())
+            .spawn(move || {
+                let prog_ctx = ctx.clone();
+                let (fwd_tx, fwd_rx) = crossbeam_channel::unbounded::<ExecuteProgress>();
+                let worker = std::thread::spawn(move || {
+                    let res = execute_shoot(&mut shoot_clone, &presets, Some(fwd_tx));
+                    (res, shoot_clone)
+                });
+                while let Ok(p) = fwd_rx.recv() {
+                    let _ = prog_tx.send(p);
+                    if let Some(c) = &prog_ctx {
+                        c.request_repaint();
+                    }
+                }
+                let (res, shoot_out) = worker
+                    .join()
+                    .unwrap_or_else(|_| (Err(crate::shoot::ShootError::Io(std::io::Error::other("execute worker panicked"))), Shoot {
+                        root: PathBuf::new(),
+                        photos: Vec::new(),
+                        manifest_dirty: false,
+                        had_manifest_on_disk: false,
+                        stale_exports_to_clean: Vec::new(),
+                    }));
+                let payload = match res {
+                    Ok(summary) => Ok((shoot_out, summary)),
+                    Err(err) => Err(err.to_string()),
+                };
+                let _ = done_tx.send(payload);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            })
+            .expect("failed to spawn execute thread");
+    }
+
+    fn sync_active_shoot_counts_into_drives(&mut self) {
+        let Some(shoot) = &self.shoot else {
+            return;
+        };
+        let counts = shoot.counts();
+        for drive in &mut self.drives {
+            for summary in &mut drive.shoots {
+                if summary.abs_path == shoot.root {
+                    summary.counts = counts;
+                }
+            }
+        }
+    }
+
+    fn request_decode_window(&self) {
+        let Some(shoot) = &self.shoot else {
+            return;
+        };
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            return;
+        }
+        let paths: Vec<Option<PathBuf>> = filtered
+            .iter()
+            .map(|&idx| photo_display_path(&shoot.photos[idx]))
+            .collect();
+        let active_pos = self
+            .active_idx
+            .and_then(|idx| filtered.iter().position(|&p| p == idx))
+            .unwrap_or(0);
+        self.decode_cache
+            .request_window(self.decode_generation, active_pos, &paths);
+    }
+
+    fn maybe_flush_debounced_save(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.last_edit_at else {
+            return;
+        };
+        if self.shoot.as_ref().is_none_or(|s| !s.manifest_dirty) {
+            self.last_edit_at = None;
+            return;
+        }
+        let elapsed = t.elapsed();
+        if elapsed >= AUTO_SAVE_DEBOUNCE {
+            self.flush_if_dirty();
+        } else {
+            ctx.request_repaint_after(AUTO_SAVE_DEBOUNCE - elapsed + Duration::from_millis(5));
+        }
+    }
+
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = if let Some(shoot) = &self.shoot {
+            let folder = shoot
+                .root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("iv");
+            if let Some(photo) = self.active_photo() {
+                format!("iv — {folder} — {}", photo.stem)
+            } else {
+                format!("iv — {folder}")
+            }
+        } else {
+            "iv".to_string()
+        };
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    /// Renders one frame of the `iv` desktop UI into `ui`.
+    pub fn show_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
+
+        let bg_updated = self.poll_background();
+        if bg_updated {
+            ctx.request_repaint();
+        }
+        self.maybe_flush_debounced_save(&ctx);
+
+        // Handle dropped files/folders
+        let dropped_path = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        if let Some(path) = dropped_path {
+            self.open_target(&path);
+        }
+
+        // Route keyboard input cleanly before rendering panels so Mode::Command / Vi chords
+        // never leak into focused buttons or sliders, unless a TextEdit has focus.
+        if !ctx.text_edit_focused() {
+            let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+            let in_cmd = self.key_router.mode() == Mode::Command;
+            let key_events = translate_egui_events(&events, mods);
+            let had_keys = !key_events.is_empty();
+            for kev in key_events {
+                self.handle_key_event(kev);
+            }
+            if in_cmd || had_keys {
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| match ev {
+                        egui::Event::Text(_) => false,
+                        egui::Event::Key { key, modifiers, .. } => {
+                            if !in_cmd
+                                && (modifiers.ctrl
+                                    || modifiers.alt
+                                    || modifiers.command
+                                    || modifiers.mac_cmd)
+                            {
+                                true
+                            } else {
+                                *key == Key::Tab
+                            }
+                        }
+                        _ => true,
+                    });
+                });
+            }
+        }
+
+        self.sync_window_title(&ctx);
+
+        // 1. Config warning banner (non-crashing)
+        if let Some(err) = self.config_error.clone()
+            && show_config_error_banner(ui, &err, &self.config_path)
+        {
+            self.config_error = None;
+        }
+
+        // 2. Bottom status bar / : command prompt
+        let filtered = self.filtered_indices();
+        let filtered_pos = self
+            .active_idx
+            .and_then(|idx| filtered.iter().position(|&p| p == idx));
+        let total_photos = self.shoot.as_ref().map_or(0, |s| s.photos.len());
+        let pending_exec = self
+            .shoot
+            .as_ref()
+            .map_or(0, |s| s.pending_change_count(&self.config.presets));
+        let status_msg = self.status_message.as_ref().map(|(m, _)| m.as_str());
+
+        let bar_action = show_status_bar(
+            ui,
+            self.key_router.mode(),
+            self.key_router.command_buffer(),
+            self.key_router.pending_sequence(),
+            self.filter,
+            filtered_pos,
+            filtered.len(),
+            total_photos,
+            self.active_photo(),
+            self.viewport.is_zoomed(),
+            self.grid_view,
+            pending_exec,
+            self.execute_in_flight,
+            status_msg,
+        );
+        match bar_action {
+            StatusBarAction::None => {}
+            StatusBarAction::ToggleSidebar => self.apply_action(Action::ToggleSidebar),
+            StatusBarAction::ToggleGrid => self.apply_action(Action::ToggleGrid),
+            StatusBarAction::ToggleEdit => {
+                self.handle_key_event(KeyEvent {
+                    key: "e".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                });
+            }
+            StatusBarAction::CycleFilter => self.cycle_filter(),
+            StatusBarAction::Execute => self.apply_action(Action::Execute),
+            StatusBarAction::ToggleHelp => self.apply_action(Action::ToggleHelp),
+        }
+
+        // 3. Collapsible Library Sidebar
+        if self.sidebar_open {
+            let active_root = self.shoot.as_ref().map(|s| s.root.clone());
+            match show_library_sidebar(
+                ui,
+                &self.drives,
+                active_root.as_deref(),
+                &self.config_path,
+                self.library_scanning,
+            ) {
+                SidebarAction::None => {}
+                SidebarAction::OpenShoot(path) => self.open_target(&path),
+                SidebarAction::RefreshLibrary => self.reload_current(),
+                SidebarAction::Collapse => self.sidebar_open = false,
+            }
+        }
+
+        // 4. Collapsible right-hand Edit drawer
+        if self.key_router.mode() == Mode::Edit
+            && let Some(active) = self.active_photo()
+        {
+            let dims = self.active_upright_dims();
+            let current_edit = active.edit;
+            let drawer = show_edit_drawer(ui, current_edit, dims);
+            self.straighten_dragging = drawer.straighten_dragging;
+            if let Some(updated) = drawer.updated_edit {
+                self.set_active_edit_direct(updated);
+            }
+            if drawer.close_requested {
+                self.handle_key_event(KeyEvent {
+                    key: "Escape".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                });
+            }
+        } else {
+            self.straighten_dragging = false;
+        }
+
+        // 5. Central Viewport / Grid / Landing view
+        let mut decode_pending_active = false;
+        let mut grid_pending_thumbs = 0usize;
+
+        CentralPanel::no_frame().show(ui, |ui| {
+            if self.shoot.is_none() {
+                let rect = ui.available_rect_before_wrap();
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgb(16, 18, 22));
+                ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(rect.height() * 0.25);
+                        ui.label(
+                            RichText::new("iv")
+                                .size(36.0)
+                                .strong()
+                                .color(Color32::from_rgb(226, 232, 240)),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Select a shoot from the sidebar, drag a folder here, or run :open <path>",
+                            )
+                            .size(14.0)
+                            .color(Color32::from_gray(165)),
+                        );
+                        ui.add_space(12.0);
+                        let online_count: usize = self
+                            .drives
+                            .iter()
+                            .filter(|d| d.status == DriveStatus::Online)
+                            .map(|d| d.shoots.len())
+                            .sum();
+                        if online_count == 0 && !self.library_scanning {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Config file: {}",
+                                    self.config_path.display()
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(Color32::from_rgb(125, 211, 252)),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Press ? for keyboard shortcuts")
+                                .size(12.0)
+                                .color(Color32::from_gray(130)),
+                        );
+                    });
+                });
+                return;
+            }
+
+            if self.grid_view {
+                let shoot = self.shoot.as_ref().unwrap();
+                let scroll_flag = std::mem::take(&mut self.scroll_grid_to_active);
+                let grid_out = show_grid_view(
+                    ui,
+                    &mut self.grid,
+                    &self.decode_cache,
+                    &shoot.photos,
+                    &filtered,
+                    self.active_idx,
+                    scroll_flag,
+                );
+                self.last_grid_cols = grid_out.cols.max(1);
+                grid_pending_thumbs = grid_out.pending_thumbnails;
+                if let Some(clicked_idx) = grid_out.clicked_photo_idx {
+                    self.active_idx = Some(clicked_idx);
+                    self.sync_router_aspect();
+                    self.request_decode_window();
+                }
+                if grid_out.open_single {
+                    self.grid_view = false;
+                    self.viewport.reset_view();
+                }
+                return;
+            }
+
+            if let Some(active) = self.active_photo().cloned() {
+                let display_path = photo_display_path(&active);
+                let cached_img = display_path
+                    .as_deref()
+                    .and_then(|p| self.decode_cache.get_full(p));
+                decode_pending_active = display_path.is_some() && cached_img.is_none();
+
+                let photo_key = display_path
+                    .as_ref()
+                    .map_or_else(|| active.key.clone(), |p| p.to_string_lossy().into_owned());
+                let mut draft_edit = active.edit;
+                let edit_mode = self.key_router.mode() == Mode::Edit;
+
+                let changed = show_photo_viewport(
+                    ui,
+                    &mut self.viewport,
+                    &photo_key,
+                    self.decode_generation,
+                    cached_img,
+                    &mut draft_edit,
+                    edit_mode,
+                    self.straighten_dragging,
+                    decode_pending_active,
+                );
+                if changed {
+                    self.set_active_edit_direct(draft_edit);
+                }
+            } else {
+                let rect = ui.available_rect_before_wrap();
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgb(16, 18, 22));
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "No photos in current view",
+                    egui::FontId::proportional(15.0),
+                    Color32::from_gray(150),
+                );
+            }
+        });
+
+        // 6. Execute progress / summary toast
+        if show_execute_toast(
+            &ctx,
+            self.execute_in_flight,
+            self.execute_progress.as_ref(),
+            self.last_execute_summary.as_ref(),
+            self.last_execute_error.as_deref(),
+        ) {
+            self.last_execute_summary = None;
+            self.last_execute_error = None;
+        }
+
+        // 7. '?' Modal Cheatsheet
+        if self.help_open && show_help_modal(&ctx, &self.key_router) {
+            self.help_open = false;
+        }
+
+        // Gentle repaint while background decode or thumbnail generation is actively filling the view
+        if decode_pending_active {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if grid_pending_thumbs > 0 {
+            ctx.request_repaint_after(Duration::from_millis(32));
+        } else if self.library_scanning || self.execute_in_flight {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+}
+
+impl eframe::App for IvApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show_ui(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.flush_if_dirty();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(ctrl: bool, shift: bool, alt: bool) -> Modifiers {
+        Modifiers {
+            alt,
+            ctrl,
+            shift,
+            mac_cmd: false,
+            command: ctrl,
+        }
+    }
+
+    #[test]
+    fn translate_egui_events_deduplicates_paired_text_and_supports_shifted_punctuation() {
+        let events = vec![
+            egui::Event::Key {
+                key: Key::Semicolon,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods(false, true, false),
+            },
+            egui::Event::Text(":".to_string()),
+            egui::Event::Key {
+                key: Key::Equals,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods(false, true, false),
+            },
+            egui::Event::Text("+".to_string()),
+            egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::Text(" ".to_string()),
+            egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ];
+
+        let translated = translate_egui_events(&events, Modifiers::NONE);
+        assert_eq!(
+            translated,
+            vec![
+                KeyEvent {
+                    key: ":".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                KeyEvent {
+                    key: "+".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                KeyEvent {
+                    key: " ".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                KeyEvent {
+                    key: "Enter".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn translate_egui_events_falls_back_when_key_has_no_text_event_and_respects_alt() {
+        let events = vec![
+            egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: Key::X,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods(false, false, true),
+            },
+            egui::Event::Text("x".to_string()),
+        ];
+
+        let translated = translate_egui_events(&events, Modifiers::NONE);
+        assert_eq!(
+            translated,
+            vec![
+                KeyEvent {
+                    key: " ".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                KeyEvent {
+                    key: "Left".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: false,
+                },
+                KeyEvent {
+                    key: "x".to_string(),
+                    ctrl: false,
+                    shift: false,
+                    alt: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn show_ui_renders_modes_debounces_manifest_and_never_writes_on_view_only() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        for name in ["A.JPG", "B.JPG"] {
+            let mut buf = Vec::new();
+            let enc = Encoder::new(&mut buf, 85);
+            enc.encode(&[128u8; 32 * 24 * 3], 32, 24, ColorType::Rgb)
+                .unwrap();
+            std::fs::write(shoot_dir.join(name), buf).unwrap();
+        }
+        let cache_path = dir.path().join("cache.json");
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir.clone()),
+            Config::default(),
+            Some("Test config error banner".to_string()),
+            cache_path,
+        );
+        let ctx = egui::Context::default();
+        fn step(ctx: &egui::Context, app: &mut IvApp, events: Vec<egui::Event>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.show_ui(ui));
+            out.textures_delta.clear();
+        }
+
+        // 1. View-only navigation (l, h, v, Enter, ?) never creates .iv.json
+        step(&ctx, &mut app, vec![egui::Event::Text("l".to_string())]);
+        assert_eq!(app.active_photo().unwrap().stem, "B");
+        assert!(!shoot_dir.join(".iv.json").exists());
+
+        // Toggle grid with 'v', return with 'Enter'
+        step(&ctx, &mut app, vec![egui::Event::Text("v".to_string())]);
+        assert!(app.grid_view());
+        step(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.grid_view());
+
+        // Open help with '?', enter Edit with 'e' (closes help), exit Edit with Escape
+        step(&ctx, &mut app, vec![egui::Event::Text("?".to_string())]);
+        assert!(app.help_open);
+        step(&ctx, &mut app, vec![egui::Event::Text("e".to_string())]);
+        assert!(!app.help_open);
+        assert_eq!(app.mode(), Mode::Edit);
+        step(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(app.mode(), Mode::Normal);
+        assert!(!shoot_dir.join(".iv.json").exists());
+
+        // 2. Mark Keep ('a') and wait past 300ms debounce -> show_ui auto-saves .iv.json
+        step(&ctx, &mut app, vec![egui::Event::Text("a".to_string())]);
+        assert!(!shoot_dir.join(".iv.json").exists());
+        std::thread::sleep(Duration::from_millis(320));
+        step(&ctx, &mut app, Vec::new());
+        assert!(shoot_dir.join(".iv.json").is_file());
+    }
+}

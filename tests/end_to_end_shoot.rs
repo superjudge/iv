@@ -1,0 +1,524 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use exif::{Field, In, Reader, Rational, Tag, Value};
+use img_parts::ImageEXIF;
+use img_parts::jpeg::Jpeg;
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+use tempfile::TempDir;
+
+use iv::config::{Config, ExportFormat, ExportPreset, LibraryRoot};
+use iv::decode::{decode_photo_file, read_exif_header};
+use iv::model::{AspectPreset, CropRect, EditParams, Mark, apply_aspect_preset};
+use iv::shoot::execute::execute_shoot;
+use iv::shoot::library::{DriveStatus, scan_library};
+use iv::shoot::manifest::MANIFEST_FILENAME;
+use iv::shoot::open_shoot;
+use iv::ui::IvApp;
+use iv::ui::keymap::{Filter, KeyEvent, Mode};
+
+fn make_portrait_exif_jpeg(w: u16, h: u16, dt: &str) -> Vec<u8> {
+    let mut rgb = vec![60u8; usize::from(w) * usize::from(h) * 3];
+    // Mark top-left corner bright red in sensor space; Orientation 6 rotates it to top-right.
+    for y in 0..16u16.min(h) {
+        for x in 0..16u16.min(w) {
+            let idx = (usize::from(y) * usize::from(w) + usize::from(x)) * 3;
+            rgb[idx..idx + 3].copy_from_slice(&[235, 25, 25]);
+        }
+    }
+
+    let mut jpeg_bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut jpeg_bytes, 95);
+    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    encoder.encode(&rgb, w, h, ColorType::Rgb).unwrap();
+
+    let fields = vec![
+        Field {
+            tag: Tag::Orientation,
+            ifd_num: In::PRIMARY,
+            value: Value::Short(vec![6]),
+        },
+        Field {
+            tag: Tag::Make,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"FUJIFILM".to_vec()]),
+        },
+        Field {
+            tag: Tag::Model,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"X-T5".to_vec()]),
+        },
+        Field {
+            tag: Tag::LensModel,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"XF35mmF1.4 R".to_vec()]),
+        },
+        Field {
+            tag: Tag::FocalLength,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![Rational::from((35, 1))]),
+        },
+        Field {
+            tag: Tag::FNumber,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![Rational::from((20, 10))]),
+        },
+        Field {
+            tag: Tag::ExposureTime,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![Rational::from((1, 500))]),
+        },
+        Field {
+            tag: Tag::PhotographicSensitivity,
+            ifd_num: In::PRIMARY,
+            value: Value::Short(vec![320]),
+        },
+        Field {
+            tag: Tag::DateTimeOriginal,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
+        },
+        Field {
+            tag: Tag::GPSLatitudeRef,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"N".to_vec()]),
+        },
+        Field {
+            tag: Tag::GPSLatitude,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![
+                Rational::from((35, 1)),
+                Rational::from((40, 1)),
+                Rational::from((12, 1)),
+            ]),
+        },
+        Field {
+            tag: Tag::GPSLongitudeRef,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"E".to_vec()]),
+        },
+        Field {
+            tag: Tag::GPSLongitude,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![
+                Rational::from((139, 1)),
+                Rational::from((45, 1)),
+                Rational::from((30, 1)),
+            ]),
+        },
+    ];
+
+    let mut writer = exif::experimental::Writer::new();
+    for f in &fields {
+        writer.push_field(f);
+    }
+    let mut exif_cur = std::io::Cursor::new(Vec::new());
+    writer.write(&mut exif_cur, true).unwrap();
+
+    let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
+    jpeg.set_exif(Some(exif_cur.into_inner().into()));
+    let mut out = Vec::new();
+    jpeg.encoder().write_to(&mut out).unwrap();
+    out
+}
+
+fn make_grayscale_ricoh_jpeg(w: u16, h: u16, dt: &str) -> Vec<u8> {
+    let luma: Vec<u8> = (0..(usize::from(w) * usize::from(h)))
+        .map(|i| ((i * 3 + 40) % 256) as u8)
+        .collect();
+    let mut jpeg_bytes = Vec::new();
+    let encoder = Encoder::new(&mut jpeg_bytes, 92);
+    encoder.encode(&luma, w, h, ColorType::Luma).unwrap();
+
+    let fields = vec![
+        Field {
+            tag: Tag::Orientation,
+            ifd_num: In::PRIMARY,
+            value: Value::Short(vec![1]),
+        },
+        Field {
+            tag: Tag::Make,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"RICOH IMAGING COMPANY, LTD.".to_vec()]),
+        },
+        Field {
+            tag: Tag::Model,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![b"RICOH GR IV Monochrome".to_vec()]),
+        },
+        Field {
+            tag: Tag::DateTimeOriginal,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
+        },
+    ];
+    let mut writer = exif::experimental::Writer::new();
+    for f in &fields {
+        writer.push_field(f);
+    }
+    let mut exif_cur = std::io::Cursor::new(Vec::new());
+    writer.write(&mut exif_cur, true).unwrap();
+
+    let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
+    jpeg.set_exif(Some(exif_cur.into_inner().into()));
+    let mut out = Vec::new();
+    jpeg.encoder().write_to(&mut out).unwrap();
+    out
+}
+
+fn make_simple_rgb_jpeg(w: u16, h: u16, dt: &str) -> Vec<u8> {
+    let rgb = vec![110u8; usize::from(w) * usize::from(h) * 3];
+    let mut jpeg_bytes = Vec::new();
+    let encoder = Encoder::new(&mut jpeg_bytes, 90);
+    encoder.encode(&rgb, w, h, ColorType::Rgb).unwrap();
+
+    let mut writer = exif::experimental::Writer::new();
+    let dt_field = Field {
+        tag: Tag::DateTimeOriginal,
+        ifd_num: In::PRIMARY,
+        value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
+    };
+    writer.push_field(&dt_field);
+    let mut exif_cur = std::io::Cursor::new(Vec::new());
+    writer.write(&mut exif_cur, true).unwrap();
+
+    let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
+    jpeg.set_exif(Some(exif_cur.into_inner().into()));
+    let mut out = Vec::new();
+    jpeg.encoder().write_to(&mut out).unwrap();
+    out
+}
+
+fn make_minimal_fuji_raf(embedded_jpeg: &[u8]) -> Vec<u8> {
+    let jpeg_offset: u32 = 0x90;
+    let jpeg_length: u32 = embedded_jpeg.len() as u32;
+    let mut raf = vec![0u8; jpeg_offset as usize];
+    let magic = b"FUJIFILMCCD-RAW ";
+    raf[0..magic.len()].copy_from_slice(magic);
+    raf[0x54..0x58].copy_from_slice(&jpeg_offset.to_be_bytes());
+    raf[0x58..0x5C].copy_from_slice(&jpeg_length.to_be_bytes());
+    raf.extend_from_slice(embedded_jpeg);
+    raf
+}
+
+fn write_file(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn test_presets() -> Vec<ExportPreset> {
+    vec![
+        ExportPreset {
+            name: "social".to_string(),
+            format: ExportFormat::Jpeg,
+            max_long_edge: 2048,
+            quality: 88,
+            keep_exif: true,
+            strip_gps: true,
+            enabled: true,
+        },
+        ExportPreset {
+            name: "web".to_string(),
+            format: ExportFormat::Webp,
+            max_long_edge: 2560,
+            quality: 90,
+            keep_exif: true,
+            strip_gps: true,
+            enabled: true,
+        },
+    ]
+}
+
+fn key(k: &str) -> KeyEvent {
+    KeyEvent {
+        key: k.to_string(),
+        ctrl: false,
+        shift: false,
+        alt: false,
+    }
+}
+
+#[test]
+fn end_to_end_shoot_workflow_presets_idempotency_and_offline_usb() {
+    let cache_dir = TempDir::new().unwrap();
+    let cache_path = cache_dir.path().join("library_cache.json");
+
+    let usb_dir = TempDir::new().unwrap();
+    let usb_root = usb_dir.path().to_path_buf();
+    let shoot_dir = usb_root.join("2026/2026-12-13");
+
+    // 1. Portrait EXIF Orientation 6 Fuji JPEG + paired .RAF
+    let dscf0001_jpg = make_portrait_exif_jpeg(120, 80, "2026:12:13 09:00:01");
+    let dscf0001_raf = make_minimal_fuji_raf(&dscf0001_jpg);
+    write_file(&shoot_dir.join("DSCF0001.JPG"), &dscf0001_jpg);
+    write_file(&shoot_dir.join("DSCF0001.RAF"), &dscf0001_raf);
+
+    // 2. Grayscale Ricoh GR IV Monochrome JPEG
+    let ricoh_jpg = make_grayscale_ricoh_jpeg(96, 64, "2026:12:13 09:00:02");
+    write_file(&shoot_dir.join("R0000001.JPG"), &ricoh_jpg);
+
+    // 3. Another JPEG to reject
+    let dscf0002_jpg = make_simple_rgb_jpeg(80, 60, "2026:12:13 09:00:03");
+    write_file(&shoot_dir.join("DSCF0002.JPG"), &dscf0002_jpg);
+
+    // 4. RAW-only .RAF to trash
+    let dscf0003_raf = make_minimal_fuji_raf(&make_simple_rgb_jpeg(64, 48, "2026:12:13 09:00:04"));
+    write_file(&shoot_dir.join("DSCF0003.RAF"), &dscf0003_raf);
+
+    let roots = vec![LibraryRoot {
+        name: "USB-2026".to_string(),
+        path: usb_root.clone(),
+    }];
+
+    // Scan via scan_library: verify online counts (unhandled == 4) and no .iv.json created
+    let online_states = scan_library(&roots, &cache_path);
+    assert_eq!(online_states.len(), 1);
+    assert_eq!(online_states[0].status, DriveStatus::Online);
+    assert_eq!(online_states[0].shoots.len(), 1);
+    assert_eq!(online_states[0].shoots[0].rel_path, "2026/2026-12-13");
+    assert_eq!(online_states[0].shoots[0].counts.total, 4);
+    assert_eq!(online_states[0].shoots[0].counts.unhandled, 4);
+    assert!(!shoot_dir.join(MANIFEST_FILENAME).exists());
+
+    // Open shoot read-only -> .iv.json still absent
+    let mut shoot = open_shoot(&shoot_dir).unwrap();
+    assert!(!shoot_dir.join(MANIFEST_FILENAME).exists());
+    assert_eq!(shoot.photos.len(), 4);
+
+    let idx_0001 = shoot.photos.iter().position(|p| p.stem == "DSCF0001").unwrap();
+    let idx_ricoh = shoot.photos.iter().position(|p| p.stem == "R0000001").unwrap();
+    let idx_0002 = shoot.photos.iter().position(|p| p.stem == "DSCF0002").unwrap();
+    let idx_0003 = shoot.photos.iter().position(|p| p.stem == "DSCF0003").unwrap();
+
+    // DSCF0001 is upright 80x120 (portrait aspect = 80 / 120)
+    let decoded_0001 = decode_photo_file(&shoot_dir.join("DSCF0001.JPG")).unwrap();
+    assert_eq!((decoded_0001.width, decoded_0001.height), (80, 120));
+    let aspect_0001 = decoded_0001.width as f32 / decoded_0001.height as f32;
+    let crop_4x5 = apply_aspect_preset(
+        CropRect::full(),
+        AspectPreset::Ratio4x5,
+        true,
+        aspect_0001,
+        3.0,
+    );
+
+    shoot.set_mark(idx_0001, Mark::Keep);
+    shoot.set_edit(
+        idx_0001,
+        EditParams {
+            rotate_90: 0,
+            straighten_deg: 3.0,
+            crop: crop_4x5,
+            aspect: AspectPreset::Ratio4x5,
+            aspect_portrait: true,
+            exposure_ev: 0.5,
+        },
+    );
+    shoot.set_mark(idx_ricoh, Mark::Keep);
+    shoot.set_mark(idx_0002, Mark::Reject);
+    shoot.set_mark(idx_0003, Mark::Trash);
+
+    shoot.save_if_dirty().unwrap();
+    assert!(shoot_dir.join(MANIFEST_FILENAME).is_file());
+    let leftover_tmp: Vec<_> = std::fs::read_dir(&shoot_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(leftover_tmp.is_empty());
+
+    // Execute with social (JPEG) + web (WebP) presets
+    let presets = test_presets();
+    let summary1 = execute_shoot(&mut shoot, &presets, None).unwrap();
+    assert_eq!(summary1.moved, 4);
+    assert_eq!(summary1.exported, 4);
+    assert_eq!(summary1.skipped, 0);
+    assert!(summary1.conflicts.is_empty());
+    assert!(summary1.errors.is_empty());
+
+    assert!(shoot_dir.join("selected/DSCF0001.JPG").is_file());
+    assert!(shoot_dir.join("selected/DSCF0001.RAF").is_file());
+    assert!(shoot_dir.join("selected/R0000001.JPG").is_file());
+    assert!(shoot_dir.join("rejected/DSCF0002.JPG").is_file());
+    assert!(shoot_dir.join("trash/DSCF0003.RAF").is_file());
+
+    assert!(!shoot_dir.join("DSCF0001.JPG").exists());
+    assert!(!shoot_dir.join("DSCF0001.RAF").exists());
+    assert!(!shoot_dir.join("R0000001.JPG").exists());
+    assert!(!shoot_dir.join("DSCF0002.JPG").exists());
+    assert!(!shoot_dir.join("DSCF0003.RAF").exists());
+
+    let exp_0001_jpg = shoot_dir.join("exported/social/DSCF0001.jpg");
+    let exp_ricoh_jpg = shoot_dir.join("exported/social/R0000001.jpg");
+    let exp_0001_webp = shoot_dir.join("exported/web/DSCF0001.webp");
+    let exp_ricoh_webp = shoot_dir.join("exported/web/R0000001.webp");
+    assert!(exp_0001_jpg.is_file());
+    assert!(exp_ricoh_jpg.is_file());
+    assert!(exp_0001_webp.is_file());
+    assert!(exp_ricoh_webp.is_file());
+
+    // Verify exported DSCF0001.jpg is upright (Orientation == 1), 4:5 portrait, and GPS stripped
+    let exp_header = read_exif_header(&exp_0001_jpg);
+    assert_eq!(exp_header.orientation, 1);
+    assert_eq!(exp_header.summary.make.as_deref(), Some("FUJIFILM"));
+    assert_eq!(exp_header.summary.model.as_deref(), Some("X-T5"));
+
+    let raw_jpg = std::fs::read(&exp_0001_jpg).unwrap();
+    let exif_parsed = Reader::new()
+        .read_from_container(&mut std::io::Cursor::new(&raw_jpg))
+        .unwrap();
+    assert_eq!(
+        exif_parsed
+            .get_field(Tag::Orientation, In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0)),
+        Some(1)
+    );
+    assert!(exif_parsed.get_field(Tag::GPSLatitude, In::PRIMARY).is_none());
+    assert!(exif_parsed.get_field(Tag::GPSLongitude, In::PRIMARY).is_none());
+    assert!(exif_parsed.get_field(Tag::GPSLatitudeRef, In::PRIMARY).is_none());
+    assert!(exif_parsed.get_field(Tag::GPSLongitudeRef, In::PRIMARY).is_none());
+    assert!(exif_parsed.get_field(Tag::GPSInfoIFDPointer, In::PRIMARY).is_none());
+
+    let decoded_exp_jpg = decode_photo_file(&exp_0001_jpg).unwrap();
+    assert!(decoded_exp_jpg.height > decoded_exp_jpg.width);
+    let exp_ratio = decoded_exp_jpg.width as f32 / decoded_exp_jpg.height as f32;
+    assert!((exp_ratio - 0.8).abs() < 0.05, "expected ~4:5, got {exp_ratio}");
+
+    // Verify R0000001.webp decodes cleanly
+    let webp_bytes = std::fs::read(&exp_ricoh_webp).unwrap();
+    let (webp_rgba, ww, wh) = zenwebp::oneshot::decode_rgba(&webp_bytes).unwrap();
+    assert_eq!((ww, wh), (96, 64));
+    assert_eq!(webp_rgba.len(), 96 * 64 * 4);
+
+    // Run execute_shoot a second time -> idempotent (moved == 0, exported == 0, skipped == 4)
+    let summary2 = execute_shoot(&mut shoot, &presets, None).unwrap();
+    assert_eq!(summary2.moved, 0);
+    assert_eq!(summary2.exported, 0);
+    assert_eq!(summary2.skipped, 4);
+    assert_eq!(summary2.removed_exports, 0);
+    assert!(summary2.conflicts.is_empty());
+    assert!(summary2.errors.is_empty());
+
+    // Refresh online cache with post-execute counts, then simulate unmounting USB drive
+    let updated_online = scan_library(&roots, &cache_path);
+    assert_eq!(updated_online[0].shoots[0].counts.kept, 2);
+    assert_eq!(updated_online[0].shoots[0].counts.rejected, 1);
+    assert_eq!(updated_online[0].shoots[0].counts.trashed, 1);
+    assert_eq!(updated_online[0].shoots[0].counts.unhandled, 0);
+
+    drop(usb_dir);
+    assert!(!usb_root.exists());
+
+    let offline_states = scan_library(&roots, &cache_path);
+    assert_eq!(offline_states.len(), 1);
+    assert_eq!(offline_states[0].status, DriveStatus::Offline);
+    assert_eq!(offline_states[0].shoots.len(), 1);
+    assert_eq!(offline_states[0].shoots[0].counts.total, 4);
+    assert_eq!(offline_states[0].shoots[0].counts.kept, 2);
+    assert_eq!(offline_states[0].shoots[0].counts.rejected, 1);
+    assert_eq!(offline_states[0].shoots[0].counts.trashed, 1);
+    assert_eq!(offline_states[0].shoots[0].counts.unhandled, 0);
+}
+
+#[test]
+fn headless_iv_app_drives_vi_culling_edits_execute_and_flush() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("drive2026");
+    let shoot_dir = root.join("2026/2026-12-13");
+    let cache_path = dir.path().join("cache/library_cache.json");
+
+    let img_a = make_portrait_exif_jpeg(64, 48, "2026:12:13 10:00:01");
+    let img_b = make_grayscale_ricoh_jpeg(64, 48, "2026:12:13 10:00:02");
+    write_file(&shoot_dir.join("DSCF0001.JPG"), &img_a);
+    write_file(&shoot_dir.join("DSCF0001.RAF"), &make_minimal_fuji_raf(&img_a));
+    write_file(&shoot_dir.join("R0000001.JPG"), &img_b);
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "2026".to_string(),
+            path: root.clone(),
+        }],
+        presets: test_presets(),
+        ..Default::default()
+    };
+
+    // Launch in library mode: sidebar visible, online drive discovered, no manifest created yet
+    let mut app = IvApp::new_headless(None, cfg.clone(), None, cache_path.clone());
+    assert!(app.sidebar_open());
+    assert_eq!(app.drives().len(), 1);
+    assert_eq!(app.drives()[0].status, DriveStatus::Online);
+    assert!(!shoot_dir.join(MANIFEST_FILENAME).exists());
+
+    // Open shoot via :open <path> command mode
+    app.handle_key_event(key(":"));
+    assert_eq!(app.mode(), Mode::Command);
+    let open_cmd = format!("open {}", shoot_dir.display());
+    for ch in open_cmd.chars() {
+        app.handle_key_event(key(&ch.to_string()));
+    }
+    app.handle_key_event(key("Enter"));
+    assert_eq!(app.mode(), Mode::Normal);
+    assert!(app.shoot().is_some());
+    assert_eq!(app.active_photo().unwrap().stem, "DSCF0001");
+    assert!(!shoot_dir.join(MANIFEST_FILENAME).exists());
+
+    // Mark first photo Keep ('a') -> auto-advances to R0000001; go back ('h') and enter Edit ('e')
+    app.handle_key_event(key("a"));
+    assert_eq!(app.active_photo().unwrap().stem, "R0000001");
+    app.handle_key_event(key("x"));
+    app.handle_key_event(key("h"));
+    assert_eq!(app.active_photo().unwrap().stem, "DSCF0001");
+
+    app.handle_key_event(key("e"));
+    assert_eq!(app.mode(), Mode::Edit);
+    app.handle_key_event(key("r")); // rotate 90° CW
+    app.handle_key_event(key("+")); // +0.1 EV
+    app.handle_key_event(key("]")); // +0.5° straighten
+    app.handle_key_event(key("c")); // aspect Original
+    app.handle_key_event(key("Escape"));
+    assert_eq!(app.mode(), Mode::Normal);
+
+    let p0 = app.active_photo().unwrap();
+    assert_eq!(p0.mark, Mark::Keep);
+    assert_eq!(p0.edit.rotate_90, 1);
+    assert!((p0.edit.exposure_ev - 0.1).abs() < 1e-4);
+    assert!((p0.edit.straighten_deg - 0.5).abs() < 1e-4);
+    assert_eq!(p0.edit.aspect, AspectPreset::Original);
+
+    // Flush dirty manifest cleanly
+    app.flush_if_dirty();
+    assert!(shoot_dir.join(MANIFEST_FILENAME).is_file());
+
+    // Toggle grid view ('v') and filter (<leader>fk)
+    app.handle_key_event(key("v"));
+    assert!(app.grid_view());
+    app.handle_key_event(key(" "));
+    app.handle_key_event(key("f"));
+    app.handle_key_event(key("k"));
+    assert_eq!(app.filter(), Filter::Kept);
+
+    // Execute via <leader>x and wait for background completion
+    app.handle_key_event(key(" "));
+    app.handle_key_event(key("x"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if !app.execute_in_flight() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for execute");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let summary = app.last_execute_summary().unwrap();
+    assert_eq!(summary.moved, 2);
+    assert_eq!(summary.exported, 2);
+    assert!(shoot_dir.join("selected/DSCF0001.JPG").is_file());
+    assert!(shoot_dir.join("selected/DSCF0001.RAF").is_file());
+    assert!(shoot_dir.join("rejected/R0000001.JPG").is_file());
+    assert!(shoot_dir.join("exported/social/DSCF0001.jpg").is_file());
+    assert!(shoot_dir.join("exported/web/DSCF0001.webp").is_file());
+    let _: PathBuf = shoot_dir;
+}
