@@ -5,7 +5,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use chrono::{NaiveDate, NaiveDateTime};
-use exif::{Exif, In, Reader, Tag, Value};
+use exif::{Context, Exif, In, Reader, Tag, Value};
 use thiserror::Error;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -155,22 +155,21 @@ fn exif_orientation_tag_from_bytes(bytes: &[u8]) -> Option<u16> {
     (1..=8).contains(&val).then_some(val as u16)
 }
 
-fn read_cr3_exif_header(file: &mut File) -> Option<ExifHeader> {
-    let file_len = file.metadata().ok()?.len();
-    let mut header = ExifHeader::default();
-    let mut found_any = false;
-    scan_cr3_exif_boxes(file, 0, file_len, 0, &mut header, &mut found_any);
-    found_any.then_some(header)
+#[derive(Default)]
+struct Cr3ExifState {
+    header: ExifHeader,
+    found_any: bool,
+    capture_is_original: bool,
 }
 
-fn scan_cr3_exif_boxes(
-    file: &mut File,
-    start: u64,
-    end: u64,
-    depth: u8,
-    out: &mut ExifHeader,
-    found_any: &mut bool,
-) {
+fn read_cr3_exif_header(file: &mut File) -> Option<ExifHeader> {
+    let file_len = file.metadata().ok()?.len();
+    let mut state = Cr3ExifState::default();
+    scan_cr3_exif_boxes(file, 0, file_len, 0, &mut state);
+    state.found_any.then_some(state.header)
+}
+
+fn scan_cr3_exif_boxes(file: &mut File, start: u64, end: u64, depth: u8, state: &mut Cr3ExifState) {
     if depth > 8 {
         return;
     }
@@ -179,9 +178,9 @@ fn scan_cr3_exif_boxes(
         raw_preview::read_isobmff_box_header(file, pos, end)
     {
         match &box_type {
-            b"moov" => scan_cr3_exif_boxes(file, payload_start, box_end, depth + 1, out, found_any),
+            b"moov" => scan_cr3_exif_boxes(file, payload_start, box_end, depth + 1, state),
             b"uuid" if payload_start + 24 <= box_end => {
-                scan_cr3_exif_boxes(file, payload_start + 16, box_end, depth + 1, out, found_any);
+                scan_cr3_exif_boxes(file, payload_start + 16, box_end, depth + 1, state);
             }
             b"CMT1" | b"CMT2" => {
                 let len = box_end - payload_start;
@@ -195,22 +194,22 @@ fn scan_cr3_exif_boxes(
                             .read_raw(raw)
                             .or_else(|e| e.distill_partial_result(|_| {}))
                     {
-                        let part = extract_exif_header(&exif);
-                        merge_exif_headers(out, part);
-                        *found_any = true;
+                        let allow_tiff_fallback = &box_type == b"CMT2";
+                        let (part, is_orig) =
+                            extract_exif_header_with_options(&exif, allow_tiff_fallback);
+                        merge_exif_headers(state, part, is_orig);
                     }
                 }
             }
-            b"PRVW" if !*found_any => {
+            b"PRVW" => {
                 let len = (box_end - payload_start).min(EXIF_HEADER_READ_LIMIT as u64);
                 if len >= 4 && file.seek(SeekFrom::Start(payload_start)).is_ok() {
                     let mut buf = vec![0u8; len as usize];
                     if file.read_exact(&mut buf).is_ok()
                         && let Some(soi) = buf.windows(2).position(|w| w == [0xFF, 0xD8])
-                        && let Some(part) = parse_exif_from_container_bytes(&buf[soi..])
+                        && let Some((part, is_orig)) = parse_exif_from_jpeg_with_origin(&buf[soi..])
                     {
-                        merge_exif_headers(out, part);
-                        *found_any = true;
+                        merge_exif_headers(state, part, is_orig);
                     }
                 }
             }
@@ -223,12 +222,27 @@ fn scan_cr3_exif_boxes(
     }
 }
 
-fn merge_exif_headers(dst: &mut ExifHeader, src: ExifHeader) {
+fn parse_exif_from_jpeg_with_origin(bytes: &[u8]) -> Option<(ExifHeader, bool)> {
+    let mut cursor = Cursor::new(bytes);
+    let exif = Reader::new()
+        .continue_on_error(true)
+        .read_from_container(&mut cursor)
+        .or_else(|err| err.distill_partial_result(|_| {}))
+        .ok()?;
+    Some(extract_exif_header_with_options(&exif, false))
+}
+
+fn merge_exif_headers(state: &mut Cr3ExifState, src: ExifHeader, src_capture_is_original: bool) {
+    state.found_any = true;
+    let dst = &mut state.header;
     if dst.orientation == 1 && src.orientation != 1 {
         dst.orientation = src.orientation;
     }
-    if dst.capture_time.is_none() {
+    if src.capture_time.is_some()
+        && (dst.capture_time.is_none() || (!state.capture_is_original && src_capture_is_original))
+    {
         dst.capture_time = src.capture_time;
+        state.capture_is_original = src_capture_is_original;
     }
     if dst.summary.make.is_none() {
         dst.summary.make = src.summary.make;
@@ -260,25 +274,46 @@ fn merge_exif_headers(dst: &mut ExifHeader, src: ExifHeader) {
 }
 
 fn extract_exif_header(exif: &Exif) -> ExifHeader {
-    let orientation = exif
-        .get_field(Tag::Orientation, In::PRIMARY)
+    extract_exif_header_with_options(exif, false).0
+}
+
+fn get_primary_field(exif: &Exif, tag: Tag, allow_tiff_fallback: bool) -> Option<&exif::Field> {
+    exif.get_field(tag, In::PRIMARY).or_else(|| {
+        allow_tiff_fallback
+            .then(|| exif.get_field(Tag(Context::Tiff, tag.number()), In::PRIMARY))
+            .flatten()
+    })
+}
+
+fn extract_exif_header_with_options(exif: &Exif, allow_tiff_fallback: bool) -> (ExifHeader, bool) {
+    let orientation = get_primary_field(exif, Tag::Orientation, allow_tiff_fallback)
         .and_then(|f| f.value.get_uint(0))
         .filter(|&v| (1..=8).contains(&v))
         .map_or(1, |v| v as u16);
 
-    let capture_time = [Tag::DateTimeOriginal, Tag::DateTimeDigitized, Tag::DateTime]
-        .into_iter()
-        .find_map(|tag| parse_exif_datetime_tag(exif, tag));
+    let (capture_time, capture_is_original) = if let Some(dt) =
+        [Tag::DateTimeOriginal, Tag::DateTimeDigitized]
+            .into_iter()
+            .find_map(|tag| parse_exif_datetime_tag(exif, tag, allow_tiff_fallback))
+    {
+        (Some(dt), true)
+    } else {
+        (
+            parse_exif_datetime_tag(exif, Tag::DateTime, allow_tiff_fallback),
+            false,
+        )
+    };
 
-    let make = read_ascii_tag(exif, Tag::Make, false);
-    let model = read_ascii_tag(exif, Tag::Model, false);
-    let lens = read_ascii_tag(exif, Tag::LensModel, false);
-    let focal_length_mm = read_positive_rational_f32(exif, Tag::FocalLength);
-    let aperture_f = read_positive_rational_f32(exif, Tag::FNumber).or_else(|| {
-        read_rational_f32(exif, Tag::ApertureValue).map(|apex| 2.0_f32.powf(apex * 0.5))
-    });
-    let exposure_time_sec = exif
-        .get_field(Tag::ExposureTime, In::PRIMARY)
+    let make = read_ascii_tag(exif, Tag::Make, false, allow_tiff_fallback);
+    let model = read_ascii_tag(exif, Tag::Model, false, allow_tiff_fallback);
+    let lens = read_ascii_tag(exif, Tag::LensModel, false, allow_tiff_fallback);
+    let focal_length_mm = read_positive_rational_f32(exif, Tag::FocalLength, allow_tiff_fallback);
+    let aperture_f =
+        read_positive_rational_f32(exif, Tag::FNumber, allow_tiff_fallback).or_else(|| {
+            read_rational_f32(exif, Tag::ApertureValue, allow_tiff_fallback)
+                .map(|apex| 2.0_f32.powf(apex * 0.5))
+        });
+    let exposure_time_sec = get_primary_field(exif, Tag::ExposureTime, allow_tiff_fallback)
         .and_then(|f| match &f.value {
             Value::Rational(rats) => rats
                 .iter()
@@ -294,31 +329,39 @@ fn extract_exif_header(exif: &Exif) -> ExifHeader {
     ]
     .into_iter()
     .find_map(|tag| {
-        exif.get_field(tag, In::PRIMARY)
+        get_primary_field(exif, tag, allow_tiff_fallback)
             .and_then(|f| f.value.get_uint(0))
             .filter(|&v| v > 0)
     });
-    let copyright = read_ascii_tag(exif, Tag::Copyright, true);
+    let copyright = read_ascii_tag(exif, Tag::Copyright, true, allow_tiff_fallback);
 
-    ExifHeader {
-        orientation,
-        capture_time,
-        summary: ExifSummary {
-            make,
-            model,
-            lens,
-            focal_length_mm,
-            aperture_f,
-            exposure_time_sec,
-            shutter,
-            iso,
-            copyright,
+    (
+        ExifHeader {
+            orientation,
+            capture_time,
+            summary: ExifSummary {
+                make,
+                model,
+                lens,
+                focal_length_mm,
+                aperture_f,
+                exposure_time_sec,
+                shutter,
+                iso,
+                copyright,
+            },
         },
-    }
+        capture_is_original,
+    )
 }
 
-fn read_ascii_tag(exif: &Exif, tag: Tag, join_multiple: bool) -> Option<String> {
-    let field = exif.get_field(tag, In::PRIMARY)?;
+fn read_ascii_tag(
+    exif: &Exif,
+    tag: Tag,
+    join_multiple: bool,
+    allow_tiff_fallback: bool,
+) -> Option<String> {
+    let field = get_primary_field(exif, tag, allow_tiff_fallback)?;
     let Value::Ascii(parts) = &field.value else {
         return None;
     };
@@ -340,12 +383,12 @@ fn read_ascii_tag(exif: &Exif, tag: Tag, join_multiple: bool) -> Option<String> 
     }
 }
 
-fn read_positive_rational_f32(exif: &Exif, tag: Tag) -> Option<f32> {
-    read_rational_f32(exif, tag).filter(|&v| v > 0.0)
+fn read_positive_rational_f32(exif: &Exif, tag: Tag, allow_tiff_fallback: bool) -> Option<f32> {
+    read_rational_f32(exif, tag, allow_tiff_fallback).filter(|&v| v > 0.0)
 }
 
-fn read_rational_f32(exif: &Exif, tag: Tag) -> Option<f32> {
-    let field = exif.get_field(tag, In::PRIMARY)?;
+fn read_rational_f32(exif: &Exif, tag: Tag, allow_tiff_fallback: bool) -> Option<f32> {
+    let field = get_primary_field(exif, tag, allow_tiff_fallback)?;
     match &field.value {
         Value::Rational(rats) => rats
             .iter()
@@ -359,8 +402,12 @@ fn read_rational_f32(exif: &Exif, tag: Tag) -> Option<f32> {
     }
 }
 
-fn parse_exif_datetime_tag(exif: &Exif, tag: Tag) -> Option<NaiveDateTime> {
-    let field = exif.get_field(tag, In::PRIMARY)?;
+fn parse_exif_datetime_tag(
+    exif: &Exif,
+    tag: Tag,
+    allow_tiff_fallback: bool,
+) -> Option<NaiveDateTime> {
+    let field = get_primary_field(exif, tag, allow_tiff_fallback)?;
     let Value::Ascii(parts) = &field.value else {
         return None;
     };
@@ -1086,5 +1133,220 @@ mod tests {
             decode_photo_file(&unsupported),
             Err(DecodeError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn reads_exif_header_from_canon_cr3_cmt1_cmt2_and_prvw() {
+        let dir = TempDir::new().unwrap();
+
+        let wrap_box = |fourcc: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(8 + payload.len());
+            b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            b.extend_from_slice(fourcc);
+            b.extend_from_slice(payload);
+            b
+        };
+        let wrap_uuid = |uuid: &[u8; 16], inner: &[u8]| -> Vec<u8> {
+            let mut payload = Vec::with_capacity(16 + inner.len());
+            payload.extend_from_slice(uuid);
+            payload.extend_from_slice(inner);
+            wrap_box(b"uuid", &payload)
+        };
+
+        let cmt1_bytes = build_exif_bytes(vec![
+            Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"Canon".to_vec()]),
+            },
+            Field {
+                tag: Tag::Model,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"Canon EOS R5".to_vec()]),
+            },
+            Field {
+                tag: Tag::Orientation,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![6]),
+            },
+            Field {
+                tag: Tag::DateTime,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"2026:12:13 12:00:00".to_vec()]),
+            },
+            Field {
+                tag: Tag::Copyright,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"Canon Tester".to_vec()]),
+            },
+        ]);
+
+        // Real Canon CR3 CMT2 stores ExifIFD tag numbers directly in its root TIFF IFD
+        let cmt2_bytes = build_exif_bytes(vec![
+            Field {
+                tag: Tag(exif::Context::Tiff, Tag::ExposureTime.number()),
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational::from((1, 250))]),
+            },
+            Field {
+                tag: Tag(exif::Context::Tiff, Tag::FNumber.number()),
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational::from((40, 10))]),
+            },
+            Field {
+                tag: Tag(exif::Context::Tiff, Tag::PhotographicSensitivity.number()),
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![800]),
+            },
+            Field {
+                tag: Tag(exif::Context::Tiff, Tag::DateTimeOriginal.number()),
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"2026:12:13 09:45:12".to_vec()]),
+            },
+            Field {
+                tag: Tag(exif::Context::Tiff, Tag::FocalLength.number()),
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational::from((50, 1))]),
+            },
+            Field {
+                tag: Tag(exif::Context::Tiff, Tag::LensModel.number()),
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"RF50mm F1.2 L USM".to_vec()]),
+            },
+        ]);
+
+        let base_jpeg = encode_rgb_jpeg(16, 12, &[50u8; 16 * 12 * 3], 90);
+        let prvw_jpeg = inject_exif_into_jpeg(
+            base_jpeg,
+            build_exif_bytes(vec![
+                Field {
+                    tag: Tag::Orientation,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Short(vec![1]),
+                },
+                Field {
+                    tag: Tag::DateTimeOriginal,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"2026:12:13 11:11:11".to_vec()]),
+                },
+                Field {
+                    tag: Tag::LensModel,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"PRVW Lens".to_vec()]),
+                },
+                Field {
+                    tag: Tag::FocalLength,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![Rational::from((35, 1))]),
+                },
+                Field {
+                    tag: Tag::FNumber,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![Rational::from((20, 10))]),
+                },
+                Field {
+                    tag: Tag::ExposureTime,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![Rational::from((1, 100))]),
+                },
+                Field {
+                    tag: Tag::PhotographicSensitivity,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Short(vec![100]),
+                },
+            ]),
+        );
+
+        let mut prvw_payload = vec![0u8; 16];
+        prvw_payload.extend_from_slice(&prvw_jpeg);
+        let prvw_box = wrap_box(b"PRVW", &prvw_payload);
+        let prvw_uuid = wrap_uuid(
+            &[
+                0xEA, 0xF4, 0x2B, 0x5E, 0x1C, 0x98, 0x4B, 0x88, 0xB9, 0xFB, 0xB7, 0xDC, 0x40, 0x6E,
+                0x4D, 0x16,
+            ],
+            &prvw_box,
+        );
+
+        let cmt_uuid_id = [
+            0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0, 0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B,
+            0x6A, 0x48,
+        ];
+
+        // Case 1: CMT1 + CMT2 + PRVW (CMT1/CMT2 populate all fields; CMT2 DateTimeOriginal beats CMT1 DateTime)
+        let mut cmt_inner_full = wrap_box(b"CMT1", &cmt1_bytes);
+        cmt_inner_full.extend_from_slice(&wrap_box(b"CMT2", &cmt2_bytes));
+        let moov_full = wrap_box(b"moov", &wrap_uuid(&cmt_uuid_id, &cmt_inner_full));
+
+        let mut cr3_full = wrap_box(b"ftyp", b"crx \x00\x00\x00\x00crx isom");
+        cr3_full.extend_from_slice(&moov_full);
+        cr3_full.extend_from_slice(&prvw_uuid);
+
+        let cr3_full_path = dir.path().join("IMG_FULL.CR3");
+        std::fs::write(&cr3_full_path, &cr3_full).unwrap();
+
+        let h_full = read_exif_header(&cr3_full_path);
+        assert_eq!(h_full.orientation, 6);
+        assert_eq!(
+            h_full.capture_time,
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 13)
+                    .unwrap()
+                    .and_hms_opt(9, 45, 12)
+                    .unwrap()
+            )
+        );
+        assert_eq!(h_full.summary.make.as_deref(), Some("Canon"));
+        assert_eq!(h_full.summary.model.as_deref(), Some("Canon EOS R5"));
+        assert_eq!(h_full.summary.lens.as_deref(), Some("RF50mm F1.2 L USM"));
+        assert!((h_full.summary.focal_length_mm.unwrap() - 50.0).abs() < 1e-4);
+        assert!((h_full.summary.aperture_f.unwrap() - 4.0).abs() < 1e-4);
+        assert_eq!(h_full.summary.exposure_time_sec, Some((1, 250)));
+        assert_eq!(h_full.summary.shutter.as_deref(), Some("1/250s"));
+        assert_eq!(h_full.summary.iso, Some(800));
+        assert_eq!(h_full.summary.copyright.as_deref(), Some("Canon Tester"));
+
+        // Case 2: CMT1 + PRVW without CMT2 (PRVW must still be parsed after CMT1 to fill Exif fields)
+        let cmt1_only = build_exif_bytes(vec![
+            Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"Canon".to_vec()]),
+            },
+            Field {
+                tag: Tag::Orientation,
+                ifd_num: In::PRIMARY,
+                value: Value::Short(vec![8]),
+            },
+        ]);
+        let moov_cmt1_only = wrap_box(
+            b"moov",
+            &wrap_uuid(&cmt_uuid_id, &wrap_box(b"CMT1", &cmt1_only)),
+        );
+        let mut cr3_prvw_fallback = wrap_box(b"ftyp", b"crx \x00\x00\x00\x00crx isom");
+        cr3_prvw_fallback.extend_from_slice(&moov_cmt1_only);
+        cr3_prvw_fallback.extend_from_slice(&prvw_uuid);
+
+        let cr3_prvw_path = dir.path().join("IMG_PRVW.CR3");
+        std::fs::write(&cr3_prvw_path, &cr3_prvw_fallback).unwrap();
+
+        let h_prvw = read_exif_header(&cr3_prvw_path);
+        assert_eq!(h_prvw.orientation, 8);
+        assert_eq!(h_prvw.summary.make.as_deref(), Some("Canon"));
+        assert_eq!(
+            h_prvw.capture_time,
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 13)
+                    .unwrap()
+                    .and_hms_opt(11, 11, 11)
+                    .unwrap()
+            )
+        );
+        assert_eq!(h_prvw.summary.lens.as_deref(), Some("PRVW Lens"));
+        assert!((h_prvw.summary.focal_length_mm.unwrap() - 35.0).abs() < 1e-4);
+        assert!((h_prvw.summary.aperture_f.unwrap() - 2.0).abs() < 1e-4);
+        assert_eq!(h_prvw.summary.exposure_time_sec, Some((1, 100)));
+        assert_eq!(h_prvw.summary.shutter.as_deref(), Some("1/100s"));
+        assert_eq!(h_prvw.summary.iso, Some(100));
     }
 }
