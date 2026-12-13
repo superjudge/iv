@@ -314,6 +314,7 @@ fn end_to_end_shoot_workflow_presets_idempotency_and_offline_usb() {
             aspect: AspectPreset::Ratio4x5,
             aspect_portrait: true,
             exposure_ev: 0.5,
+            ..Default::default()
         },
     );
     shoot.set_mark(idx_ricoh, Mark::Keep);

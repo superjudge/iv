@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use crate::config::{ExportFormat, ExportPreset};
 use crate::decode::{DecodedImage, ExifHeader, decode_photo_file, read_exif_header};
-use crate::model::{EditParams, NormalizedTransform, apply_exposure_srgb};
+use crate::model::{EditParams, NormalizedTransform, apply_tone_srgb};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -66,6 +66,9 @@ fn canonicalize_edit(edit: &EditParams) -> EditParams {
     out.crop.w = canonical_f32(out.crop.w);
     out.crop.h = canonical_f32(out.crop.h);
     out.exposure_ev = canonical_f32(out.exposure_ev);
+    out.clamp_levels();
+    out.black_point = canonical_f32(out.black_point);
+    out.white_point = canonical_f32(out.white_point);
     out
 }
 
@@ -173,7 +176,7 @@ pub fn render_to_rgba(src: &DecodedImage, edit: &EditParams, max_long_edge: u32)
     } else {
         let mut buf = vec![0u8; crop_w as usize * crop_h as usize * 4];
         let row_bytes = crop_w as usize * 4;
-        let apply_exp = edit.exposure_ev.abs() >= 1e-5;
+        let apply_tone = edit.exposure_ev.abs() >= 1e-5 || edit.has_levels_edit();
         let src_w_f = src.width as f32;
         let src_h_f = src.height as f32;
         let crop_w_f = crop_w as f32;
@@ -187,8 +190,13 @@ pub fn render_to_rgba(src: &DecodedImage, edit: &EditParams, max_long_edge: u32)
                 let sx = su * src_w_f - 0.5;
                 let sy = sv * src_h_f - 0.5;
                 let sampled = sample_bilinear_clamp(src, sx, sy);
-                let rgb = if apply_exp {
-                    apply_exposure_srgb([sampled[0], sampled[1], sampled[2]], edit.exposure_ev)
+                let rgb = if apply_tone {
+                    apply_tone_srgb(
+                        [sampled[0], sampled[1], sampled[2]],
+                        edit.exposure_ev,
+                        edit.black_point,
+                        edit.white_point,
+                    )
                 } else {
                     [sampled[0], sampled[1], sampled[2]]
                 };
@@ -489,7 +497,7 @@ mod tests {
     use super::*;
     use crate::config::ExportFormat;
     use crate::decode::{decode_photo_file, read_exif_header};
-    use crate::model::{CropRect, ExifSummary};
+    use crate::model::{CropRect, ExifSummary, apply_exposure_srgb};
     use chrono::NaiveDate;
     use exif::{Field, In, Rational, Reader, Tag, Value};
     use img_parts::ImageEXIF;
@@ -920,9 +928,15 @@ mod tests {
             exposure_ev: 0.5,
             ..Default::default()
         };
+        let fp2 = compute_export_fingerprint(&path, &edit2, &preset).unwrap();
+        assert_ne!(fp1, fp2);
+
+        let mut edit3 = edit2;
+        edit3.set_black_level_u8(12);
+        edit3.set_white_level_u8(242);
         assert_ne!(
-            fp1,
-            compute_export_fingerprint(&path, &edit2, &preset).unwrap()
+            fp2,
+            compute_export_fingerprint(&path, &edit3, &preset).unwrap()
         );
 
         let mut preset2 = preset.clone();

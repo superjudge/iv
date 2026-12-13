@@ -289,25 +289,31 @@ pub fn show_grid_view(
                                 },
                             );
 
-                            let mut badges = String::new();
+                            let mut right_x = cell_rect.right() - 8.0;
+                            if !photo.edit.is_identity() {
+                                ui.painter().text(
+                                    pos2(right_x, footer_y),
+                                    Align2::RIGHT_CENTER,
+                                    "*",
+                                    egui::FontId::monospace(11.5),
+                                    Color32::from_rgb(251, 191, 36),
+                                );
+                                right_x -= 11.0;
+                                let summary = photo.edit.format_summary();
+                                if !summary.is_empty() {
+                                    resp.on_hover_text(format!("Edited: {summary}"));
+                                }
+                            }
                             if photo.raw_path.is_some() {
-                                badges.push_str(if photo.jpeg_path.is_some() {
+                                let raw_badge = if photo.jpeg_path.is_some() {
                                     "+RAW"
                                 } else {
                                     "RAW"
-                                });
-                            }
-                            if !photo.edit.is_identity() {
-                                if !badges.is_empty() {
-                                    badges.push(' ');
-                                }
-                                badges.push('*');
-                            }
-                            if !badges.is_empty() {
+                                };
                                 ui.painter().text(
-                                    pos2(cell_rect.right() - 8.0, footer_y),
+                                    pos2(right_x, footer_y),
                                     Align2::RIGHT_CENTER,
-                                    badges,
+                                    raw_badge,
                                     egui::FontId::monospace(10.5),
                                     Color32::from_rgb(148, 163, 184),
                                 );

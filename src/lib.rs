@@ -3,6 +3,7 @@ pub mod config;
 pub mod decode;
 pub mod export;
 pub mod gpu;
+pub mod histogram;
 pub mod model;
 pub mod shoot;
 pub mod ui;

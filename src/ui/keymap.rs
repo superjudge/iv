@@ -538,6 +538,7 @@ fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<Stri
     bind(&["u"], Action::SetMark(Mark::Unmarked));
     bind(&["z"], Action::ToggleZoom);
     bind(&["v"], Action::ToggleGrid);
+    bind(&["H"], Action::ToggleHistogram);
     bind(&["s"], Action::ToggleSidebar);
     bind(&["e"], Action::EnterEdit);
     bind(&[":"], Action::EnterCommand);
@@ -572,6 +573,12 @@ fn default_edit_bindings() -> BTreeMap<Vec<String>, Action> {
     bind(&["R"], Action::RotateCcw);
     bind(&["+"], Action::AdjustExposure(0.1));
     bind(&["-"], Action::AdjustExposure(-0.1));
+    bind(&["b"], Action::AdjustBlackPoint(2));
+    bind(&["B"], Action::AdjustBlackPoint(-2));
+    bind(&["w"], Action::AdjustWhitePoint(-2));
+    bind(&["W"], Action::AdjustWhitePoint(2));
+    bind(&["a"], Action::AutoLevels);
+    bind(&["H"], Action::ToggleHistogramMode);
     bind(&["]"], Action::AdjustStraighten(0.5));
     bind(&["["], Action::AdjustStraighten(-0.5));
     bind(&["c"], Action::CycleAspect);
@@ -951,6 +958,7 @@ mod tests {
         );
         assert_eq!(r.handle_key(key("z")), vec![Action::ToggleZoom]);
         assert_eq!(r.handle_key(key("v")), vec![Action::ToggleGrid]);
+        assert_eq!(r.handle_key(shift("H")), vec![Action::ToggleHistogram]);
         assert_eq!(r.handle_key(key("s")), vec![Action::ToggleSidebar]);
         assert_eq!(r.handle_key(key("Tab")), vec![Action::ToggleSidebarFocus]);
         assert_eq!(r.handle_key(key("Enter")), vec![Action::Confirm]);
@@ -1006,6 +1014,15 @@ mod tests {
         assert_eq!(r.handle_key(shift("R")), vec![Action::RotateCcw]);
         assert_eq!(r.handle_key(key("+")), vec![Action::AdjustExposure(0.1)]);
         assert_eq!(r.handle_key(key("-")), vec![Action::AdjustExposure(-0.1)]);
+        assert_eq!(r.handle_key(key("b")), vec![Action::AdjustBlackPoint(2)]);
+        assert_eq!(r.handle_key(shift("B")), vec![Action::AdjustBlackPoint(-2)]);
+        assert_eq!(r.handle_key(key("w")), vec![Action::AdjustWhitePoint(-2)]);
+        assert_eq!(r.handle_key(shift("W")), vec![Action::AdjustWhitePoint(2)]);
+        assert_eq!(r.handle_key(key("a")), vec![Action::AutoLevels]);
+        assert_eq!(
+            r.handle_key(shift("H")),
+            vec![Action::ToggleHistogramMode]
+        );
         assert_eq!(
             r.handle_key(key("]")),
             vec![Action::AdjustStraighten(0.5)]

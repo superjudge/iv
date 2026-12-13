@@ -450,7 +450,8 @@ pub fn show_photo_viewport(
             1.0,
             [0.0, 0.0],
             true,
-        );
+        )
+        .with_levels(edit.black_point, edit.white_point);
         let crop_rect = crop_screen_rect(rect, &uniforms);
 
         let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
@@ -505,7 +506,8 @@ pub fn show_photo_viewport(
             1.0,
             [0.0, 0.0],
             true,
-        );
+        )
+        .with_levels(edit.black_point, edit.white_point);
         let final_crop_rect = crop_screen_rect(rect, &final_uniforms);
 
         let callback = egui_wgpu::Callback::new_paint_callback(
@@ -610,7 +612,8 @@ pub fn show_photo_viewport(
             active_zoom,
             active_pan,
             false,
-        );
+        )
+        .with_levels(edit.black_point, edit.white_point);
 
         let callback = egui_wgpu::Callback::new_paint_callback(
             rect,

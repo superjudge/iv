@@ -9,8 +9,8 @@ struct PhotoUniforms {
     crop_rect: vec4<f32>,
     output_is_srgb: u32,
     dim_factor: f32,
-    _pad0: u32,
-    _pad1: u32,
+    black_point: f32,
+    white_point: f32,
 };
 
 @group(0) @binding(0)
@@ -97,6 +97,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let gain = exp2(u.exposure_ev);
         let lin = clamp(srgb_to_linear(out_srgb) * gain, vec3<f32>(0.0), vec3<f32>(1.0));
         out_srgb = linear_to_srgb(lin);
+    }
+    if (u.black_point > 1e-5 || (1.0 - u.white_point) > 1e-5) {
+        let span = max(u.white_point - u.black_point, 1.0 / 255.0);
+        out_srgb = clamp((out_srgb - vec3<f32>(u.black_point)) / span, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     if (u.show_crop_context != 0u && !in_crop) {

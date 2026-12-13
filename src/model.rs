@@ -109,8 +109,11 @@ impl Default for CropRect {
     }
 }
 
+/// Minimum normalized separation between input black and white levels (`1 / 255`).
+pub const MIN_LEVELS_GAP: f32 = 1.0 / 255.0;
+
 /// Non-destructive per-photo edit state persisted in `.iv-manifest.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditParams {
     pub rotate_90: u8,
@@ -119,18 +122,144 @@ pub struct EditParams {
     pub aspect: AspectPreset,
     pub aspect_portrait: bool,
     pub exposure_ev: f32,
+    pub black_point: f32,
+    pub white_point: f32,
+}
+
+impl Default for EditParams {
+    fn default() -> Self {
+        Self {
+            rotate_90: 0,
+            straighten_deg: 0.0,
+            crop: CropRect::full(),
+            aspect: AspectPreset::Free,
+            aspect_portrait: false,
+            exposure_ev: 0.0,
+            black_point: 0.0,
+            white_point: 1.0,
+        }
+    }
 }
 
 impl EditParams {
+    /// Returns `true` when `crop` matches the full uncropped frame `(0.5, 0.5, 1.0, 1.0)`.
+    pub fn is_full_crop(&self) -> bool {
+        (self.crop.cx - 0.5).abs() < 1e-5
+            && (self.crop.cy - 0.5).abs() < 1e-5
+            && (self.crop.w - 1.0).abs() < 1e-5
+            && (self.crop.h - 1.0).abs() < 1e-5
+    }
+
+    /// Returns `true` when input black or white levels differ from `(0.0, 1.0)`.
+    pub fn has_levels_edit(&self) -> bool {
+        self.black_point > 1e-5 || (1.0 - self.white_point) > 1e-5
+    }
+
+    /// Sanitizes non-finite values and enforces `0 <= black_point <= white_point - MIN_LEVELS_GAP <= 1`.
+    pub fn clamp_levels(&mut self) {
+        let bp = if self.black_point.is_finite() {
+            self.black_point
+        } else {
+            0.0
+        };
+        let wp = if self.white_point.is_finite() {
+            self.white_point
+        } else {
+            1.0
+        };
+        self.black_point = bp.clamp(0.0, 1.0 - MIN_LEVELS_GAP);
+        self.white_point = wp.clamp(self.black_point + MIN_LEVELS_GAP, 1.0);
+    }
+
+    /// Returns `black_point` quantized to `[0, 254]`.
+    pub fn black_level_u8(&self) -> u8 {
+        let bp = if self.black_point.is_finite() {
+            self.black_point
+        } else {
+            0.0
+        };
+        (bp * 255.0).round().clamp(0.0, 254.0) as u8
+    }
+
+    /// Returns `white_point` quantized to `[1, 255]`.
+    pub fn white_level_u8(&self) -> u8 {
+        let wp = if self.white_point.is_finite() {
+            self.white_point
+        } else {
+            1.0
+        };
+        (wp * 255.0).round().clamp(1.0, 255.0) as u8
+    }
+
+    /// Sets `black_point` from an integer `[0, 254]` level, keeping at least 1 step below `white_point`.
+    pub fn set_black_level_u8(&mut self, level: u8) {
+        let max_b = self.white_level_u8().saturating_sub(1);
+        let clamped = level.min(max_b);
+        self.black_point = f32::from(clamped) / 255.0;
+    }
+
+    /// Sets `white_point` from an integer `[1, 255]` level, keeping at least 1 step above `black_point`.
+    pub fn set_white_level_u8(&mut self, level: u8) {
+        let min_w = self.black_level_u8().saturating_add(1);
+        let clamped = level.max(min_w);
+        self.white_point = f32::from(clamped) / 255.0;
+    }
+
+    /// Resets black and white input levels back to `(0.0, 1.0)`.
+    pub fn reset_levels(&mut self) {
+        self.black_point = 0.0;
+        self.white_point = 1.0;
+    }
+
+    /// Returns short human-readable tokens describing each active non-default edit.
+    pub fn summary_parts(&self) -> Vec<String> {
+        let mut parts = Vec::new();
+        if self.exposure_ev.abs() >= 1e-3 {
+            parts.push(format!("{:+.2} EV", self.exposure_ev));
+        }
+        if self.has_levels_edit() {
+            let b = self.black_level_u8();
+            let w = self.white_level_u8();
+            if b > 0 && w < 255 {
+                parts.push(format!("B {b} / W {w}"));
+            } else if b > 0 {
+                parts.push(format!("B {b}"));
+            } else if w < 255 {
+                parts.push(format!("W {w}"));
+            }
+        }
+        if !self.rotate_90.is_multiple_of(4) {
+            parts.push(format!("{}°", (self.rotate_90 % 4) * 90));
+        }
+        if self.straighten_deg.abs() >= 0.05 {
+            parts.push(format!("{:+.1}°", self.straighten_deg));
+        }
+        if !self.is_full_crop() {
+            let crop_label = match self.aspect {
+                AspectPreset::Ratio4x5 => "4:5",
+                AspectPreset::Ratio1x1 => "1:1",
+                AspectPreset::Ratio3x2 => "3:2",
+                AspectPreset::Ratio16x9 => "16:9",
+                AspectPreset::Free | AspectPreset::Original => "Crop",
+            };
+            parts.push(crop_label.to_string());
+        }
+        parts
+    }
+
+    /// Formats active non-default edits as a compact `·`-separated summary string.
+    pub fn format_summary(&self) -> String {
+        self.summary_parts().join(" · ")
+    }
+
     /// Returns `true` when this edit produces no visual change relative to the upright source.
     pub fn is_identity(&self) -> bool {
         self.rotate_90.is_multiple_of(4)
             && self.straighten_deg.abs() < 1e-5
-            && (self.crop.cx - 0.5).abs() < 1e-5
-            && (self.crop.cy - 0.5).abs() < 1e-5
-            && (self.crop.w - 1.0).abs() < 1e-5
-            && (self.crop.h - 1.0).abs() < 1e-5
+            && self.is_full_crop()
             && self.exposure_ev.abs() < 1e-5
+            && self.black_point.abs() < 1e-5
+            && (self.white_point - 1.0).abs() < 1e-5
     }
 
     /// Resets all edit fields back to their identity defaults.
@@ -422,6 +551,52 @@ pub fn apply_exposure_srgb(rgb: [f32; 3], exposure_ev: f32) -> [f32; 3] {
         linear_to_srgb((srgb_to_linear(rgb[1]) * gain).clamp(0.0, 1.0)),
         linear_to_srgb((srgb_to_linear(rgb[2]) * gain).clamp(0.0, 1.0)),
     ]
+}
+
+/// Applies input black/white point levels remapping in sRGB `[0, 1]`.
+pub fn apply_srgb_levels(rgb: [f32; 3], black_point: f32, white_point: f32) -> [f32; 3] {
+    let bp = if black_point.is_finite() {
+        black_point.clamp(0.0, 1.0 - MIN_LEVELS_GAP)
+    } else {
+        0.0
+    };
+    let wp = if white_point.is_finite() {
+        white_point.clamp(bp + MIN_LEVELS_GAP, 1.0)
+    } else {
+        1.0
+    };
+    if bp <= 1e-5 && (1.0 - wp) <= 1e-5 {
+        return [
+            rgb[0].clamp(0.0, 1.0),
+            rgb[1].clamp(0.0, 1.0),
+            rgb[2].clamp(0.0, 1.0),
+        ];
+    }
+    let span = (wp - bp).max(MIN_LEVELS_GAP);
+    [
+        ((rgb[0] - bp) / span).clamp(0.0, 1.0),
+        ((rgb[1] - bp) / span).clamp(0.0, 1.0),
+        ((rgb[2] - bp) / span).clamp(0.0, 1.0),
+    ]
+}
+
+/// Applies linear-sRGB exposure compensation followed by sRGB input levels.
+pub fn apply_tone_srgb(
+    rgb: [f32; 3],
+    exposure_ev: f32,
+    black_point: f32,
+    white_point: f32,
+) -> [f32; 3] {
+    let exposed = if exposure_ev.is_finite() && exposure_ev.abs() >= 1e-5 {
+        apply_exposure_srgb(rgb, exposure_ev)
+    } else {
+        [
+            rgb[0].clamp(0.0, 1.0),
+            rgb[1].clamp(0.0, 1.0),
+            rgb[2].clamp(0.0, 1.0),
+        ]
+    };
+    apply_srgb_levels(exposed, black_point, white_point)
 }
 
 /// Returns upright `(width, height)` after applying EXIF Orientation tag (1..=8).
@@ -740,5 +915,94 @@ mod tests {
             assert_eq!(apply_exif_orientation_dims(6000, 4000, o), (4000, 6000));
         }
         assert_eq!(apply_exif_orientation_dims(6000, 4000, 0), (6000, 4000));
+    }
+
+    #[test]
+    fn edit_params_default_levels_and_legacy_deserialization() {
+        let def = EditParams::default();
+        assert_eq!(def.black_point, 0.0);
+        assert_eq!(def.white_point, 1.0);
+        assert!(def.is_identity());
+        assert!(!def.has_levels_edit());
+
+        let legacy: EditParams = serde_json::from_str(r#"{"exposure_ev": 0.5}"#).unwrap();
+        assert_eq!(legacy.black_point, 0.0);
+        assert_eq!(legacy.white_point, 1.0);
+        assert!(!legacy.has_levels_edit());
+    }
+
+    #[test]
+    fn levels_u8_clamping_enforces_minimum_gap() {
+        let mut edit = EditParams::default();
+        edit.set_black_level_u8(200);
+        assert_eq!(edit.black_level_u8(), 200);
+
+        // White point cannot drop to or below black_point
+        edit.set_white_level_u8(150);
+        assert_eq!(edit.white_level_u8(), 201);
+
+        // Black point cannot rise to or above white_point
+        edit.set_white_level_u8(220);
+        edit.set_black_level_u8(250);
+        assert_eq!(edit.black_level_u8(), 219);
+
+        // clamp_levels handles non-finite and inverted inputs
+        edit.black_point = f32::NAN;
+        edit.white_point = 0.2;
+        edit.clamp_levels();
+        assert_eq!(edit.black_point, 0.0);
+        assert!((edit.white_point - 0.2).abs() < 1e-6);
+
+        edit.reset_levels();
+        assert!(!edit.has_levels_edit());
+        assert!(edit.is_identity());
+    }
+
+    #[test]
+    fn apply_srgb_levels_and_tone_srgb_remap_and_clamp() {
+        let id = apply_srgb_levels([0.1, 0.5, 0.9], 0.0, 1.0);
+        assert!((id[0] - 0.1).abs() < 1e-6);
+        assert!((id[1] - 0.5).abs() < 1e-6);
+        assert!((id[2] - 0.9).abs() < 1e-6);
+
+        // Black = 0.2, White = 0.8 -> 0.2 maps to 0.0, 0.5 maps to 0.5, 0.8 maps to 1.0
+        let leveled = apply_srgb_levels([0.1, 0.5, 0.9], 0.2, 0.8);
+        assert!((leveled[0] - 0.0).abs() < 1e-6);
+        assert!((leveled[1] - 0.5).abs() < 1e-6);
+        assert!((leveled[2] - 1.0).abs() < 1e-6);
+
+        let toned = apply_tone_srgb([0.5, 0.5, 0.5], 0.0, 0.2, 0.8);
+        assert!((toned[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn edit_params_format_summary_lists_non_default_edits() {
+        let mut edit = EditParams::default();
+        assert_eq!(edit.format_summary(), "");
+
+        edit.exposure_ev = 0.4;
+        edit.set_black_level_u8(8);
+        edit.set_white_level_u8(246);
+        edit.rotate_90 = 1;
+        edit.straighten_deg = 1.2;
+        edit.aspect = AspectPreset::Ratio4x5;
+        edit.crop = CropRect {
+            cx: 0.5,
+            cy: 0.5,
+            w: 0.8,
+            h: 1.0,
+        };
+        assert_eq!(
+            edit.format_summary(),
+            "+0.40 EV · B 8 / W 246 · 90° · +1.2° · 4:5"
+        );
+
+        let mut black_only = EditParams::default();
+        black_only.set_black_level_u8(12);
+        assert_eq!(black_only.format_summary(), "B 12");
+
+        let mut white_only = EditParams::default();
+        white_only.set_white_level_u8(240);
+        assert_eq!(white_only.format_summary(), "W 240");
     }
 }

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::histogram::HistogramMode;
 use crate::model::{AspectPreset, Mark};
 
 /// Active gallery filter.
@@ -44,6 +45,9 @@ pub enum Action {
     SetMark(Mark),
     ToggleZoom,
     ToggleGrid,
+    ToggleHistogram,
+    ToggleHistogramMode,
+    SetHistogramMode(HistogramMode),
     ToggleSidebar,
     ShowSidebar,
     HideSidebar,
@@ -57,6 +61,12 @@ pub enum Action {
     RotateCcw,
     AdjustExposure(f32),
     AdjustStraighten(f32),
+    AdjustBlackPoint(i16),
+    SetBlackPoint(u8),
+    AdjustWhitePoint(i16),
+    SetWhitePoint(u8),
+    AutoLevels,
+    ResetLevels,
     SetAspect(AspectPreset),
     CycleAspect,
     FlipAspect,
@@ -98,6 +108,10 @@ impl Action {
             Action::SetMark(Mark::Unmarked) => ":unmark".to_string(),
             Action::ToggleZoom => ":zoom".to_string(),
             Action::ToggleGrid => ":grid".to_string(),
+            Action::ToggleHistogram => ":histogram".to_string(),
+            Action::ToggleHistogramMode => ":histogram mode".to_string(),
+            Action::SetHistogramMode(HistogramMode::RgbLuma) => ":histogram rgb".to_string(),
+            Action::SetHistogramMode(HistogramMode::LumaOnly) => ":histogram luma".to_string(),
             Action::ToggleSidebar => ":sidebar".to_string(),
             Action::ShowSidebar => ":sidebar show".to_string(),
             Action::HideSidebar => ":sidebar hide".to_string(),
@@ -111,6 +125,12 @@ impl Action {
             Action::RotateCcw => ":rotate ccw".to_string(),
             Action::AdjustExposure(ev) => format!(":exposure {ev:+.1}"),
             Action::AdjustStraighten(deg) => format!(":straighten {deg:+.1}"),
+            Action::AdjustBlackPoint(d) => format!(":black {d:+}"),
+            Action::SetBlackPoint(v) => format!(":black {v}"),
+            Action::AdjustWhitePoint(d) => format!(":white {d:+}"),
+            Action::SetWhitePoint(v) => format!(":white {v}"),
+            Action::AutoLevels => ":levels auto".to_string(),
+            Action::ResetLevels => ":levels reset".to_string(),
             Action::SetAspect(preset) => format!(":aspect {}", aspect_arg(*preset)),
             Action::CycleAspect => ":aspect next".to_string(),
             Action::FlipAspect => ":aspect flip".to_string(),
@@ -150,6 +170,10 @@ impl Action {
             Action::SetMark(Mark::Unmarked) => "Clear mark (Unmarked)",
             Action::ToggleZoom => "Toggle 100% zoom",
             Action::ToggleGrid => "Toggle grid view",
+            Action::ToggleHistogram => "Toggle histogram overlay",
+            Action::ToggleHistogramMode => "Switch histogram mode (RGB+Luma / Luma)",
+            Action::SetHistogramMode(HistogramMode::RgbLuma) => "Set histogram to RGB + Luminance",
+            Action::SetHistogramMode(HistogramMode::LumaOnly) => "Set histogram to Luminance only",
             Action::ToggleSidebar => "Toggle folder sidebar",
             Action::ShowSidebar => "Show & focus folder sidebar",
             Action::HideSidebar => "Hide folder sidebar",
@@ -169,6 +193,14 @@ impl Action {
             Action::AdjustExposure(_) => "Decrease exposure",
             Action::AdjustStraighten(deg) if *deg >= 0.0 => "Straighten clockwise",
             Action::AdjustStraighten(_) => "Straighten counter-clockwise",
+            Action::AdjustBlackPoint(d) if *d >= 0 => "Raise black point",
+            Action::AdjustBlackPoint(_) => "Lower black point",
+            Action::SetBlackPoint(_) => "Set black point (0..255)",
+            Action::AdjustWhitePoint(d) if *d < 0 => "Lower white point (brighten)",
+            Action::AdjustWhitePoint(_) => "Raise white point",
+            Action::SetWhitePoint(_) => "Set white point (0..255)",
+            Action::AutoLevels => "Auto-set black & white levels",
+            Action::ResetLevels => "Reset black & white levels",
             Action::SetAspect(_) => "Set crop aspect ratio preset",
             Action::CycleAspect => "Cycle crop aspect ratio preset",
             Action::FlipAspect => "Flip crop aspect orientation",
@@ -344,6 +376,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         takes_count: false,
     },
     CommandSpec {
+        name: "histogram",
+        aliases: &["hist"],
+        usage: ":histogram [toggle|mode|rgb|luma]",
+        description: "Toggle histogram overlay or switch RGB+Luma / Luma mode",
+        category: CommandCategory::View,
+        takes_count: false,
+    },
+    CommandSpec {
         name: "edit",
         aliases: &["enter-edit", "enter_edit"],
         usage: ":edit",
@@ -436,6 +476,30 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         usage: ":straighten <±deg>",
         description: "Adjust horizon straighten angle in degrees",
+        category: CommandCategory::Edit,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "black",
+        aliases: &["black-point", "black_point"],
+        usage: ":black <0..255|±delta>",
+        description: "Set or nudge sRGB input black point",
+        category: CommandCategory::Edit,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "white",
+        aliases: &["white-point", "white_point"],
+        usage: ":white <0..255|±delta>",
+        description: "Set or nudge sRGB input white point",
+        category: CommandCategory::Edit,
+        takes_count: false,
+    },
+    CommandSpec {
+        name: "levels",
+        aliases: &[],
+        usage: ":levels <auto|reset>",
+        description: "Auto-set or reset black & white points",
         category: CommandCategory::Edit,
         takes_count: false,
     },
@@ -544,6 +608,27 @@ fn parse_finite_range(verb: &str, rest: &str, min: f32, max: f32) -> Result<f32,
     }
 }
 
+fn parse_level_delta_or_value(verb: &str, rest: &str) -> Result<Result<i16, u8>, String> {
+    if rest.is_empty() {
+        return Err(format!("Usage: :{verb} <0..255|±delta>"));
+    }
+    if rest.starts_with('+') || rest.starts_with('-') {
+        let delta: i16 = rest
+            .parse()
+            .map_err(|_| format!("Invalid delta for :{verb}: {rest}"))?;
+        if (-255..=255).contains(&delta) {
+            Ok(Ok(delta))
+        } else {
+            Err(format!(":{verb} delta must be between -255 and +255"))
+        }
+    } else {
+        let val: u8 = rest
+            .parse()
+            .map_err(|_| format!("Invalid level (0..255) for :{verb}: {rest}"))?;
+        Ok(Err(val))
+    }
+}
+
 /// Parses an interactive `:` command or keymap target string into an `Action`.
 pub fn parse_command(cmd: &str) -> Result<Action, String> {
     let trimmed = cmd.trim();
@@ -625,6 +710,18 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
             reject_extra_args(&verb, rest)?;
             Ok(Action::ToggleGrid)
         }
+        "histogram" | "hist" => {
+            if rest.is_empty() {
+                return Ok(Action::ToggleHistogram);
+            }
+            match rest.to_ascii_lowercase().as_str() {
+                "toggle" => Ok(Action::ToggleHistogram),
+                "mode" => Ok(Action::ToggleHistogramMode),
+                "rgb" | "rgb+luma" => Ok(Action::SetHistogramMode(HistogramMode::RgbLuma)),
+                "luma" | "luma-only" => Ok(Action::SetHistogramMode(HistogramMode::LumaOnly)),
+                _ => Err("Usage: histogram [toggle|mode|rgb|luma]".to_string()),
+            }
+        }
         "edit" | "enter-edit" | "enter_edit" => {
             reject_extra_args(&verb, rest)?;
             Ok(Action::EnterEdit)
@@ -697,6 +794,23 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
             -30.0,
             30.0,
         )?)),
+        "black" | "black-point" | "black_point" => {
+            match parse_level_delta_or_value(&verb, rest)? {
+                Ok(delta) => Ok(Action::AdjustBlackPoint(delta)),
+                Err(val) => Ok(Action::SetBlackPoint(val)),
+            }
+        }
+        "white" | "white-point" | "white_point" => {
+            match parse_level_delta_or_value(&verb, rest)? {
+                Ok(delta) => Ok(Action::AdjustWhitePoint(delta)),
+                Err(val) => Ok(Action::SetWhitePoint(val)),
+            }
+        }
+        "levels" => match rest.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Action::AutoLevels),
+            "reset" => Ok(Action::ResetLevels),
+            _ => Err("Usage: levels <auto|reset>".to_string()),
+        },
         "aspect" => match rest.to_ascii_lowercase().as_str() {
             "next" => Ok(Action::CycleAspect),
             "free" => Ok(Action::SetAspect(AspectPreset::Free)),
@@ -750,7 +864,7 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
 pub fn command_requires_arg(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "filter" | "open" | "rotate" | "exposure" | "straighten" | "aspect"
+        "filter" | "open" | "rotate" | "exposure" | "straighten" | "aspect" | "black" | "white" | "levels"
     )
 }
 
@@ -771,6 +885,8 @@ pub fn complete_command(prefix: &str) -> Vec<String> {
                 ("sidebar", &["hide", "show", "toggle"])
             }
             "rotate" => ("rotate", &["ccw", "cw"]),
+            "histogram" | "hist" => ("histogram", &["luma", "mode", "rgb", "toggle"]),
+            "levels" => ("levels", &["auto", "reset"]),
             "aspect" => (
                 "aspect",
                 &["1:1", "16:9", "3:2", "4:5", "flip", "free", "next", "original"],
@@ -828,6 +944,25 @@ mod tests {
 
         assert_eq!(parse_command("zoom"), Ok(Action::ToggleZoom));
         assert_eq!(parse_command("grid"), Ok(Action::ToggleGrid));
+        assert_eq!(parse_command("histogram"), Ok(Action::ToggleHistogram));
+        assert_eq!(
+            parse_command("histogram mode"),
+            Ok(Action::ToggleHistogramMode)
+        );
+        assert_eq!(
+            parse_command("histogram rgb"),
+            Ok(Action::SetHistogramMode(HistogramMode::RgbLuma))
+        );
+        assert_eq!(
+            parse_command("histogram luma"),
+            Ok(Action::SetHistogramMode(HistogramMode::LumaOnly))
+        );
+        assert_eq!(parse_command("black +2"), Ok(Action::AdjustBlackPoint(2)));
+        assert_eq!(parse_command("black 14"), Ok(Action::SetBlackPoint(14)));
+        assert_eq!(parse_command("white -3"), Ok(Action::AdjustWhitePoint(-3)));
+        assert_eq!(parse_command("white 244"), Ok(Action::SetWhitePoint(244)));
+        assert_eq!(parse_command("levels auto"), Ok(Action::AutoLevels));
+        assert_eq!(parse_command("levels reset"), Ok(Action::ResetLevels));
         assert_eq!(parse_command("edit"), Ok(Action::EnterEdit));
         assert_eq!(parse_command("normal"), Ok(Action::ExitToNormal));
         assert_eq!(parse_command("command"), Ok(Action::EnterCommand));
@@ -898,6 +1033,10 @@ mod tests {
         assert!(parse_command("aspect 21:9").is_err());
         assert!(parse_command("open").is_err());
         assert!(parse_command("filter unknown").is_err());
+        assert!(parse_command("histogram bogus").is_err());
+        assert!(parse_command("black 300").is_err());
+        assert!(parse_command("white -300").is_err());
+        assert!(parse_command("levels foo").is_err());
     }
 
     #[test]
@@ -920,6 +1059,19 @@ mod tests {
             vec!["sidebar hide", "sidebar show", "sidebar toggle"]
         );
         assert_eq!(complete_command("rotate c"), vec!["rotate ccw", "rotate cw"]);
+        assert_eq!(
+            complete_command("histogram "),
+            vec![
+                "histogram luma",
+                "histogram mode",
+                "histogram rgb",
+                "histogram toggle",
+            ]
+        );
+        assert_eq!(
+            complete_command("levels "),
+            vec!["levels auto", "levels reset"]
+        );
         assert_eq!(complete_command("aspect 4"), vec!["aspect 4:5"]);
         assert_eq!(
             complete_command("open-selected k"),
@@ -953,6 +1105,10 @@ mod tests {
             Action::SetMark(Mark::Unmarked),
             Action::ToggleZoom,
             Action::ToggleGrid,
+            Action::ToggleHistogram,
+            Action::ToggleHistogramMode,
+            Action::SetHistogramMode(HistogramMode::RgbLuma),
+            Action::SetHistogramMode(HistogramMode::LumaOnly),
             Action::ToggleSidebar,
             Action::ShowSidebar,
             Action::HideSidebar,
@@ -966,6 +1122,12 @@ mod tests {
             Action::RotateCcw,
             Action::AdjustExposure(0.1),
             Action::AdjustStraighten(-0.5),
+            Action::AdjustBlackPoint(2),
+            Action::SetBlackPoint(10),
+            Action::AdjustWhitePoint(-2),
+            Action::SetWhitePoint(245),
+            Action::AutoLevels,
+            Action::ResetLevels,
             Action::SetAspect(AspectPreset::Ratio16x9),
             Action::CycleAspect,
             Action::FlipAspect,

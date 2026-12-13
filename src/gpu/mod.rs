@@ -9,7 +9,7 @@ use egui_wgpu::CallbackResources;
 use wgpu::util::DeviceExt as _;
 
 use crate::decode::DecodedImage;
-use crate::model::{EditParams, NormalizedTransform};
+use crate::model::{EditParams, MIN_LEVELS_GAP, NormalizedTransform};
 
 const DEFAULT_CROP_DIM_FACTOR: f32 = 0.35;
 
@@ -37,8 +37,10 @@ pub struct PhotoUniforms {
     pub output_is_srgb: u32,
     /// Brightness multiplier applied outside `crop_rect` when `show_crop_context != 0`.
     pub dim_factor: f32,
-    _pad0: u32,
-    _pad1: u32,
+    /// Normalized sRGB input black level in `[0, 1 - 1/255]`.
+    pub black_point: f32,
+    /// Normalized sRGB input white level in `[black_point + 1/255, 1]`.
+    pub white_point: f32,
 }
 
 impl PhotoUniforms {
@@ -160,9 +162,26 @@ impl PhotoUniforms {
             crop_rect,
             output_is_srgb: 0,
             dim_factor: DEFAULT_CROP_DIM_FACTOR,
-            _pad0: 0,
-            _pad1: 0,
+            black_point: 0.0,
+            white_point: 1.0,
         }
+    }
+
+    /// Applies sanitized sRGB input levels `(black_point, white_point)` to these uniforms.
+    pub fn with_levels(mut self, black_point: f32, white_point: f32) -> Self {
+        let bp = if black_point.is_finite() {
+            black_point.clamp(0.0, 1.0 - MIN_LEVELS_GAP)
+        } else {
+            0.0
+        };
+        let wp = if white_point.is_finite() {
+            white_point.clamp(bp + MIN_LEVELS_GAP, 1.0)
+        } else {
+            1.0
+        };
+        self.black_point = bp;
+        self.white_point = wp;
+        self
     }
 }
 
@@ -639,7 +658,8 @@ pub fn render_offscreen_for_test(src: &DecodedImage, edit: &EditParams) -> Optio
         1.0,
         [0.0, 0.0],
         false,
-    );
+    )
+    .with_levels(edit.black_point, edit.white_point);
     if !resources.prepare_photo(&device, &queue, "offscreen-test", 1, Some(src), uniforms) {
         return None;
     }

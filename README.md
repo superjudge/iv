@@ -106,6 +106,8 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 | `a` or `p` / `x` / `d` / `u` | `:keep` / `:reject` / `:trash` / `:unmark` | Set or clear culling mark |
 | `z` or Hold Click | `:zoom` | Toggle 100% zoom (`h/j/k/l` or drag to pan) |
 | `v` | `:grid` | Toggle thumbnail grid overview |
+| `H` | `:histogram` | Toggle RGB+Luminance histogram overlay |
+| `Hold \` | — | Temporarily peek unedited original (Before/After) |
 | `e` / `,e` | `:edit` | Enter Edit mode (JPEG only) |
 | `<leader>fa` / `fu` / `fk` / `fr` / `ft` | `:filter <kind>` | Filter: all / unhandled / kept / rejected / trash |
 | `<leader>x` or `:w` | `:execute` | Execute file moves & export presets |
@@ -128,6 +130,10 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 |---|---|---|
 | `r` / `R` | `:rotate cw` / `:rotate ccw` | Rotate 90° clockwise / counter-clockwise |
 | `+` / `-` | `:exposure +0.1` / `-0.1` | Adjust exposure compensation (`±2.0 EV`) |
+| `b` / `B` | `:black +2` / `-2` | Raise / lower black point (`0..255`) |
+| `w` / `W` | `:white -2` / `+2` | Lower / raise white point (`0..255`) |
+| `a` | `:levels auto` | Auto-set black & white points from histogram |
+| `H` | `:histogram mode` | Switch histogram between RGB+Luma and Luma-only |
 | `]` / `[` | `:straighten +0.5` / `-0.5` | Adjust horizon straighten (`±15°`) |
 | `c` | `:aspect next` | Cycle aspect preset (`Free`, `Orig`, `4:5`, `1:1`, `3:2`, `16:9`) |
 | `f` | `:aspect flip` | Flip aspect orientation (Landscape / Portrait) |

@@ -2,12 +2,14 @@ use std::path::Path;
 
 use chrono::NaiveDateTime;
 use egui::{
-    Align, Align2, Area, Button, Color32, CornerRadius, Frame, Grid, Label, Margin, Order, Panel,
-    ProgressBar, RichText, Sides, Slider, Stroke, Window, vec2,
+    Align, Align2, Area, Button, Color32, CornerRadius, Frame, Grid, Id, Label, Margin, Mesh,
+    Order, Panel, Pos2, ProgressBar, Rect, RichText, Sense, Shape, Sides, Slider, Stroke, Window,
+    pos2, vec2,
 };
 
+use crate::histogram::{HistogramData, HistogramMode};
 use crate::model::{
-    AspectPreset, EditParams, ExifSummary, Mark, apply_aspect_preset,
+    AspectPreset, CropRect, EditParams, ExifSummary, Mark, apply_aspect_preset,
     clamp_crop_to_rotated_bounds,
 };
 use crate::shoot::PhotoItem;
@@ -35,6 +37,402 @@ pub struct EditDrawerOutput {
     pub updated_edit: Option<EditParams>,
     pub straighten_dragging: bool,
     pub close_requested: bool,
+    pub auto_levels_requested: bool,
+    pub histogram_mode_toggled: bool,
+}
+
+/// Actions triggered by controls in the Normal-mode floating histogram overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistogramOverlayAction {
+    None,
+    ToggleMode,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HistogramWidgetResult {
+    levels_changed: bool,
+    mode_toggled: bool,
+    close_requested: bool,
+}
+
+fn add_histogram_area_mesh(
+    painter: &egui::Painter,
+    rect: Rect,
+    bins: &[u32; 256],
+    peak: f32,
+    fill: Color32,
+) {
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(512);
+    mesh.indices.reserve(255 * 6);
+
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let bottom = rect.bottom();
+    let left = rect.left();
+
+    for (i, &count) in bins.iter().enumerate() {
+        let t = i as f32 / 255.0;
+        let x = left + t * w;
+        let norm = (count as f32 / peak).clamp(0.0, 1.0);
+        let y = bottom - norm * h;
+        mesh.colored_vertex(pos2(x, y), fill);
+        mesh.colored_vertex(pos2(x, bottom), fill);
+    }
+
+    for i in 0..255u32 {
+        let idx = i * 2;
+        mesh.add_triangle(idx, idx + 1, idx + 2);
+        mesh.add_triangle(idx + 1, idx + 3, idx + 2);
+    }
+
+    painter.add(Shape::mesh(mesh));
+}
+
+fn draw_level_triangle(
+    painter: &egui::Painter,
+    apex: Pos2,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    let pts = vec![
+        apex,
+        pos2(apex.x - 5.5, apex.y + 9.5),
+        pos2(apex.x + 5.5, apex.y + 9.5),
+    ];
+    painter.add(Shape::convex_polygon(pts, fill, stroke));
+}
+
+fn draw_histogram_widget(
+    ui: &mut egui::Ui,
+    widget_id: Id,
+    hist: Option<&HistogramData>,
+    mode: HistogramMode,
+    mut interactive_levels: Option<&mut EditParams>,
+    show_close_button: bool,
+) -> HistogramWidgetResult {
+    let mut res = HistogramWidgetResult::default();
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Histogram").strong().size(11.5));
+        if let Some(h) = hist {
+            let shadow_on = h.is_shadow_clipped();
+            let hi_on = h.is_highlight_clipped();
+            let (s_rect, s_resp) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+            let shadow_color = if shadow_on {
+                Color32::from_rgb(56, 189, 248)
+            } else {
+                Color32::from_gray(70)
+            };
+            ui.painter()
+                .circle_filled(s_rect.center(), 3.5, shadow_color);
+            s_resp.on_hover_text(format!("Shadow clip: {:.1}%", h.shadow_clip_pct * 100.0));
+
+            let (h_rect, h_resp) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+            let hi_color = if hi_on {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_gray(70)
+            };
+            ui.painter().circle_filled(h_rect.center(), 3.5, hi_color);
+            h_resp.on_hover_text(format!(
+                "Highlight clip: {:.1}%",
+                h.highlight_clip_pct * 100.0
+            ));
+        }
+
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if show_close_button
+                && ui
+                    .small_button("×")
+                    .on_hover_text("Hide histogram (H)")
+                    .clicked()
+            {
+                res.close_requested = true;
+            }
+            let mode_label = match mode {
+                HistogramMode::RgbLuma => "RGB+L",
+                HistogramMode::LumaOnly => "Luma",
+            };
+            if ui
+                .small_button(mode_label)
+                .on_hover_text("Switch RGB+Luma / Luma-only (:histogram mode)")
+                .clicked()
+            {
+                res.mode_toggled = true;
+            }
+        });
+    });
+
+    let avail_w = ui.available_width().max(80.0);
+    let (graph_rect, _) = ui.allocate_exact_size(vec2(avail_w, 76.0), Sense::hover());
+    let painter = ui.painter_at(graph_rect);
+    painter.rect(
+        graph_rect,
+        CornerRadius::same(4),
+        Color32::from_rgb(12, 14, 18),
+        Stroke::new(1.0, Color32::from_rgb(42, 48, 60)),
+        egui::StrokeKind::Inside,
+    );
+
+    let plot_rect = graph_rect.shrink2(vec2(2.0, 3.0));
+    for frac in [0.25_f32, 0.5, 0.75] {
+        let x = egui::lerp(plot_rect.left()..=plot_rect.right(), frac);
+        painter.line_segment(
+            [pos2(x, plot_rect.top()), pos2(x, plot_rect.bottom())],
+            Stroke::new(1.0, Color32::from_white_alpha(16)),
+        );
+    }
+
+    if let Some(h) = hist
+        && h.sample_count > 0
+    {
+        let peak = h.peak_count(mode).max(1) as f32;
+        if mode == HistogramMode::RgbLuma && !h.is_monochrome {
+            add_histogram_area_mesh(
+                &painter,
+                plot_rect,
+                &h.r,
+                peak,
+                Color32::from_rgba_unmultiplied(239, 68, 68, 95),
+            );
+            add_histogram_area_mesh(
+                &painter,
+                plot_rect,
+                &h.g,
+                peak,
+                Color32::from_rgba_unmultiplied(34, 197, 94, 95),
+            );
+            add_histogram_area_mesh(
+                &painter,
+                plot_rect,
+                &h.b,
+                peak,
+                Color32::from_rgba_unmultiplied(59, 130, 246, 105),
+            );
+            let mut luma_pts = Vec::with_capacity(256);
+            for (i, &count) in h.luma.iter().enumerate() {
+                let x = plot_rect.left() + (i as f32 / 255.0) * plot_rect.width();
+                let y =
+                    plot_rect.bottom() - (count as f32 / peak).clamp(0.0, 1.0) * plot_rect.height();
+                luma_pts.push(pos2(x, y));
+            }
+            painter.line(
+                luma_pts,
+                Stroke::new(1.2, Color32::from_rgba_unmultiplied(240, 244, 248, 215)),
+            );
+        } else {
+            add_histogram_area_mesh(
+                &painter,
+                plot_rect,
+                &h.luma,
+                peak,
+                Color32::from_rgba_unmultiplied(210, 220, 232, 135),
+            );
+        }
+    } else {
+        painter.text(
+            graph_rect.center(),
+            Align2::CENTER_CENTER,
+            "No histogram",
+            egui::FontId::proportional(11.0),
+            Color32::from_gray(110),
+        );
+    }
+
+    if let Some(edit) = interactive_levels.as_deref_mut() {
+        let bp = edit.black_point.clamp(0.0, 1.0);
+        let wp = edit.white_point.clamp(0.0, 1.0);
+        if edit.black_level_u8() > 0 {
+            let bx = egui::lerp(plot_rect.left()..=plot_rect.right(), bp);
+            painter.line_segment(
+                [pos2(bx, plot_rect.top()), pos2(bx, plot_rect.bottom())],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 191, 36, 110)),
+            );
+        }
+        if edit.white_level_u8() < 255 {
+            let wx = egui::lerp(plot_rect.left()..=plot_rect.right(), wp);
+            painter.line_segment(
+                [pos2(wx, plot_rect.top()), pos2(wx, plot_rect.bottom())],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 191, 36, 110)),
+            );
+        }
+
+        let (track_rect, track_resp) =
+            ui.allocate_exact_size(vec2(avail_w, 18.0), Sense::click_and_drag());
+        let track_left = track_rect.left() + 2.0;
+        let track_right = (track_rect.right() - 2.0).max(track_left + 1.0);
+        let track_w = track_right - track_left;
+
+        let tp = ui.painter_at(track_rect);
+        tp.line_segment(
+            [
+                pos2(track_left, track_rect.top() + 3.0),
+                pos2(track_right, track_rect.top() + 3.0),
+            ],
+            Stroke::new(1.5, Color32::from_rgb(65, 75, 92)),
+        );
+
+        let black_x = track_left + bp * track_w;
+        let white_x = track_left + wp * track_w;
+
+        let drag_state_id = widget_id.with("levels_drag_handle");
+        let mut active_handle: u8 = ui.ctx().data(|d| d.get_temp(drag_state_id)).unwrap_or(0);
+
+        if track_resp.double_clicked()
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+        {
+            let d_black = (pos.x - black_x).abs();
+            let d_white = (pos.x - white_x).abs();
+            if d_black <= d_white {
+                if edit.black_level_u8() != 0 {
+                    edit.black_point = 0.0;
+                    res.levels_changed = true;
+                }
+            } else if edit.white_level_u8() != 255 {
+                edit.white_point = 1.0;
+                res.levels_changed = true;
+            }
+            active_handle = 0;
+        } else {
+            if track_resp.drag_started()
+                && let Some(pos) = ui
+                    .input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
+            {
+                let d_black = (pos.x - black_x).abs();
+                let d_white = (pos.x - white_x).abs();
+                if d_black.min(d_white) <= 18.0 {
+                    active_handle = if d_black <= d_white { 1 } else { 2 };
+                } else {
+                    active_handle = 0;
+                }
+            }
+
+            if track_resp.dragged()
+                && active_handle != 0
+                && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            {
+                let norm = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+                let level = (norm * 255.0).round().clamp(0.0, 255.0) as u8;
+                let before = (edit.black_level_u8(), edit.white_level_u8());
+                if active_handle == 1 {
+                    edit.set_black_level_u8(level);
+                } else if active_handle == 2 {
+                    edit.set_white_level_u8(level);
+                }
+                if (edit.black_level_u8(), edit.white_level_u8()) != before {
+                    res.levels_changed = true;
+                }
+            }
+
+            if track_resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                active_handle = 0;
+            }
+        }
+
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(drag_state_id, active_handle));
+
+        let black_stroke = Stroke::new(
+            1.2,
+            if active_handle == 1 {
+                Color32::from_rgb(251, 191, 36)
+            } else {
+                Color32::from_gray(200)
+            },
+        );
+        let white_stroke = Stroke::new(
+            1.2,
+            if active_handle == 2 {
+                Color32::from_rgb(251, 191, 36)
+            } else {
+                Color32::from_rgb(30, 35, 45)
+            },
+        );
+        draw_level_triangle(
+            &tp,
+            pos2(black_x, track_rect.top() + 3.0),
+            Color32::from_rgb(20, 24, 30),
+            black_stroke,
+        );
+        draw_level_triangle(
+            &tp,
+            pos2(white_x, track_rect.top() + 3.0),
+            Color32::from_rgb(241, 245, 249),
+            white_stroke,
+        );
+        track_resp.on_hover_text(
+            "Drag black/white triangles to set input levels · Double-click a handle to reset",
+        );
+    }
+
+    res
+}
+
+/// Renders the toggleable floating histogram HUD (`H`) in Normal mode.
+pub fn show_histogram_overlay(
+    ctx: &egui::Context,
+    hist: Option<&HistogramData>,
+    mode: HistogramMode,
+    offset_below_toast: bool,
+) -> HistogramOverlayAction {
+    let mut action = HistogramOverlayAction::None;
+    let y_offset = if offset_below_toast { 112.0 } else { 16.0 };
+
+    Area::new(Id::new("histogram_overlay"))
+        .anchor(Align2::RIGHT_TOP, vec2(-16.0, y_offset))
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            Frame::window(ui.style())
+                .fill(Color32::from_rgba_unmultiplied(18, 22, 28, 232))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 72, 96)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(232.0);
+                    let wres = draw_histogram_widget(
+                        ui,
+                        Id::new("normal_histogram_widget"),
+                        hist,
+                        mode,
+                        None,
+                        true,
+                    );
+                    if wres.close_requested {
+                        action = HistogramOverlayAction::Close;
+                    } else if wres.mode_toggled {
+                        action = HistogramOverlayAction::ToggleMode;
+                    }
+                });
+        });
+
+    action
+}
+
+fn section_header_with_reset(
+    ui: &mut egui::Ui,
+    title: &str,
+    modified: bool,
+    reset_tip: &str,
+) -> bool {
+    let mut reset_clicked = false;
+    ui.horizontal(|ui| {
+        let color = if modified {
+            Color32::from_rgb(251, 191, 36)
+        } else {
+            ui.visuals().text_color()
+        };
+        ui.label(RichText::new(title).strong().size(12.0).color(color));
+        if modified {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("↺").on_hover_text(reset_tip).clicked() {
+                    reset_clicked = true;
+                }
+            });
+        }
+    });
+    reset_clicked
 }
 
 /// Formats a concise single-line EXIF summary (including capture date/time) for the status bar.
@@ -270,11 +668,13 @@ pub fn apply_rotate_90_step(edit: &mut EditParams, delta_steps: u8, upright_dims
     );
 }
 
-/// Renders the collapsible right-hand `Edit` drawer (rotation, straighten, crop aspect, exposure, reset).
+/// Renders the collapsible right-hand `Edit` drawer (histogram + levels, rotation, straighten, crop aspect, exposure, reset).
 pub fn show_edit_drawer(
     ui: &mut egui::Ui,
     current_edit: EditParams,
     upright_dims: (u32, u32),
+    histogram: Option<&HistogramData>,
+    histogram_mode: HistogramMode,
 ) -> EditDrawerOutput {
     let mut out = EditDrawerOutput::default();
     let mut draft = current_edit;
@@ -282,7 +682,7 @@ pub fn show_edit_drawer(
 
     Panel::right("edit_drawer")
         .resizable(false)
-        .default_size(248.0)
+        .default_size(264.0)
         .show(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -304,7 +704,86 @@ pub fn show_edit_drawer(
             });
             ui.separator();
 
-            ui.label(RichText::new("Rotate").strong().size(12.0));
+            let hres = draw_histogram_widget(
+                ui,
+                Id::new("edit_histogram_widget"),
+                histogram,
+                histogram_mode,
+                Some(&mut draft),
+                false,
+            );
+            if hres.levels_changed {
+                changed = true;
+            }
+            if hres.mode_toggled {
+                out.histogram_mode_toggled = true;
+            }
+
+            if section_header_with_reset(
+                ui,
+                "Levels (b/B · w/W)",
+                draft.has_levels_edit(),
+                "Reset levels (:levels reset)",
+            ) {
+                draft.reset_levels();
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                let b_val = draft.black_level_u8();
+                let w_val = draft.white_level_u8();
+                ui.label(
+                    RichText::new(format!("B {b_val:>3}"))
+                        .monospace()
+                        .size(11.5)
+                        .color(if b_val > 0 {
+                            Color32::from_rgb(251, 191, 36)
+                        } else {
+                            Color32::from_gray(190)
+                        }),
+                )
+                .on_hover_text("Black point (b raise / B lower)");
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("W {w_val:>3}"))
+                        .monospace()
+                        .size(11.5)
+                        .color(if w_val < 255 {
+                            Color32::from_rgb(251, 191, 36)
+                        } else {
+                            Color32::from_gray(190)
+                        }),
+                )
+                .on_hover_text("White point (w lower / W raise)");
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button("Auto (a)")
+                        .on_hover_text("Auto-set black & white points from histogram (a)")
+                        .clicked()
+                    {
+                        out.auto_levels_requested = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.separator();
+
+            if section_header_with_reset(
+                ui,
+                "Rotate",
+                !draft.rotate_90.is_multiple_of(4),
+                "Reset rotation",
+            ) {
+                draft.rotate_90 = 0;
+                let rot_aspect = rotated_aspect(upright_dims, draft.rotate_90);
+                draft.crop = apply_aspect_preset(
+                    draft.crop,
+                    draft.aspect,
+                    draft.aspect_portrait,
+                    rot_aspect,
+                    draft.straighten_deg,
+                );
+                changed = true;
+            }
             ui.horizontal(|ui| {
                 if ui.button("↺ -90° (R)").clicked() {
                     apply_rotate_90_step(&mut draft, 3, upright_dims);
@@ -317,7 +796,20 @@ pub fn show_edit_drawer(
             });
             ui.add_space(8.0);
 
-            ui.label(RichText::new("Straighten ([ / ])").strong().size(12.0));
+            if section_header_with_reset(
+                ui,
+                "Straighten ([ / ])",
+                draft.straighten_deg.abs() >= 0.05,
+                "Reset straighten",
+            ) {
+                draft.straighten_deg = 0.0;
+                draft.crop = clamp_crop_to_rotated_bounds(
+                    draft.crop,
+                    rotated_aspect(upright_dims, draft.rotate_90),
+                    0.0,
+                );
+                changed = true;
+            }
             let straight_resp = ui.add(
                 Slider::new(&mut draft.straighten_deg, -15.0..=15.0)
                     .step_by(0.1)
@@ -335,7 +827,18 @@ pub fn show_edit_drawer(
             }
             ui.add_space(8.0);
 
-            ui.label(RichText::new("Aspect Ratio (c / f)").strong().size(12.0));
+            let crop_modified =
+                !draft.is_full_crop() || draft.aspect != AspectPreset::Free || draft.aspect_portrait;
+            if section_header_with_reset(ui, "Aspect Ratio (c / f)", crop_modified, "Reset crop") {
+                draft.aspect = AspectPreset::Free;
+                draft.aspect_portrait = false;
+                draft.crop = clamp_crop_to_rotated_bounds(
+                    CropRect::full(),
+                    rotated_aspect(upright_dims, draft.rotate_90),
+                    draft.straighten_deg,
+                );
+                changed = true;
+            }
             let presets = [
                 (AspectPreset::Free, "Free"),
                 (AspectPreset::Original, "Orig"),
@@ -380,7 +883,15 @@ pub fn show_edit_drawer(
             });
             ui.add_space(8.0);
 
-            ui.label(RichText::new("Exposure (+ / -)").strong().size(12.0));
+            if section_header_with_reset(
+                ui,
+                "Exposure (+ / -)",
+                draft.exposure_ev.abs() >= 1e-3,
+                "Reset exposure",
+            ) {
+                draft.exposure_ev = 0.0;
+                changed = true;
+            }
             let exp_resp = ui.add(
                 Slider::new(&mut draft.exposure_ev, -2.0..=2.0)
                     .step_by(0.05)
@@ -428,6 +939,7 @@ pub fn show_status_bar(
     pending_execute_count: usize,
     execute_in_flight: bool,
     status_message: Option<&str>,
+    peeking_original: bool,
 ) -> StatusBarAction {
     let mut action = StatusBarAction::None;
 
@@ -594,12 +1106,57 @@ pub fn show_status_bar(
                                 );
                             });
 
-                        if !photo.edit.is_identity() {
-                            ui.label(
-                                RichText::new("EDITED")
+                        if peeking_original {
+                            Frame::NONE
+                                .fill(Color32::from_rgb(109, 40, 217))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("ORIGINAL")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(Color32::WHITE),
+                                    );
+                                })
+                                .response
+                                .on_hover_text("Showing unedited original (release \\ to return)");
+                        } else if !photo.edit.is_identity() {
+                            let summary = photo.edit.format_summary();
+                            let chip_text = if summary.is_empty() {
+                                "EDITED".to_string()
+                            } else {
+                                summary
+                            };
+                            let tip_parts = photo.edit.summary_parts();
+                            let tip = if tip_parts.is_empty() {
+                                "Edited · Hold \\ to compare original".to_string()
+                            } else {
+                                format!(
+                                    "Edits: {}\nHold \\ to compare original",
+                                    tip_parts.join(" · ")
+                                )
+                            };
+                            let can_click_edit = photo.jpeg_path.is_some() && mode != Mode::Edit;
+                            let chip = Button::new(
+                                RichText::new(&chip_text)
+                                    .monospace()
                                     .size(10.5)
-                                    .color(Color32::from_rgb(251, 191, 36)),
-                            );
+                                    .color(Color32::from_rgb(253, 230, 138)),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(120, 53, 15, 190))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(217, 119, 6)))
+                            .corner_radius(CornerRadius::same(4))
+                            .small();
+                            let resp = ui.add_enabled(can_click_edit, chip);
+                            let hovered = if can_click_edit {
+                                resp.on_hover_text(format!("{tip} · Click to edit"))
+                            } else {
+                                resp.on_disabled_hover_text(tip)
+                            };
+                            if can_click_edit && hovered.clicked() {
+                                left_action = Some(StatusBarAction::ToggleEdit);
+                            }
                         }
 
                         if zoomed {
@@ -820,6 +1377,15 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                             ui.label("");
                             ui.label("Resize or move crop frame (Edit mode)");
                             ui.end_row();
+
+                            ui.label(
+                                RichText::new("Hold \\")
+                                    .monospace()
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                            ui.label("");
+                            ui.label("Peek unedited original (Before/After)");
+                            ui.end_row();
                         });
                 });
 
@@ -1020,6 +1586,7 @@ mod tests {
                     0,
                     false,
                     None,
+                    false,
                 );
                 let _ = show_help_modal(ui.ctx(), &router);
             });
@@ -1034,6 +1601,83 @@ mod tests {
         assert!(
             version_count >= 2,
             "expected APP_VERSION in both status bar and help modal, got texts: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn status_bar_shows_inline_edit_summary_and_original_peek_badge() {
+        use std::path::PathBuf;
+        use crate::model::FolderSlot;
+
+        let mut edit = EditParams::default();
+        edit.exposure_ev = 0.4;
+        edit.set_black_level_u8(8);
+        edit.set_white_level_u8(246);
+        let photo = PhotoItem {
+            key: "IMG_1".to_string(),
+            stem: "IMG_1".to_string(),
+            jpeg_path: Some(PathBuf::from("IMG_1.JPG")),
+            raw_path: None,
+            physical_folder: FolderSlot::Root,
+            mark: Mark::Keep,
+            last_executed_folder: None,
+            mark_dirty: false,
+            capture_time: None,
+            exif: ExifSummary::default(),
+            edit,
+            exports: Default::default(),
+        };
+
+        let run_bar = |peeking: bool| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let mut out = egui::FullOutput::default();
+            for _ in 0..4 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1280.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                out = ctx.run_ui(raw, |ui| {
+                    let _ = show_status_bar(
+                        ui,
+                        Mode::Normal,
+                        "",
+                        "",
+                        Filter::All,
+                        Some(0),
+                        1,
+                        1,
+                        Some(&photo),
+                        false,
+                        false,
+                        false,
+                        0,
+                        false,
+                        None,
+                        peeking,
+                    );
+                });
+                out.textures_delta.clear();
+            }
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+
+        let edited_texts = run_bar(false);
+        assert!(
+            edited_texts.iter().any(|t| t.contains("+0.40 EV · B 8 / W 246")),
+            "expected inline edit summary in status bar, got: {edited_texts:?}"
+        );
+
+        let peek_texts = run_bar(true);
+        assert!(
+            peek_texts.iter().any(|t| t == "ORIGINAL"),
+            "expected ORIGINAL badge while peeking before/after, got: {peek_texts:?}"
         );
     }
 }

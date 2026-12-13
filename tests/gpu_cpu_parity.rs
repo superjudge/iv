@@ -309,6 +309,19 @@ fn gpu_shader_matches_cpu_export_within_tolerance() {
                 ..Default::default()
             },
         ),
+        (
+            "exposure +0.6 + levels B 14 / W 238 + straighten + crop",
+            EditParams {
+                straighten_deg: 4.5,
+                crop: crop_4x5,
+                aspect: AspectPreset::Ratio4x5,
+                aspect_portrait: true,
+                exposure_ev: 0.6,
+                black_point: 14.0 / 255.0,
+                white_point: 238.0 / 255.0,
+                ..Default::default()
+            },
+        ),
     ];
 
     for (name, edit) in scenarios {

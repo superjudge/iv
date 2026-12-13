@@ -15,8 +15,12 @@ use crossbeam_channel::TryRecvError;
 use egui::{Align2, CentralPanel, Color32, Key, Modifiers, RichText};
 
 use crate::config::{Config, load_or_init_config};
+use crate::decode::DecodedImage;
 use crate::decode::cache::DecodeCache;
 use crate::decode::{ExifHeader, read_exif_header};
+use crate::histogram::{
+    HistogramData, HistogramMode, compute_auto_levels, compute_histogram,
+};
 use crate::model::{
     AspectPreset, EditParams, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
 };
@@ -29,8 +33,9 @@ use crate::shoot::{
 use self::grid::{GridState, show_grid_view};
 use self::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
 use self::overlays::{
-    APP_VERSION, StatusBarAction, apply_rotate_90_step, show_config_error_banner, show_edit_drawer,
-    show_execute_toast, show_help_modal, show_status_bar,
+    APP_VERSION, HistogramOverlayAction, StatusBarAction, apply_rotate_90_step,
+    show_config_error_banner, show_edit_drawer, show_execute_toast, show_help_modal,
+    show_histogram_overlay, show_status_bar,
 };
 use self::sidebar::{SidebarAction, show_library_sidebar};
 use self::viewport::{ViewportState, show_photo_viewport};
@@ -253,6 +258,40 @@ pub fn translate_egui_events(events: &[egui::Event], frame_modifiers: Modifiers)
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistogramCacheKey {
+    photo_key: String,
+    generation: u64,
+    is_thumb: bool,
+    rotate_90: u8,
+    straighten_bits: u32,
+    crop_bits: [u32; 4],
+    exposure_bits: u32,
+    black_bits: u32,
+    white_bits: u32,
+}
+
+impl HistogramCacheKey {
+    fn new(photo_key: &str, generation: u64, is_thumb: bool, edit: &EditParams) -> Self {
+        Self {
+            photo_key: photo_key.to_string(),
+            generation,
+            is_thumb,
+            rotate_90: edit.rotate_90 % 4,
+            straighten_bits: edit.straighten_deg.to_bits(),
+            crop_bits: [
+                edit.crop.cx.to_bits(),
+                edit.crop.cy.to_bits(),
+                edit.crop.w.to_bits(),
+                edit.crop.h.to_bits(),
+            ],
+            exposure_bits: edit.exposure_ev.to_bits(),
+            black_bits: edit.black_point.to_bits(),
+            white_bits: edit.white_point.to_bits(),
+        }
+    }
+}
+
 /// Main `iv` desktop application state implementing `eframe::App`.
 pub struct IvApp {
     config: Config,
@@ -280,6 +319,9 @@ pub struct IvApp {
     scroll_sidebar_to_selected: bool,
     last_sidebar_visible_rows: usize,
     help_open: bool,
+    histogram_open: bool,
+    histogram_mode: HistogramMode,
+    cached_histogram: Option<(HistogramCacheKey, HistogramData)>,
     straighten_dragging: bool,
     last_edit_at: Option<Instant>,
     status_message: Option<(String, Instant)>,
@@ -427,6 +469,9 @@ impl IvApp {
             scroll_sidebar_to_selected: false,
             last_sidebar_visible_rows: 20,
             help_open: false,
+            histogram_open: false,
+            histogram_mode: HistogramMode::RgbLuma,
+            cached_histogram: None,
             straighten_dragging: false,
             last_edit_at: None,
             status_message: None,
@@ -477,6 +522,14 @@ impl IvApp {
 
     pub fn grid_view(&self) -> bool {
         self.grid_view
+    }
+
+    pub fn histogram_open(&self) -> bool {
+        self.histogram_open
+    }
+
+    pub fn histogram_mode(&self) -> HistogramMode {
+        self.histogram_mode
     }
 
     pub fn sidebar_open(&self) -> bool {
@@ -685,6 +738,18 @@ impl IvApp {
                     }
                 }
             }
+            Action::ToggleHistogram => {
+                self.histogram_open = !self.histogram_open;
+            }
+            Action::ToggleHistogramMode => {
+                self.histogram_mode = match self.histogram_mode {
+                    HistogramMode::RgbLuma => HistogramMode::LumaOnly,
+                    HistogramMode::LumaOnly => HistogramMode::RgbLuma,
+                };
+            }
+            Action::SetHistogramMode(mode) => {
+                self.histogram_mode = mode;
+            }
             Action::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
                 if self.sidebar_open {
@@ -763,6 +828,24 @@ impl IvApp {
                     ((edit.straighten_deg + delta) * 10.0).round().clamp(-150.0, 150.0) / 10.0;
                 let rot_a = rotated_aspect(dims, edit.rotate_90);
                 edit.crop = clamp_crop_to_rotated_bounds(edit.crop, rot_a, edit.straighten_deg);
+            }),
+            Action::AdjustBlackPoint(delta) => self.mutate_active_edit(|edit, _| {
+                let next = (i16::from(edit.black_level_u8()) + delta).clamp(0, 254) as u8;
+                edit.set_black_level_u8(next);
+            }),
+            Action::SetBlackPoint(val) => self.mutate_active_edit(|edit, _| {
+                edit.set_black_level_u8(val);
+            }),
+            Action::AdjustWhitePoint(delta) => self.mutate_active_edit(|edit, _| {
+                let next = (i16::from(edit.white_level_u8()) + delta).clamp(1, 255) as u8;
+                edit.set_white_level_u8(next);
+            }),
+            Action::SetWhitePoint(val) => self.mutate_active_edit(|edit, _| {
+                edit.set_white_level_u8(val);
+            }),
+            Action::AutoLevels => self.apply_auto_levels_to_active(),
+            Action::ResetLevels => self.mutate_active_edit(|edit, _| {
+                edit.reset_levels();
             }),
             Action::SetAspect(preset) => {
                 self.key_router.set_aspect(preset);
@@ -1188,6 +1271,55 @@ impl IvApp {
             return (img.width, img.height);
         }
         (3, 2)
+    }
+
+    fn active_decoded_or_thumb(&self, photo: &PhotoItem) -> Option<(Arc<DecodedImage>, bool)> {
+        let path = photo_display_path(photo)?;
+        if let Some(full) = self.decode_cache.get_full(&path) {
+            return Some((full, false));
+        }
+        self.decode_cache
+            .get_thumbnail(&path)
+            .map(|thumb| (thumb, true))
+    }
+
+    fn apply_auto_levels_to_active(&mut self) {
+        if self.execute_in_flight {
+            self.set_status("Execute in progress; wait for completion before editing");
+            return;
+        }
+        let Some(photo) = self.active_photo().cloned() else {
+            return;
+        };
+        if photo.jpeg_path.is_none() {
+            self.exit_edit_mode();
+            self.set_status("RAW-only photo: editing disabled (no JPEG)");
+            return;
+        }
+        let Some((img, _)) = self.active_decoded_or_thumb(&photo) else {
+            self.set_status("Wait for photo to decode before Auto Levels");
+            return;
+        };
+        let (b, w) = compute_auto_levels(&img, &photo.edit);
+        self.mutate_active_edit(|edit, _| {
+            edit.black_point = f32::from(b) / 255.0;
+            edit.white_point = f32::from(w) / 255.0;
+            edit.clamp_levels();
+        });
+    }
+
+    fn active_histogram(&mut self, display_edit: &EditParams) -> Option<HistogramData> {
+        let photo = self.active_photo()?.clone();
+        let (img, is_thumb) = self.active_decoded_or_thumb(&photo)?;
+        let key = HistogramCacheKey::new(&photo.key, self.decode_generation, is_thumb, display_edit);
+        if let Some((cached_key, cached_data)) = &self.cached_histogram
+            && cached_key == &key
+        {
+            return Some(cached_data.clone());
+        }
+        let computed = compute_histogram(&img, display_edit);
+        self.cached_histogram = Some((key, computed.clone()));
+        Some(computed)
     }
 
     fn mutate_active_edit(&mut self, mut f: impl FnMut(&mut EditParams, (u32, u32))) {
@@ -1678,12 +1810,21 @@ impl IvApp {
 
         // Route keyboard input cleanly before rendering panels so Mode::Command / Vi chords
         // never leak into focused buttons or sliders, unless a TextEdit has focus.
+        let can_peek_backslash = !ctx.text_edit_focused()
+            && self.key_router.mode() != Mode::Command
+            && !self.help_open
+            && self.config.ux.leader != "\\"
+            && self.config.ux.localleader != "\\";
+
         if !ctx.text_edit_focused() {
             let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
             let in_cmd = self.key_router.mode() == Mode::Command;
             let key_events = translate_egui_events(&events, mods);
             let had_keys = !key_events.is_empty();
             for kev in key_events {
+                if can_peek_backslash && kev.key == "\\" && !kev.ctrl && !kev.alt {
+                    continue;
+                }
                 self.handle_key_event(kev);
             }
             if in_cmd || had_keys {
@@ -1735,6 +1876,11 @@ impl IvApp {
             self.config_error = None;
         }
 
+        let peeking_original = can_peek_backslash
+            && !self.grid_view
+            && self.active_photo().is_some_and(|p| !p.edit.is_identity())
+            && ctx.input(|i| i.key_down(Key::Backslash));
+
         // 2. Bottom status bar / : command prompt
         let filtered = self.filtered_indices();
         let filtered_pos = self
@@ -1760,6 +1906,7 @@ impl IvApp {
             pending_exec,
             self.execute_in_flight,
             status_msg,
+            peeking_original,
         );
         match bar_action {
             StatusBarAction::None => {}
@@ -1805,6 +1952,19 @@ impl IvApp {
             }
         }
 
+        let active_histogram =
+            if !self.grid_view && (self.key_router.mode() == Mode::Edit || self.histogram_open) {
+                let hist_edit = if peeking_original {
+                    EditParams::default()
+                } else {
+                    self.active_photo()
+                        .map_or_else(EditParams::default, |p| p.edit)
+                };
+                self.active_histogram(&hist_edit)
+            } else {
+                None
+            };
+
         // 4. Collapsible right-hand Edit drawer
         if self.key_router.mode() == Mode::Edit
             && let Some(active) = self.active_photo()
@@ -1812,9 +1972,20 @@ impl IvApp {
         {
             let dims = self.active_upright_dims();
             let current_edit = active.edit;
-            let drawer = show_edit_drawer(ui, current_edit, dims);
+            let drawer = show_edit_drawer(
+                ui,
+                current_edit,
+                dims,
+                active_histogram.as_ref(),
+                self.histogram_mode,
+            );
             self.straighten_dragging = drawer.straighten_dragging;
-            if let Some(updated) = drawer.updated_edit {
+            if drawer.histogram_mode_toggled {
+                self.apply_action(Action::ToggleHistogramMode);
+            }
+            if drawer.auto_levels_requested {
+                self.apply_action(Action::AutoLevels);
+            } else if let Some(updated) = drawer.updated_edit {
                 self.set_active_edit_direct(updated);
             }
             if drawer.close_requested {
@@ -1949,8 +2120,14 @@ impl IvApp {
                 let photo_key = display_path
                     .as_ref()
                     .map_or_else(|| active.key.clone(), |p| p.to_string_lossy().into_owned());
-                let mut draft_edit = active.edit;
-                let edit_mode = self.key_router.mode() == Mode::Edit && active.jpeg_path.is_some();
+                let mut draft_edit = if peeking_original {
+                    EditParams::default()
+                } else {
+                    active.edit
+                };
+                let edit_mode = self.key_router.mode() == Mode::Edit
+                    && active.jpeg_path.is_some()
+                    && !peeking_original;
 
                 let changed = show_photo_viewport(
                     ui,
@@ -1964,7 +2141,7 @@ impl IvApp {
                     decode_pending_active,
                     decode_error.as_deref(),
                 );
-                if changed {
+                if changed && !peeking_original {
                     self.set_active_edit_direct(draft_edit);
                 }
             } else {
@@ -1982,6 +2159,9 @@ impl IvApp {
         });
 
         // 6. Execute progress / summary toast
+        let toast_visible = self.execute_in_flight
+            || self.last_execute_summary.is_some()
+            || self.last_execute_error.is_some();
         if show_execute_toast(
             &ctx,
             self.execute_in_flight,
@@ -1991,6 +2171,29 @@ impl IvApp {
         ) {
             self.last_execute_summary = None;
             self.last_execute_error = None;
+        }
+
+        // 6b. Floating Normal-mode histogram HUD ('H')
+        if self.histogram_open
+            && self.key_router.mode() != Mode::Edit
+            && !self.grid_view
+            && self.shoot.is_some()
+            && !self.help_open
+        {
+            match show_histogram_overlay(
+                &ctx,
+                active_histogram.as_ref(),
+                self.histogram_mode,
+                toast_visible,
+            ) {
+                HistogramOverlayAction::None => {}
+                HistogramOverlayAction::ToggleMode => {
+                    self.apply_action(Action::ToggleHistogramMode);
+                }
+                HistogramOverlayAction::Close => {
+                    self.histogram_open = false;
+                }
+            }
         }
 
         // 7. '?' Modal Cheatsheet
@@ -2322,6 +2525,7 @@ mod tests {
             aspect: AspectPreset::Free,
             aspect_portrait: false,
             exposure_ev: 0.0,
+            ..Default::default()
         });
         app.handle_key_event(KeyEvent {
             key: "R".to_string(),
@@ -3414,5 +3618,154 @@ enabled = true
             alt: false,
         });
         assert!((app.active_photo().unwrap().edit.exposure_ev - 0.4).abs() < 1e-4);
+    }
+
+    #[test]
+    fn histogram_levels_auto_levels_and_hold_backslash_peek_work_end_to_end() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+
+        let mut rgb = Vec::with_capacity(32 * 32 * 3);
+        for y in 0..32 {
+            for x in 0..32 {
+                let v = 40 + (((x + y) * 170) / 62) as u8;
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let mut jpg = Vec::new();
+        Encoder::new(&mut jpg, 95)
+            .encode(&rgb, 32, 32, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(shoot_dir.join("IMG_0.JPG"), &jpg).unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app
+            .active_photo()
+            .and_then(photo_display_path)
+            .and_then(|p| app.decode_cache.get_full(&p))
+            .is_none()
+        {
+            assert!(Instant::now() < deadline, "timed out waiting for JPEG decode");
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+            out.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 'H' toggles floating histogram overlay in Normal mode
+        assert!(!app.histogram_open());
+        app.handle_key_event(KeyEvent {
+            key: "H".to_string(),
+            ctrl: false,
+            shift: true,
+            alt: false,
+        });
+        assert!(app.histogram_open());
+        let mut out_hist = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.show_ui(ui),
+        );
+        out_hist.textures_delta.clear();
+
+        // Enter Edit mode and test b/B, w/W, H (mode switch), a (Auto Levels)
+        app.handle_key_event(KeyEvent {
+            key: "e".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.mode(), Mode::Edit);
+
+        app.handle_key_event(KeyEvent {
+            key: "b".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().edit.black_level_u8(), 2);
+        app.handle_key_event(KeyEvent {
+            key: "B".to_string(),
+            ctrl: false,
+            shift: true,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().edit.black_level_u8(), 0);
+
+        app.handle_key_event(KeyEvent {
+            key: "w".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().edit.white_level_u8(), 253);
+        app.handle_key_event(KeyEvent {
+            key: "W".to_string(),
+            ctrl: false,
+            shift: true,
+            alt: false,
+        });
+        assert_eq!(app.active_photo().unwrap().edit.white_level_u8(), 255);
+
+        assert_eq!(app.histogram_mode(), HistogramMode::RgbLuma);
+        app.handle_key_event(KeyEvent {
+            key: "H".to_string(),
+            ctrl: false,
+            shift: true,
+            alt: false,
+        });
+        assert_eq!(app.histogram_mode(), HistogramMode::LumaOnly);
+
+        app.handle_key_event(KeyEvent {
+            key: "a".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        let after_auto = app.active_photo().unwrap().edit;
+        assert!(
+            after_auto.black_level_u8() >= 30 && after_auto.white_level_u8() <= 220,
+            "expected auto levels to snap inward, got ({}, {})",
+            after_auto.black_level_u8(),
+            after_auto.white_level_u8()
+        );
+
+        // Hold '\' peeks original without modifying stored edit
+        let saved_edit = app.active_photo().unwrap().edit;
+        let mut out_peek = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 900.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: Key::Backslash,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.show_ui(ui),
+        );
+        out_peek.textures_delta.clear();
+        assert_eq!(app.active_photo().unwrap().edit, saved_edit);
     }
 }
