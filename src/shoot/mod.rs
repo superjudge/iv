@@ -1,6 +1,7 @@
+pub mod execute;
 pub mod manifest;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 
@@ -81,14 +82,14 @@ fn canonical_stem_key(stem: &str) -> String {
     stem.to_lowercase()
 }
 
-fn slot_dir(root: &Path, slot: FolderSlot) -> PathBuf {
+pub(crate) fn slot_dir(root: &Path, slot: FolderSlot) -> PathBuf {
     match slot.subdir_name() {
         Some(sub) => root.join(sub),
         None => root.to_path_buf(),
     }
 }
 
-fn path_folder_slot(root: &Path, file_path: &Path) -> Option<FolderSlot> {
+pub(crate) fn path_folder_slot(root: &Path, file_path: &Path) -> Option<FolderSlot> {
     let parent = file_path.parent()?;
     ALL_FOLDER_SLOTS
         .into_iter()
@@ -166,22 +167,44 @@ struct DiscoveredFile {
     path: PathBuf,
 }
 
-struct DiscoveredPhoto {
-    key: String,
-    stem: String,
-    jpeg_path: Option<PathBuf>,
-    raw_path: Option<PathBuf>,
-    physical_folder: FolderSlot,
+#[derive(Default)]
+struct DiscoveredCandidates {
+    jpegs: Vec<DiscoveredFile>,
+    raws: Vec<DiscoveredFile>,
 }
 
-fn scan_disk_photos(root: &Path) -> Result<BTreeMap<String, DiscoveredPhoto>, ShootError> {
+fn push_slot_candidate(
+    list: &mut Vec<DiscoveredFile>,
+    slot: FolderSlot,
+    stem: String,
+    path: PathBuf,
+) {
+    if !list.iter().any(|f| f.folder == slot) {
+        list.push(DiscoveredFile { folder: slot, stem, path });
+    }
+}
+
+fn pair_candidates(
+    jpeg: Option<DiscoveredFile>,
+    raw: Option<DiscoveredFile>,
+) -> Option<(String, FolderSlot, Option<PathBuf>, Option<PathBuf>)> {
+    // When JPEG and RAW reside in different folders (e.g., interrupted manual move),
+    // prefer the JPEG's folder so execute moves the stray RAW alongside its JPEG.
+    match (jpeg, raw) {
+        (Some(j), Some(r)) => Some((j.stem, j.folder, Some(j.path), Some(r.path))),
+        (Some(j), None) => Some((j.stem, j.folder, Some(j.path), None)),
+        (None, Some(r)) => Some((r.stem, r.folder, None, Some(r.path))),
+        (None, None) => None,
+    }
+}
+
+fn scan_disk_photos(root: &Path) -> Result<BTreeMap<String, DiscoveredCandidates>, ShootError> {
     let meta = std::fs::metadata(root)?;
     if !meta.is_dir() {
         return Err(ShootError::NotADirectory(root.to_path_buf()));
     }
 
-    let mut jpegs_by_key: BTreeMap<String, DiscoveredFile> = BTreeMap::new();
-    let mut raws_by_key: BTreeMap<String, DiscoveredFile> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, DiscoveredCandidates> = BTreeMap::new();
 
     for slot in ALL_FOLDER_SLOTS {
         let dir = slot_dir(root, slot);
@@ -216,58 +239,45 @@ fn scan_disk_photos(root: &Path) -> Result<BTreeMap<String, DiscoveredPhoto>, Sh
             let key = canonical_stem_key(&stem);
 
             if is_jpeg_ext(ext) {
-                jpegs_by_key.entry(key).or_insert(DiscoveredFile {
-                    folder: slot,
-                    stem,
-                    path,
-                });
+                let candidates = by_key.entry(key).or_default();
+                push_slot_candidate(&mut candidates.jpegs, slot, stem, path);
             } else if is_raw_ext(ext) {
-                raws_by_key.entry(key).or_insert(DiscoveredFile {
-                    folder: slot,
-                    stem,
-                    path,
-                });
+                let candidates = by_key.entry(key).or_default();
+                push_slot_candidate(&mut candidates.raws, slot, stem, path);
             }
         }
     }
 
-    let keys: BTreeSet<String> = jpegs_by_key
-        .keys()
-        .chain(raws_by_key.keys())
-        .cloned()
-        .collect();
+    Ok(by_key)
+}
 
-    let mut photos = BTreeMap::new();
-    for key in keys {
-        let jpeg = jpegs_by_key.remove(&key);
-        let raw = raws_by_key.remove(&key);
-
-        // When JPEG and RAW reside in different folders (e.g., interrupted manual move),
-        // prefer the JPEG's folder so execute moves the stray RAW alongside its JPEG.
-        let (stem, physical_folder, jpeg_path, raw_path) = match (jpeg, raw) {
-            (Some(j), Some(r)) => (j.stem, j.folder, Some(j.path), Some(r.path)),
-            (Some(j), None) => (j.stem, j.folder, Some(j.path), None),
-            (None, Some(r)) => (r.stem, r.folder, None, Some(r.path)),
-            (None, None) => continue,
-        };
-
-        photos.insert(
-            key.clone(),
-            DiscoveredPhoto {
-                key,
-                stem,
-                jpeg_path,
-                raw_path,
-                physical_folder,
-            },
-        );
+fn pick_candidate(
+    mut files: Vec<DiscoveredFile>,
+    preferred: Option<FolderSlot>,
+    avoid: Option<FolderSlot>,
+) -> Option<DiscoveredFile> {
+    if files.is_empty() {
+        return None;
     }
-
-    Ok(photos)
+    if let Some(slot) = preferred
+        && let Some(pos) = files.iter().position(|f| f.folder == slot)
+    {
+        return Some(files.swap_remove(pos));
+    }
+    if let Some(avoid_slot) = avoid
+        && let Some(pos) = files
+            .iter()
+            .position(|f| f.folder == FolderSlot::Root && f.folder != avoid_slot)
+            .or_else(|| files.iter().position(|f| f.folder != avoid_slot))
+    {
+        return Some(files.swap_remove(pos));
+    }
+    files.into_iter().next()
 }
 
 struct TrackedPhoto {
     had_jpeg: bool,
+    current_folder: Option<FolderSlot>,
     mark: Mark,
     last_executed_folder: Option<FolderSlot>,
     mark_dirty: bool,
@@ -291,6 +301,7 @@ fn tracked_from_manifest(manifest: Manifest) -> BTreeMap<String, TrackedPhoto> {
                 key,
                 TrackedPhoto {
                     had_jpeg: false,
+                    current_folder: None,
                     mark: rec.mark,
                     last_executed_folder: rec.last_executed_folder,
                     mark_dirty: rec.mark_dirty,
@@ -313,6 +324,7 @@ fn tracked_from_shoot_photos(photos: Vec<PhotoItem>) -> BTreeMap<String, Tracked
             item.key,
             TrackedPhoto {
                 had_jpeg: item.jpeg_path.is_some(),
+                current_folder: Some(item.physical_folder),
                 mark: item.mark,
                 last_executed_folder: item.last_executed_folder,
                 mark_dirty: item.mark_dirty,
@@ -341,32 +353,46 @@ fn compare_photos(a: &PhotoItem, b: &PhotoItem) -> std::cmp::Ordering {
 
 fn reconcile_tracked(
     mut tracked: BTreeMap<String, TrackedPhoto>,
-    discovered: BTreeMap<String, DiscoveredPhoto>,
+    discovered: BTreeMap<String, DiscoveredCandidates>,
     stale_exports_to_clean: &mut Vec<(String, String)>,
 ) -> Vec<PhotoItem> {
     let mut photos = Vec::with_capacity(discovered.len());
 
-    for (key, d) in discovered {
+    for (key, candidates) in discovered {
         let item = if let Some(mut rec) = tracked.remove(&key) {
-            if !rec.mark_dirty && rec.last_executed_folder != Some(d.physical_folder) {
-                rec.mark = d.physical_folder.default_mark();
-                rec.last_executed_folder = Some(d.physical_folder);
+            let preferred = rec.current_folder.or(rec.last_executed_folder);
+            let avoid = if preferred.is_none() && rec.mark_dirty {
+                Some(rec.mark.target_folder())
+            } else {
+                None
+            };
+            let jpeg = pick_candidate(candidates.jpegs, preferred, avoid);
+            let raw = pick_candidate(candidates.raws, preferred, avoid);
+
+            let Some((stem, physical_folder, jpeg_path, raw_path)) = pair_candidates(jpeg, raw)
+            else {
+                continue;
+            };
+
+            if !rec.mark_dirty && rec.last_executed_folder != Some(physical_folder) {
+                rec.mark = physical_folder.default_mark();
+                rec.last_executed_folder = Some(physical_folder);
             }
 
             let need_exif = !rec.exif_checked
-                || (!rec.had_jpeg && d.jpeg_path.is_some() && rec.capture_time.is_none());
-            if need_exif && let Some(exif_path) = d.jpeg_path.as_deref().or(d.raw_path.as_deref()) {
+                || (!rec.had_jpeg && jpeg_path.is_some() && rec.capture_time.is_none());
+            if need_exif && let Some(exif_path) = jpeg_path.as_deref().or(raw_path.as_deref()) {
                 let header = read_exif_header(exif_path);
                 rec.capture_time = header.capture_time;
                 rec.exif = header.summary;
             }
 
             PhotoItem {
-                key: d.key,
-                stem: d.stem,
-                jpeg_path: d.jpeg_path,
-                raw_path: d.raw_path,
-                physical_folder: d.physical_folder,
+                key,
+                stem,
+                jpeg_path,
+                raw_path,
+                physical_folder,
                 mark: rec.mark,
                 last_executed_folder: rec.last_executed_folder,
                 mark_dirty: rec.mark_dirty,
@@ -376,21 +402,27 @@ fn reconcile_tracked(
                 exports: rec.exports,
             }
         } else {
-            let header = d
-                .jpeg_path
+            let jpeg = candidates.jpegs.into_iter().next();
+            let raw = candidates.raws.into_iter().next();
+            let Some((stem, physical_folder, jpeg_path, raw_path)) = pair_candidates(jpeg, raw)
+            else {
+                continue;
+            };
+
+            let header = jpeg_path
                 .as_deref()
-                .or(d.raw_path.as_deref())
+                .or(raw_path.as_deref())
                 .map(read_exif_header)
                 .unwrap_or_default();
 
             PhotoItem {
-                key: d.key,
-                stem: d.stem,
-                jpeg_path: d.jpeg_path,
-                raw_path: d.raw_path,
-                physical_folder: d.physical_folder,
-                mark: d.physical_folder.default_mark(),
-                last_executed_folder: Some(d.physical_folder),
+                key,
+                stem,
+                jpeg_path,
+                raw_path,
+                physical_folder,
+                mark: physical_folder.default_mark(),
+                last_executed_folder: Some(physical_folder),
                 mark_dirty: false,
                 capture_time: header.capture_time,
                 exif: header.summary,
