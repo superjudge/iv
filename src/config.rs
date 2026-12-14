@@ -41,7 +41,20 @@ pub enum ExportFormat {
     Webp,
 }
 
-/// Export preset defining resize bounds, output format, quality, and EXIF policy.
+/// Default target aspect ratio for the starter framed Instagram preset.
+pub const DEFAULT_CANVAS_ASPECT: &str = "1:1";
+/// Default canvas/border background color (Gallery Neutral).
+pub const DEFAULT_CANVAS_BACKGROUND: &str = "#F3F3F3";
+/// Default canvas/border RGB color bytes (Gallery Neutral).
+pub const DEFAULT_CANVAS_BACKGROUND_RGB: [u8; 3] = [0xF3, 0xF3, 0xF3];
+/// Maximum allowed minimum-border percentage on each side of the canvas short edge.
+pub const MAX_BORDER_PCT: u8 = 45;
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// Export preset defining resize bounds, output format, quality, framing, and EXIF policy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExportPreset {
     pub name: String,
@@ -55,6 +68,87 @@ pub struct ExportPreset {
     pub strip_gps: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_aspect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub border_pct: u8,
+}
+
+/// Parses a `"W:H"` canvas aspect ratio string into non-zero positive integer parts.
+pub fn parse_canvas_aspect(spec: &str) -> Result<(u32, u32), String> {
+    let trimmed = spec.trim();
+    let mut parts = trimmed.split(':');
+    let (Some(w_raw), Some(h_raw), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!(
+            "invalid canvas_aspect {spec:?}: expected \"W:H\" (e.g. \"1:1\" or \"4:5\")"
+        ));
+    };
+    let w = w_raw.trim().parse::<u32>().map_err(|_| {
+        format!("invalid canvas_aspect {spec:?}: width {w_raw:?} is not a positive integer")
+    })?;
+    let h = h_raw.trim().parse::<u32>().map_err(|_| {
+        format!("invalid canvas_aspect {spec:?}: height {h_raw:?} is not a positive integer")
+    })?;
+    if w == 0 || h == 0 {
+        return Err(format!(
+            "invalid canvas_aspect {spec:?}: width and height must be greater than zero"
+        ));
+    }
+    Ok((w, h))
+}
+
+/// Parses a `#RRGGBB` or `#RGB` hex color string into RGB bytes.
+pub fn parse_hex_rgb(spec: &str) -> Result<[u8; 3], String> {
+    let trimmed = spec.trim();
+    let Some(hex) = trimmed.strip_prefix('#') else {
+        return Err(format!(
+            "invalid background {spec:?}: expected hex RGB like \"#F3F3F3\""
+        ));
+    };
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16)
+                .map_err(|_| format!("invalid background {spec:?}: non-hex digits"))?;
+            let g = u8::from_str_radix(&hex[2..4], 16)
+                .map_err(|_| format!("invalid background {spec:?}: non-hex digits"))?;
+            let b = u8::from_str_radix(&hex[4..6], 16)
+                .map_err(|_| format!("invalid background {spec:?}: non-hex digits"))?;
+            Ok([r, g, b])
+        }
+        3 => {
+            let mut rgb = [0u8; 3];
+            for (i, byte) in hex.as_bytes().iter().enumerate() {
+                let digit = (*byte as char)
+                    .to_digit(16)
+                    .ok_or_else(|| format!("invalid background {spec:?}: non-hex digits"))?
+                    as u8;
+                rgb[i] = digit * 17;
+            }
+            Ok(rgb)
+        }
+        _ => Err(format!(
+            "invalid background {spec:?}: expected #RRGGBB or #RGB hex color"
+        )),
+    }
+}
+
+/// Validates optional canvas framing fields (`canvas_aspect`, `background`, `border_pct`) on `preset`.
+pub fn validate_preset_canvas(preset: &ExportPreset) -> Result<(), String> {
+    if let Some(ref aspect) = preset.canvas_aspect {
+        parse_canvas_aspect(aspect)?;
+    }
+    if let Some(ref bg) = preset.background {
+        parse_hex_rgb(bg)?;
+    }
+    if preset.border_pct > MAX_BORDER_PCT {
+        return Err(format!(
+            "invalid border_pct {}: maximum is {MAX_BORDER_PCT}",
+            preset.border_pct
+        ));
+    }
+    Ok(())
 }
 
 /// Interaction and Vi-modal keybinding preferences.
@@ -106,6 +200,9 @@ fn default_presets() -> Vec<ExportPreset> {
             keep_exif: true,
             strip_gps: true,
             enabled: true,
+            canvas_aspect: None,
+            background: None,
+            border_pct: 0,
         },
         ExportPreset {
             name: "web".to_string(),
@@ -115,6 +212,21 @@ fn default_presets() -> Vec<ExportPreset> {
             keep_exif: true,
             strip_gps: true,
             enabled: true,
+            canvas_aspect: None,
+            background: None,
+            border_pct: 0,
+        },
+        ExportPreset {
+            name: "instagram".to_string(),
+            format: ExportFormat::Jpeg,
+            max_long_edge: 2048,
+            quality: 88,
+            keep_exif: true,
+            strip_gps: true,
+            enabled: true,
+            canvas_aspect: Some(DEFAULT_CANVAS_ASPECT.to_string()),
+            background: Some(DEFAULT_CANVAS_BACKGROUND.to_string()),
+            border_pct: 4,
         },
     ]
 }
@@ -130,7 +242,7 @@ pub fn default_config_path() -> PathBuf {
 
 /// Returns a clean, commented starter `config.toml` matching `Config::default()`.
 pub fn starter_config_toml() -> String {
-    r#"# iv configuration file
+    r##"# iv configuration file
 
 # Named library roots (e.g. external USB drives or yearly photo folders).
 # Missing/unmounted roots appear dimmed as [offline] using cached shoot counts.
@@ -178,7 +290,26 @@ quality = 90
 keep_exif = true
 strip_gps = true
 enabled = true
-"#
+
+[[presets]]
+name = "instagram"
+format = "jpeg"
+max_long_edge = 2048
+quality = 88
+# Target canvas aspect ratio ("1:1", "4:5", "3:4", or any "W:H"). Omit for unpadded exports.
+canvas_aspect = "1:1"
+# Minimum outer border (% of canvas short edge, 0..=45). Set 0 for edge-to-edge bars only.
+border_pct = 4
+# Canvas/border background color (hex RGB):
+background = "#F3F3F3"   # Gallery Neutral — pure achromatic off-white
+# background = "#F5F0E6" # Warm Linen — warm off-white
+# background = "#F4F3F0" # Alabaster — subtle matte archival warmth
+# background = "#EAEAE8" # Gallery Gray — slightly deeper neutral light gray so highlights pop
+# background = "#181818" # Charcoal — neutral dark charcoal
+keep_exif = true
+strip_gps = true
+enabled = true
+"##
     .to_string()
 }
 
@@ -260,7 +391,24 @@ pub fn load_or_init_config(path: &Path) -> (Config, Option<String>) {
     };
 
     match toml::from_str::<Config>(&raw) {
-        Ok(cfg) => (cfg, None),
+        Ok(cfg) => {
+            let mut errors = Vec::new();
+            for preset in &cfg.presets {
+                if let Err(msg) = validate_preset_canvas(preset) {
+                    errors.push(format!("preset {:?}: {msg}", preset.name));
+                }
+            }
+            let warning = if errors.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "Invalid preset settings in {}: {}",
+                    path.display(),
+                    errors.join("; ")
+                ))
+            };
+            (cfg, warning)
+        }
         Err(err) => (
             Config::default(),
             Some(format!("Failed to parse config {}: {err}", path.display())),
@@ -282,7 +430,7 @@ mod tests {
         assert_eq!(cfg.ux.auto_advance_on_mark, true);
         assert_eq!(cfg.ux.leader, " ");
         assert_eq!(cfg.ux.localleader, ",");
-        assert_eq!(cfg.presets.len(), 2);
+        assert_eq!(cfg.presets.len(), 3);
         assert_eq!(cfg.presets[0].name, "social");
         assert_eq!(cfg.presets[0].max_long_edge, 2048);
         assert_eq!(cfg.presets[0].quality, 88);
@@ -290,6 +438,13 @@ mod tests {
         assert_eq!(cfg.presets[1].name, "web");
         assert_eq!(cfg.presets[1].max_long_edge, 2560);
         assert_eq!(cfg.presets[1].quality, 90);
+        assert_eq!(cfg.presets[2].name, "instagram");
+        assert_eq!(cfg.presets[2].max_long_edge, 2048);
+        assert_eq!(cfg.presets[2].quality, 88);
+        assert_eq!(cfg.presets[2].canvas_aspect.as_deref(), Some("1:1"));
+        assert_eq!(cfg.presets[2].background.as_deref(), Some("#F3F3F3"));
+        assert_eq!(cfg.presets[2].border_pct, 4);
+        assert!(cfg.presets[2].enabled);
     }
 
     #[test]
@@ -301,7 +456,7 @@ mod tests {
         let (cfg, err) = load_or_init_config(&path);
         assert!(err.is_some());
         assert_eq!(cfg.ux.leader, " ");
-        assert_eq!(cfg.presets.len(), 2);
+        assert_eq!(cfg.presets.len(), 3);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     }
 
@@ -321,7 +476,89 @@ mod tests {
         assert_eq!(cfg.ux.leader, ",");
         assert_eq!(cfg.ux.localleader, ",");
         assert!(cfg.ux.auto_advance_on_mark);
-        assert_eq!(cfg.presets.len(), 2);
+        assert_eq!(cfg.presets.len(), 3);
+    }
+
+    #[test]
+    fn parses_canvas_aspect_and_hex_rgb() {
+        assert_eq!(parse_canvas_aspect("1:1"), Ok((1, 1)));
+        assert_eq!(parse_canvas_aspect(" 4 : 5 "), Ok((4, 5)));
+        assert!(parse_canvas_aspect("0:5").is_err());
+        assert!(parse_canvas_aspect("4:0").is_err());
+        assert!(parse_canvas_aspect("4x5").is_err());
+        assert!(parse_canvas_aspect("4:5:6").is_err());
+
+        assert_eq!(parse_hex_rgb("#F3F3F3"), Ok([0xF3, 0xF3, 0xF3]));
+        assert_eq!(parse_hex_rgb(" #181818 "), Ok([0x18, 0x18, 0x18]));
+        assert_eq!(parse_hex_rgb("#abc"), Ok([0xAA, 0xBB, 0xCC]));
+        assert!(parse_hex_rgb("F3F3F3").is_err());
+        assert!(parse_hex_rgb("#12345").is_err());
+        assert!(parse_hex_rgb("#GGGGGG").is_err());
+    }
+
+    #[test]
+    fn invalid_preset_canvas_settings_return_warning_while_keeping_parsed_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r##"
+[ux]
+leader = ";"
+
+[[presets]]
+name = "broken-aspect"
+max_long_edge = 1080
+quality = 85
+canvas_aspect = "0:4"
+
+[[presets]]
+name = "broken-bg"
+max_long_edge = 1080
+quality = 85
+background = "not-hex"
+
+[[presets]]
+name = "broken-border"
+max_long_edge = 1080
+quality = 85
+border_pct = 50
+"##,
+        )
+        .unwrap();
+
+        let (cfg, err) = load_or_init_config(&path);
+        let msg = err.expect("expected validation warning");
+        assert!(msg.contains("broken-aspect"));
+        assert!(msg.contains("broken-bg"));
+        assert!(msg.contains("broken-border"));
+        assert_eq!(cfg.ux.leader, ";");
+        assert_eq!(cfg.presets.len(), 3);
+    }
+
+    #[test]
+    fn legacy_preset_without_canvas_fields_deserializes_and_serializes_unchanged() {
+        let legacy_toml = r#"
+[[presets]]
+name = "social"
+format = "jpeg"
+max_long_edge = 2048
+quality = 88
+keep_exif = true
+strip_gps = true
+enabled = true
+"#;
+        let cfg: Config = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(cfg.presets.len(), 1);
+        let preset = &cfg.presets[0];
+        assert_eq!(preset.canvas_aspect, None);
+        assert_eq!(preset.background, None);
+        assert_eq!(preset.border_pct, 0);
+
+        let json = serde_json::to_string(preset).unwrap();
+        assert!(!json.contains("canvas_aspect"));
+        assert!(!json.contains("background"));
+        assert!(!json.contains("border_pct"));
     }
 
     #[test]

@@ -811,6 +811,9 @@ mod tests {
                 keep_exif: true,
                 strip_gps: true,
                 enabled: true,
+                canvas_aspect: None,
+                background: None,
+                border_pct: 0,
             },
             ExportPreset {
                 name: "web".to_string(),
@@ -820,6 +823,9 @@ mod tests {
                 keep_exif: true,
                 strip_gps: true,
                 enabled: false,
+                canvas_aspect: None,
+                background: None,
+                border_pct: 0,
             },
         ]
     }

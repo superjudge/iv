@@ -25,6 +25,7 @@ Instead, `iv` separates **fast non-destructive triage** from **filesystem change
   exported/
     social/           # e.g. 2048px JPEG Q88
     web/              # e.g. 2560px JPEG Q90
+    instagram/        # e.g. 2048px 1:1 framed JPEG Q88 (#F3F3F3 border)
 ```
 
 ---
@@ -150,7 +151,7 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 On first launch, `iv` creates a commented starter configuration file at `~/.config/iv/config.toml` (platform XDG/AppData config path):
 
 - **`[[library_roots]]`:** Named root folders or external drive mount points scanned in library mode.
-- **`[[presets]]`:** Export presets specifying `name`, `format` (`jpeg` or `webp`), `max_long_edge`, `quality`, `keep_exif`, `strip_gps`, and `enabled`.
+- **`[[presets]]`:** Export presets specifying `name`, `format` (`jpeg` or `webp`), `max_long_edge`, `quality`, `keep_exif`, `strip_gps`, `enabled`, plus optional canvas framing (`canvas_aspect` such as `"1:1"` or `"4:5"`, `background` hex RGB such as `"#F3F3F3"`, and `border_pct` `0..=45`).
 - **`[ux]`:** `auto_advance_on_mark`, `leader`, `localleader`, `[ux.keymap]` (Normal mode overrides), and `[ux.crop_keymap]` (Crop mode overrides; legacy `edit_keymap` accepted). Mapping any key to `"nop"` or `""` unbinds it.
 
 Reload configuration changes live at any time with `:reload` or `<leader>r`.

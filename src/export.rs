@@ -14,7 +14,10 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::config::{ExportFormat, ExportPreset};
+use crate::config::{
+    DEFAULT_CANVAS_BACKGROUND_RGB, ExportFormat, ExportPreset, MAX_BORDER_PCT, parse_canvas_aspect,
+    parse_hex_rgb,
+};
 use crate::decode::{DecodedImage, ExifHeader, decode_photo_file, read_exif_header};
 use crate::model::{EditParams, NormalizedTransform, apply_tone_srgb};
 
@@ -43,6 +46,9 @@ pub enum ExportError {
 
     #[error("EXIF serialization error: {0}")]
     ExifWrite(String),
+
+    #[error("invalid export preset config: {0}")]
+    InvalidConfig(String),
 }
 
 /// Returns the canonical output filename for `(stem, format)`.
@@ -150,8 +156,8 @@ fn f32_to_u8(v: f32) -> u8 {
     (v * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-/// Applies `NormalizedTransform`, linear-sRGB exposure, and Lanczos3 downscaling without upscaling.
-pub fn render_to_rgba(src: &DecodedImage, edit: &EditParams, max_long_edge: u32) -> DecodedImage {
+/// Applies `NormalizedTransform` and linear-sRGB exposure/levels without scaling.
+fn render_transformed_rgba(src: &DecodedImage, edit: &EditParams) -> DecodedImage {
     let expected_len = src.width as usize * src.height as usize * 4;
     if src.width == 0 || src.height == 0 || src.rgba.len() < expected_len {
         return DecodedImage {
@@ -219,40 +225,205 @@ pub fn render_to_rgba(src: &DecodedImage, edit: &EditParams, max_long_edge: u32)
         buf
     };
 
-    let long_edge = crop_w.max(crop_h);
-    if max_long_edge > 0 && long_edge > max_long_edge {
-        let (dst_w, dst_h) = if crop_w >= crop_h {
-            let h = ((f64::from(crop_h) * f64::from(max_long_edge)) / f64::from(crop_w))
-                .round()
-                .max(1.0) as u32;
-            (max_long_edge, h)
-        } else {
-            let w = ((f64::from(crop_w) * f64::from(max_long_edge)) / f64::from(crop_h))
-                .round()
-                .max(1.0) as u32;
-            (w, max_long_edge)
-        };
-
-        if let Ok(src_view) = ImageRef::new(crop_w, crop_h, &transformed, PixelType::U8x4) {
-            let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
-            let mut resizer = Resizer::new();
-            let options =
-                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-            if resizer.resize(&src_view, &mut dst_view, &options).is_ok() {
-                return DecodedImage {
-                    width: dst_w,
-                    height: dst_h,
-                    rgba: dst_view.into_vec(),
-                };
-            }
-        }
-    }
-
     DecodedImage {
         width: crop_w,
         height: crop_h,
         rgba: transformed,
     }
+}
+
+fn resize_rgba_lanczos(img: &DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
+    if img.width == dst_w && img.height == dst_h {
+        return DecodedImage {
+            width: img.width,
+            height: img.height,
+            rgba: img.rgba.clone(),
+        };
+    }
+    if let Ok(src_view) = ImageRef::new(img.width, img.height, &img.rgba, PixelType::U8x4) {
+        let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
+        let mut resizer = Resizer::new();
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+        if resizer.resize(&src_view, &mut dst_view, &options).is_ok() {
+            return DecodedImage {
+                width: dst_w,
+                height: dst_h,
+                rgba: dst_view.into_vec(),
+            };
+        }
+    }
+    DecodedImage {
+        width: img.width,
+        height: img.height,
+        rgba: img.rgba.clone(),
+    }
+}
+
+fn scaled_dimensions_for_long_edge(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
+    let long_edge = w.max(h);
+    if max_long_edge > 0 && long_edge > max_long_edge {
+        if w >= h {
+            let dst_h = ((f64::from(h) * f64::from(max_long_edge)) / f64::from(w))
+                .round()
+                .max(1.0) as u32;
+            (max_long_edge, dst_h)
+        } else {
+            let dst_w = ((f64::from(w) * f64::from(max_long_edge)) / f64::from(h))
+                .round()
+                .max(1.0) as u32;
+            (dst_w, max_long_edge)
+        }
+    } else {
+        (w, h)
+    }
+}
+
+/// Applies `NormalizedTransform`, linear-sRGB exposure, and Lanczos3 downscaling without upscaling.
+pub fn render_to_rgba(src: &DecodedImage, edit: &EditParams, max_long_edge: u32) -> DecodedImage {
+    let transformed = render_transformed_rgba(src, edit);
+    if transformed.width == 0 || transformed.height == 0 {
+        return transformed;
+    }
+    let (dst_w, dst_h) =
+        scaled_dimensions_for_long_edge(transformed.width, transformed.height, max_long_edge);
+    resize_rgba_lanczos(&transformed, dst_w, dst_h)
+}
+
+fn canvas_dimensions_for_aspect(aw: u32, ah: u32, long_edge: u32) -> (u32, u32) {
+    if aw >= ah {
+        let h = ((f64::from(long_edge) * f64::from(ah)) / f64::from(aw))
+            .round()
+            .max(1.0) as u32;
+        (long_edge, h)
+    } else {
+        let w = ((f64::from(long_edge) * f64::from(aw)) / f64::from(ah))
+            .round()
+            .max(1.0) as u32;
+        (w, long_edge)
+    }
+}
+
+fn compute_canvas_margin(canvas_w: u32, canvas_h: u32, border_pct: u8) -> u32 {
+    if border_pct == 0 {
+        return 0;
+    }
+    let short_edge = canvas_w.min(canvas_h);
+    let raw_margin = ((f64::from(short_edge) * f64::from(border_pct)) / 100.0).round() as u32;
+    raw_margin
+        .min(canvas_w.saturating_sub(1) / 2)
+        .min(canvas_h.saturating_sub(1) / 2)
+}
+
+/// Renders `src` with `edit` and optional canvas framing/padding configured on `preset`.
+pub fn render_for_preset(
+    src: &DecodedImage,
+    edit: &EditParams,
+    preset: &ExportPreset,
+) -> Result<DecodedImage, ExportError> {
+    let canvas_aspect = preset
+        .canvas_aspect
+        .as_deref()
+        .map(parse_canvas_aspect)
+        .transpose()
+        .map_err(ExportError::InvalidConfig)?;
+    let bg_rgb = match preset.background.as_deref() {
+        Some(spec) => parse_hex_rgb(spec).map_err(ExportError::InvalidConfig)?,
+        None => DEFAULT_CANVAS_BACKGROUND_RGB,
+    };
+    if preset.border_pct > MAX_BORDER_PCT {
+        return Err(ExportError::InvalidConfig(format!(
+            "invalid border_pct {}: maximum is {MAX_BORDER_PCT}",
+            preset.border_pct
+        )));
+    }
+
+    if canvas_aspect.is_none() && preset.border_pct == 0 {
+        return Ok(render_to_rgba(src, edit, preset.max_long_edge));
+    }
+
+    let cropped = render_transformed_rgba(src, edit);
+    if cropped.width == 0 || cropped.height == 0 {
+        return Err(ExportError::InvalidDimensions(format!(
+            "{}x{}",
+            cropped.width, cropped.height
+        )));
+    }
+
+    let (canvas_w, canvas_h) = match canvas_aspect {
+        Some((aw, ah)) => {
+            let target_long = if preset.max_long_edge > 0 {
+                preset.max_long_edge
+            } else {
+                let aw_f = f64::from(aw);
+                let ah_f = f64::from(ah);
+                let (w_scale, h_scale) = if aw >= ah {
+                    (1.0, ah_f / aw_f)
+                } else {
+                    (aw_f / ah_f, 1.0)
+                };
+                let short_scale = w_scale.min(h_scale);
+                let r = f64::from(preset.border_pct) / 100.0;
+                let inner_w_factor = w_scale - 2.0 * r * short_scale;
+                let inner_h_factor = h_scale - 2.0 * r * short_scale;
+                let mut candidate = (f64::from(cropped.width) / inner_w_factor)
+                    .max(f64::from(cropped.height) / inner_h_factor)
+                    .ceil()
+                    .max(1.0) as u32;
+                loop {
+                    let (cw, ch) = canvas_dimensions_for_aspect(aw, ah, candidate);
+                    let m = compute_canvas_margin(cw, ch, preset.border_pct);
+                    if cw - 2 * m >= cropped.width && ch - 2 * m >= cropped.height {
+                        break candidate;
+                    }
+                    candidate = candidate.saturating_add(1);
+                }
+            };
+            canvas_dimensions_for_aspect(aw, ah, target_long)
+        }
+        None => {
+            scaled_dimensions_for_long_edge(cropped.width, cropped.height, preset.max_long_edge)
+        }
+    };
+
+    let margin = compute_canvas_margin(canvas_w, canvas_h, preset.border_pct);
+    let inner_w = canvas_w - 2 * margin;
+    let inner_h = canvas_h - 2 * margin;
+
+    let scale = (f64::from(inner_w) / f64::from(cropped.width))
+        .min(f64::from(inner_h) / f64::from(cropped.height));
+    let dst_w = (f64::from(cropped.width) * scale)
+        .round()
+        .clamp(1.0, f64::from(inner_w)) as u32;
+    let dst_h = (f64::from(cropped.height) * scale)
+        .round()
+        .clamp(1.0, f64::from(inner_h)) as u32;
+
+    let fitted = resize_rgba_lanczos(&cropped, dst_w, dst_h);
+
+    let mut rgba = vec![0u8; canvas_w as usize * canvas_h as usize * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = bg_rgb[0];
+        px[1] = bg_rgb[1];
+        px[2] = bg_rgb[2];
+        px[3] = 255;
+    }
+
+    let offset_x = ((canvas_w - fitted.width) / 2) as usize;
+    let offset_y = ((canvas_h - fitted.height) / 2) as usize;
+    let canvas_stride = canvas_w as usize * 4;
+    let row_bytes = fitted.width as usize * 4;
+    for y in 0..fitted.height as usize {
+        let dst_start = (offset_y + y) * canvas_stride + offset_x * 4;
+        let src_start = y * row_bytes;
+        rgba[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&fitted.rgba[src_start..src_start + row_bytes]);
+    }
+
+    Ok(DecodedImage {
+        width: canvas_w,
+        height: canvas_h,
+        rgba,
+    })
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
@@ -430,7 +601,7 @@ pub fn export_photo_atomic(
 ) -> Result<String, ExportError> {
     let decoded = decode_photo_file(src_jpeg)?;
     let exif_header = preset.keep_exif.then(|| read_exif_header(src_jpeg));
-    let rendered = render_to_rgba(&decoded, edit, preset.max_long_edge);
+    let rendered = render_for_preset(&decoded, edit, preset)?;
     if rendered.width == 0 || rendered.height == 0 {
         return Err(ExportError::InvalidDimensions(format!(
             "{}x{}",
@@ -652,6 +823,9 @@ mod tests {
             keep_exif: true,
             strip_gps: true,
             enabled: true,
+            canvas_aspect: None,
+            background: None,
+            border_pct: 0,
         };
 
         let filename =
@@ -720,6 +894,9 @@ mod tests {
             keep_exif: true,
             strip_gps: true,
             enabled: true,
+            canvas_aspect: None,
+            background: None,
+            border_pct: 0,
         };
         let webp_preset = ExportPreset {
             name: "webp".to_string(),
@@ -729,6 +906,9 @@ mod tests {
             keep_exif: true,
             strip_gps: true,
             enabled: true,
+            canvas_aspect: None,
+            background: None,
+            border_pct: 0,
         };
 
         let jpg_name = export_photo_atomic(
@@ -915,6 +1095,9 @@ mod tests {
             keep_exif: true,
             strip_gps: true,
             enabled: true,
+            canvas_aspect: None,
+            background: None,
+            border_pct: 0,
         };
         let edit1 = EditParams::default();
         let fp1 = compute_export_fingerprint(&path, &edit1, &preset).unwrap();
@@ -944,6 +1127,27 @@ mod tests {
         assert_ne!(
             fp1,
             compute_export_fingerprint(&path, &edit1, &preset2).unwrap()
+        );
+
+        let mut preset_aspect = preset.clone();
+        preset_aspect.canvas_aspect = Some("1:1".to_string());
+        assert_ne!(
+            fp1,
+            compute_export_fingerprint(&path, &edit1, &preset_aspect).unwrap()
+        );
+
+        let mut preset_bg = preset_aspect.clone();
+        preset_bg.background = Some("#181818".to_string());
+        assert_ne!(
+            compute_export_fingerprint(&path, &edit1, &preset_aspect).unwrap(),
+            compute_export_fingerprint(&path, &edit1, &preset_bg).unwrap()
+        );
+
+        let mut preset_border = preset_bg.clone();
+        preset_border.border_pct = 4;
+        assert_ne!(
+            compute_export_fingerprint(&path, &edit1, &preset_bg).unwrap(),
+            compute_export_fingerprint(&path, &edit1, &preset_border).unwrap()
         );
 
         std::fs::write(&path, b"payload-v2-longer").unwrap();
@@ -983,6 +1187,9 @@ mod tests {
                 keep_exif: false,
                 strip_gps: true,
                 enabled: true,
+                canvas_aspect: None,
+                background: None,
+                border_pct: 0,
             };
             let out_name = export_photo_atomic(
                 &src_path,
@@ -999,5 +1206,203 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    fn solid_rgba(width: u32, height: u32, rgb: [u8; 3]) -> DecodedImage {
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[0] = rgb[0];
+            px[1] = rgb[1];
+            px[2] = rgb[2];
+            px[3] = 255;
+        }
+        DecodedImage {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    fn pixel_at(img: &DecodedImage, x: u32, y: u32) -> [u8; 4] {
+        let idx = (y as usize * img.width as usize + x as usize) * 4;
+        [
+            img.rgba[idx],
+            img.rgba[idx + 1],
+            img.rgba[idx + 2],
+            img.rgba[idx + 3],
+        ]
+    }
+
+    fn framed_preset(
+        aspect: Option<&str>,
+        bg: Option<&str>,
+        border_pct: u8,
+        max_long_edge: u32,
+    ) -> ExportPreset {
+        ExportPreset {
+            name: "instagram".to_string(),
+            format: ExportFormat::Jpeg,
+            max_long_edge,
+            quality: 88,
+            keep_exif: true,
+            strip_gps: true,
+            enabled: true,
+            canvas_aspect: aspect.map(str::to_string),
+            background: bg.map(str::to_string),
+            border_pct,
+        }
+    }
+
+    #[test]
+    fn render_for_preset_fits_landscape_3x2_into_1x1_without_margin() {
+        let src = solid_rgba(120, 80, [20, 120, 200]);
+        let preset = framed_preset(Some("1:1"), Some("#F3F3F3"), 0, 120);
+        let out = render_for_preset(&src, &EditParams::default(), &preset).unwrap();
+        assert_eq!((out.width, out.height), (120, 120));
+        // Top/bottom bars in #F3F3F3 (120x80 centered -> y in 20..100)
+        assert_eq!(pixel_at(&out, 60, 0), [0xF3, 0xF3, 0xF3, 255]);
+        assert_eq!(pixel_at(&out, 60, 119), [0xF3, 0xF3, 0xF3, 255]);
+        // Edge-to-edge horizontally at vertical center
+        assert_eq!(pixel_at(&out, 0, 60), [20, 120, 200, 255]);
+        assert_eq!(pixel_at(&out, 119, 60), [20, 120, 200, 255]);
+    }
+
+    #[test]
+    fn render_for_preset_fits_portrait_2x3_into_1x1_without_margin() {
+        let src = solid_rgba(80, 120, [200, 80, 40]);
+        let preset = framed_preset(Some("1:1"), Some("#F3F3F3"), 0, 120);
+        let out = render_for_preset(&src, &EditParams::default(), &preset).unwrap();
+        assert_eq!((out.width, out.height), (120, 120));
+        // Left/right bars in #F3F3F3 (80x120 centered -> x in 20..100)
+        assert_eq!(pixel_at(&out, 0, 60), [0xF3, 0xF3, 0xF3, 255]);
+        assert_eq!(pixel_at(&out, 119, 60), [0xF3, 0xF3, 0xF3, 255]);
+        // Edge-to-edge vertically at horizontal center
+        assert_eq!(pixel_at(&out, 60, 0), [200, 80, 40, 255]);
+        assert_eq!(pixel_at(&out, 60, 119), [200, 80, 40, 255]);
+    }
+
+    #[test]
+    fn render_for_preset_landscape_3x2_into_1x1_with_4pct_gallery_margin() {
+        let src = solid_rgba(300, 200, [30, 160, 90]);
+        let preset = framed_preset(Some("1:1"), Some("#F3F3F3"), 4, 200);
+        let out = render_for_preset(&src, &EditParams::default(), &preset).unwrap();
+        assert_eq!((out.width, out.height), (200, 200));
+        // 4% of 200 = 8px outer margin on all sides; 184px wide x 123px tall centered
+        assert_eq!(pixel_at(&out, 4, 100), [0xF3, 0xF3, 0xF3, 255]);
+        assert_eq!(pixel_at(&out, 195, 100), [0xF3, 0xF3, 0xF3, 255]);
+        assert_eq!(pixel_at(&out, 100, 4), [0xF3, 0xF3, 0xF3, 255]);
+        assert_eq!(pixel_at(&out, 100, 195), [0xF3, 0xF3, 0xF3, 255]);
+        // Inside margin, photo pixels are centered
+        assert_eq!(pixel_at(&out, 12, 100), [30, 160, 90, 255]);
+        assert_eq!(pixel_at(&out, 187, 100), [30, 160, 90, 255]);
+        assert_eq!(pixel_at(&out, 100, 100), [30, 160, 90, 255]);
+    }
+
+    #[test]
+    fn render_for_preset_portrait_2x3_into_4x5_with_charcoal_border() {
+        let src = solid_rgba(200, 300, [220, 220, 210]);
+        let preset = framed_preset(Some("4:5"), Some("#181818"), 4, 250);
+        let out = render_for_preset(&src, &EditParams::default(), &preset).unwrap();
+        // 4:5 with long edge 250 -> 200x250
+        assert_eq!((out.width, out.height), (200, 250));
+        assert_eq!(pixel_at(&out, 0, 0), [0x18, 0x18, 0x18, 255]);
+        assert_eq!(pixel_at(&out, 199, 249), [0x18, 0x18, 0x18, 255]);
+        assert_eq!(pixel_at(&out, 100, 2), [0x18, 0x18, 0x18, 255]);
+        assert_eq!(pixel_at(&out, 2, 125), [0x18, 0x18, 0x18, 255]);
+        assert_eq!(pixel_at(&out, 100, 125), [220, 220, 210, 255]);
+    }
+
+    #[test]
+    fn render_for_preset_uniform_border_without_canvas_aspect() {
+        let src = solid_rgba(120, 80, [90, 140, 200]);
+        let preset = framed_preset(None, Some("#EAEAE8"), 5, 120);
+        let out = render_for_preset(&src, &EditParams::default(), &preset).unwrap();
+        assert_eq!((out.width, out.height), (120, 80));
+        // 5% of short edge (80) = 4px border on all 4 sides
+        assert_eq!(pixel_at(&out, 2, 40), [0xEA, 0xEA, 0xE8, 255]);
+        assert_eq!(pixel_at(&out, 60, 2), [0xEA, 0xEA, 0xE8, 255]);
+        assert_eq!(pixel_at(&out, 117, 40), [0xEA, 0xEA, 0xE8, 255]);
+        assert_eq!(pixel_at(&out, 60, 77), [0xEA, 0xEA, 0xE8, 255]);
+        assert_eq!(pixel_at(&out, 60, 40), [90, 140, 200, 255]);
+    }
+
+    #[test]
+    fn render_for_preset_rejects_invalid_canvas_config() {
+        let src = solid_rgba(40, 30, [100, 100, 100]);
+        assert!(matches!(
+            render_for_preset(
+                &src,
+                &EditParams::default(),
+                &framed_preset(Some("0:1"), None, 0, 100)
+            ),
+            Err(ExportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            render_for_preset(
+                &src,
+                &EditParams::default(),
+                &framed_preset(Some("1:1"), Some("badcolor"), 0, 100)
+            ),
+            Err(ExportError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            render_for_preset(
+                &src,
+                &EditParams::default(),
+                &framed_preset(Some("1:1"), None, 50, 100)
+            ),
+            Err(ExportError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn export_photo_atomic_writes_square_instagram_jpeg_with_gallery_neutral_border_and_exif() {
+        let dir = TempDir::new().unwrap();
+        let src_path = dir.path().join("landscape.JPG");
+        let out_dir = dir.path().join("out");
+
+        let w = 150u16;
+        let h = 100u16;
+        let mut rgb = vec![0u8; usize::from(w) * usize::from(h) * 3];
+        for px in rgb.as_chunks_mut::<3>().0 {
+            *px = [35, 95, 165];
+        }
+        let jpeg_bytes = make_rgb_jpeg_with_exif(
+            w,
+            h,
+            &rgb,
+            vec![Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"RICOH".to_vec()]),
+            }],
+        );
+        std::fs::write(&src_path, jpeg_bytes).unwrap();
+
+        let preset = framed_preset(Some("1:1"), Some("#F3F3F3"), 4, 200);
+        let filename =
+            export_photo_atomic(&src_path, &EditParams::default(), &preset, &out_dir, "ig")
+                .unwrap();
+        assert_eq!(filename, "ig.jpg");
+
+        let out_path = out_dir.join(&filename);
+        let decoded = decode_photo_file(&out_path).unwrap();
+        assert_eq!((decoded.width, decoded.height), (200, 200));
+
+        // Top-left corner pixel is Gallery Neutral (#F3F3F3 within JPEG compression tolerance)
+        let corner = pixel_at(&decoded, 2, 2);
+        assert!((corner[0] as i16 - 0xF3).abs() <= 4);
+        assert!((corner[1] as i16 - 0xF3).abs() <= 4);
+        assert!((corner[2] as i16 - 0xF3).abs() <= 4);
+
+        // Center pixel is the photo color
+        let center = pixel_at(&decoded, 100, 100);
+        assert!((center[0] as i16 - 35).abs() <= 6);
+        assert!((center[1] as i16 - 95).abs() <= 6);
+        assert!((center[2] as i16 - 165).abs() <= 6);
+
+        let header = read_exif_header(&out_path);
+        assert_eq!(header.orientation, 1);
+        assert_eq!(header.summary.make.as_deref(), Some("RICOH"));
     }
 }

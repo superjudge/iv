@@ -218,6 +218,9 @@ fn test_presets() -> Vec<ExportPreset> {
             keep_exif: true,
             strip_gps: true,
             enabled: true,
+            canvas_aspect: None,
+            background: None,
+            border_pct: 0,
         },
         ExportPreset {
             name: "web".to_string(),
@@ -227,6 +230,9 @@ fn test_presets() -> Vec<ExportPreset> {
             keep_exif: true,
             strip_gps: true,
             enabled: true,
+            canvas_aspect: None,
+            background: None,
+            border_pct: 0,
         },
     ]
 }
