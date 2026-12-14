@@ -11,7 +11,7 @@
 Instead, `iv` separates **fast non-destructive triage** from **filesystem changes**:
 
 1. **Browse & cull in place:** Open a shoot folder (`iv <folder>`) or launch library mode (`iv`). Mark photos as **`keep`**, **`reject`**, **`trash`**, or leave them unmarked.
-2. **Light finishing only:** Optionally apply non-destructive 90° rotation, horizon straighten (`±15°`), crop (free or aspect presets), and exposure (`±2.0 EV`) to JPEGs—previewed in real time via a WGSL shader matching the CPU export pipeline.
+2. **Light finishing only:** Optionally apply non-destructive 90° rotation, horizon straighten (`±15°`), crop (free or aspect presets), and exposure (`±6.0 EV`) to JPEGs—previewed in real time via a WGSL shader matching the CPU export pipeline.
 3. **Staged in a single manifest:** Marks, edits, and export fingerprints are debounced into a single hidden `.iv.json` per shoot folder (never created during read-only browsing).
 4. **Idempotent `execute` (`<leader>x` / `:w` / `:execute`):** Moves originals (plus paired RAW files) lazily into `selected/`, `rejected/`, and `trash/`, and renders resized JPEG/WebP copies into `exported/<preset>/` with clean standard EXIF (`Orientation = 1`, optional GPS stripping). Re-running `execute` later cleanly updates moves and exports.
 
@@ -110,7 +110,7 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 | `,h` | `:histogram mode` | Switch histogram between RGB+Luma and Luma-only |
 | `Hold \` | — | Temporarily peek unedited original (Before/After) |
 | `c` / `,c` | `:crop` | Enter Crop & Straighten mode (JPEG only) |
-| `+` / `-` | `:exposure +0.1` / `-0.1` | Adjust exposure compensation directly (`±2.0 EV`) |
+| `+` / `-` | `:exposure +0.1` / `-0.1` | Adjust exposure compensation directly (`±6.0 EV`) |
 | `b` / `B` | `:black +2` / `-2` | Raise / lower black point directly (`0..255`) |
 | `w` / `W` | `:white -2` / `+2` | Lower / raise white point directly (`0..255`) |
 | `A` | `:levels auto` | Auto-set black & white points from histogram |

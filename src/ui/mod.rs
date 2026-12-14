@@ -42,6 +42,7 @@ use self::viewport::{ViewportState, show_photo_viewport};
 
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_MSG_TTL: Duration = Duration::from_secs(5);
+const EXECUTE_TOAST_TTL: Duration = Duration::from_secs(3);
 
 fn photo_display_path(photo: &PhotoItem) -> Option<PathBuf> {
     photo
@@ -71,7 +72,7 @@ fn rotated_aspect(upright_dims: (u32, u32), rotate_90: u8) -> f32 {
 }
 
 fn round_ev(ev: f32) -> f32 {
-    ((ev * 100.0).round() / 100.0).clamp(-2.0, 2.0)
+    ((ev * 100.0).round() / 100.0).clamp(-6.0, 6.0)
 }
 
 fn is_non_text_special_key(key: Key) -> Option<&'static str> {
@@ -331,6 +332,7 @@ pub struct IvApp {
     execute_progress_rx: Option<crossbeam_channel::Receiver<ExecuteProgress>>,
     execute_done_rx: Option<crossbeam_channel::Receiver<Result<(Shoot, ExecuteSummary), String>>>,
     last_execute_summary: Option<ExecuteSummary>,
+    last_execute_finished_at: Option<Instant>,
     last_execute_error: Option<String>,
     pending_execute_count: usize,
     lazy_exif_checked: HashSet<String>,
@@ -481,6 +483,7 @@ impl IvApp {
             execute_progress_rx: None,
             execute_done_rx: None,
             last_execute_summary: None,
+            last_execute_finished_at: None,
             last_execute_error: None,
             pending_execute_count: 0,
             lazy_exif_checked: HashSet::new(),
@@ -1085,19 +1088,35 @@ impl IvApp {
                     self.sync_active_shoot_counts_into_drives();
                     self.recompute_pending_count();
                     self.request_decode_window();
+                    self.last_execute_finished_at =
+                        if summary.conflicts.is_empty() && summary.errors.is_empty() {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                     self.last_execute_summary = Some(summary);
                     self.last_execute_error = None;
                     updated = true;
                 }
                 Ok(Err(err_msg)) => {
+                    self.last_execute_finished_at = None;
                     self.last_execute_error = Some(err_msg);
                     updated = true;
                 }
                 Err(()) => {
+                    self.last_execute_finished_at = None;
                     self.last_execute_error = Some("Execute worker disconnected unexpectedly".into());
                     updated = true;
                 }
             }
+        }
+
+        if let Some(finished_at) = self.last_execute_finished_at
+            && finished_at.elapsed() >= EXECUTE_TOAST_TTL
+        {
+            self.last_execute_summary = None;
+            self.last_execute_finished_at = None;
+            updated = true;
         }
 
         if let Some((_, at)) = &self.status_message
@@ -1504,6 +1523,7 @@ impl IvApp {
                 self.grid_view = false;
                 self.last_edit_at = None;
                 self.last_execute_summary = None;
+                self.last_execute_finished_at = None;
                 self.last_execute_error = None;
                 self.decode_generation += 1;
                 if switching_shoot {
@@ -1665,6 +1685,7 @@ impl IvApp {
         self.execute_progress_rx = Some(prog_rx);
         self.execute_done_rx = Some(done_rx);
         self.last_execute_summary = None;
+        self.last_execute_finished_at = None;
         self.last_execute_error = None;
 
         let handle = std::thread::Builder::new()
@@ -2249,6 +2270,7 @@ impl IvApp {
             self.last_execute_error.as_deref(),
         ) {
             self.last_execute_summary = None;
+            self.last_execute_finished_at = None;
             self.last_execute_error = None;
         }
 
@@ -2264,6 +2286,9 @@ impl IvApp {
             ctx.request_repaint_after(Duration::from_millis(32));
         } else if self.library_scanning || self.execute_in_flight || self.exif_scan_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if let Some(finished_at) = self.last_execute_finished_at {
+            let remaining = EXECUTE_TOAST_TTL.saturating_sub(finished_at.elapsed());
+            ctx.request_repaint_after(remaining + Duration::from_millis(16));
         }
     }
 }
@@ -3855,5 +3880,70 @@ enabled = true
             alt: false,
         });
         assert!(app.active_photo().unwrap().edit.is_identity());
+    }
+
+    #[test]
+    fn exposure_clamps_to_six_ev_and_clean_execute_toast_auto_closes_after_ttl() {
+        use crate::shoot::execute::ExecuteConflict;
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let mut jpg = Vec::new();
+        Encoder::new(&mut jpg, 85)
+            .encode(&[120u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(shoot_dir.join("IMG_0.JPG"), &jpg).unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        // Exposure reaches +6.0 EV and -6.0 EV without over/under-flowing
+        app.apply_action(Action::AdjustExposure(6.0));
+        assert!((app.active_photo().unwrap().edit.exposure_ev - 6.0).abs() < 1e-4);
+        app.apply_action(Action::AdjustExposure(1.0));
+        assert!((app.active_photo().unwrap().edit.exposure_ev - 6.0).abs() < 1e-4);
+        app.apply_action(Action::AdjustExposure(-12.0));
+        assert!((app.active_photo().unwrap().edit.exposure_ev + 6.0).abs() < 1e-4);
+        app.apply_action(Action::AdjustExposure(-1.0));
+        assert!((app.active_photo().unwrap().edit.exposure_ev + 6.0).abs() < 1e-4);
+
+        // Clean execute summary stays visible within TTL and auto-closes after 3s
+        let clean_summary = ExecuteSummary {
+            moved: 1,
+            exported: 1,
+            skipped: 0,
+            removed_exports: 0,
+            conflicts: Vec::new(),
+            errors: Vec::new(),
+        };
+        app.last_execute_summary = Some(clean_summary.clone());
+        app.last_execute_finished_at = Some(Instant::now());
+        app.poll_background();
+        assert!(app.last_execute_summary().is_some());
+
+        app.last_execute_finished_at = Some(Instant::now() - EXECUTE_TOAST_TTL - Duration::from_millis(50));
+        assert!(app.poll_background());
+        assert!(app.last_execute_summary().is_none());
+        assert!(app.last_execute_finished_at.is_none());
+
+        // Execute summary with conflicts/errors keeps finished_at unset so it does not auto-close
+        let warn_summary = ExecuteSummary {
+            conflicts: vec![ExecuteConflict {
+                stem: "IMG_0".to_string(),
+                reason: "already exists".to_string(),
+            }],
+            ..clean_summary
+        };
+        app.last_execute_summary = Some(warn_summary);
+        app.last_execute_finished_at = None;
+        app.poll_background();
+        assert!(app.last_execute_summary().is_some());
     }
 }

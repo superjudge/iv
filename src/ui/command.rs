@@ -799,7 +799,7 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
             Ok(Action::RotateCcw)
         }
         "exposure" => Ok(Action::AdjustExposure(parse_finite_range(
-            "exposure", rest, -4.0, 4.0,
+            "exposure", rest, -12.0, 12.0,
         )?)),
         "straighten" => Ok(Action::AdjustStraighten(parse_finite_range(
             "straighten",
@@ -1015,6 +1015,10 @@ mod tests {
             Ok(Action::AdjustExposure(0.25))
         );
         assert_eq!(
+            parse_command("exposure +6.0"),
+            Ok(Action::AdjustExposure(6.0))
+        );
+        assert_eq!(
             parse_command("straighten -1.5"),
             Ok(Action::AdjustStraighten(-1.5))
         );
@@ -1049,7 +1053,7 @@ mod tests {
         assert!(parse_command("sidebar extra").is_err());
         assert!(parse_command("keep extra").is_err());
         assert!(parse_command("next 0").is_err());
-        assert!(parse_command("exposure 9.0").is_err());
+        assert!(parse_command("exposure 13.0").is_err());
         assert!(parse_command("exposure NaN").is_err());
         assert!(parse_command("straighten 45").is_err());
         assert!(parse_command("rotate left").is_err());
