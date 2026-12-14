@@ -385,6 +385,35 @@ fn draw_crop_overlay(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_viewport_pan_delta(
+    state: &mut ViewportState,
+    tf: &NormalizedTransform,
+    exposure_ev: f32,
+    vp_px: [f32; 2],
+    src_size: [f32; 2],
+    z_100: f32,
+    rect: Rect,
+    delta: Vec2,
+) {
+    if delta == Vec2::ZERO || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let preview_u = PhotoUniforms::from_transform(
+        tf,
+        exposure_ev,
+        vp_px,
+        src_size,
+        z_100,
+        state.pan,
+        false,
+    );
+    state.pan[0] =
+        (state.pan[0] + (delta.x / rect.width()) * preview_u.vp_scale[0]).clamp(-0.5, 0.5);
+    state.pan[1] =
+        (state.pan[1] + (delta.y / rect.height()) * preview_u.vp_scale[1]).clamp(-0.5, 0.5);
+}
+
 /// Renders the GPU-accelerated single-photo viewport with zoom/pan and Edit-mode crop handles.
 ///
 /// Returns `true` if the user interactively modified `edit.crop`.
@@ -455,7 +484,11 @@ pub fn show_photo_viewport(
         let crop_rect = crop_screen_rect(rect, &uniforms);
 
         let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
-        let hovered_handle = pointer_pos.and_then(|p| hit_test_crop_handle(p, crop_rect));
+        let hovered_handle = if response.hovered() {
+            pointer_pos.and_then(|p| hit_test_crop_handle(p, crop_rect))
+        } else {
+            None
+        };
 
         if response.drag_started_by(PointerButton::Primary) {
             state.active_crop_drag = ui
@@ -546,24 +579,16 @@ pub fn show_photo_viewport(
                     }
                     state.hold_zoom = true;
                 } else {
-                    let delta = response.drag_delta();
-                    if delta != Vec2::ZERO && rect.width() > 0.0 && rect.height() > 0.0 {
-                        let preview_u = PhotoUniforms::from_transform(
-                            &tf,
-                            edit.exposure_ev,
-                            vp_px,
-                            [img.width as f32, img.height as f32],
-                            z_100,
-                            state.pan,
-                            false,
-                        );
-                        state.pan[0] = (state.pan[0]
-                            + (delta.x / rect.width()) * preview_u.vp_scale[0])
-                            .clamp(-0.5, 0.5);
-                        state.pan[1] = (state.pan[1]
-                            + (delta.y / rect.height()) * preview_u.vp_scale[1])
-                            .clamp(-0.5, 0.5);
-                    }
+                    apply_viewport_pan_delta(
+                        state,
+                        &tf,
+                        edit.exposure_ev,
+                        vp_px,
+                        [img.width as f32, img.height as f32],
+                        z_100,
+                        rect,
+                        response.drag_delta(),
+                    );
                 }
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             } else if state.hold_zoom {
@@ -573,28 +598,34 @@ pub fn show_photo_viewport(
         } else {
             state.hold_zoom = false;
             if response.dragged_by(PointerButton::Primary) {
-                let delta = response.drag_delta();
-                if delta != Vec2::ZERO && rect.width() > 0.0 && rect.height() > 0.0 {
-                    let preview_u = PhotoUniforms::from_transform(
-                        &tf,
-                        edit.exposure_ev,
-                        vp_px,
-                        [img.width as f32, img.height as f32],
-                        z_100,
-                        state.pan,
-                        false,
-                    );
-                    state.pan[0] = (state.pan[0]
-                        + (delta.x / rect.width()) * preview_u.vp_scale[0])
-                        .clamp(-0.5, 0.5);
-                    state.pan[1] = (state.pan[1]
-                        + (delta.y / rect.height()) * preview_u.vp_scale[1])
-                        .clamp(-0.5, 0.5);
-                }
+                apply_viewport_pan_delta(
+                    state,
+                    &tf,
+                    edit.exposure_ev,
+                    vp_px,
+                    [img.width as f32, img.height as f32],
+                    z_100,
+                    rect,
+                    response.drag_delta(),
+                );
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             } else if response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
+        }
+
+        if state.is_zoomed() && response.hovered() {
+            let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
+            apply_viewport_pan_delta(
+                state,
+                &tf,
+                edit.exposure_ev,
+                vp_px,
+                [img.width as f32, img.height as f32],
+                z_100,
+                rect,
+                scroll_delta,
+            );
         }
 
         let active_zoom = if state.is_zoomed() { z_100 } else { 1.0 };
@@ -738,5 +769,124 @@ mod tests {
         let screen = crop_screen_rect(logical_rect, &uniforms);
         assert!(logical_rect.contains_rect(screen));
         assert!(screen.width() > 0.0 && screen.height() > 0.0);
+    }
+
+    #[test]
+    fn crop_mode_leaves_cursor_alone_over_foreground_bar_and_zoomed_scroll_pans() {
+        let ctx = egui::Context::default();
+        let img = Arc::new(DecodedImage {
+            width: 3000,
+            height: 2000,
+            rgba: vec![128; 16],
+        });
+        let mut vp_state = ViewportState::default();
+        let mut edit = EditParams::default();
+
+        // 1. Foreground bar above the center-top crop area blocks viewport hover -> default cursor stays intact
+        let mut out_bar = egui::FullOutput::default();
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                events: vec![egui::Event::PointerMoved(pos2(640.0, 24.0))],
+                ..Default::default()
+            };
+            out_bar = ctx.run_ui(raw, |ui| {
+                egui::Area::new(egui::Id::new("test_crop_bar"))
+                    .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 12.0))
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        let (_r, _resp) = ui.allocate_exact_size(vec2(300.0, 32.0), egui::Sense::hover());
+                    });
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = show_photo_viewport(
+                        ui,
+                        &mut vp_state,
+                        "photo",
+                        1,
+                        Some(Arc::clone(&img)),
+                        &mut edit,
+                        true,
+                        false,
+                        false,
+                        None,
+                    );
+                });
+            });
+            out_bar.textures_delta.clear();
+        }
+        assert_eq!(out_bar.platform_output.cursor_icon, CursorIcon::Default);
+
+        // Moving pointer onto the photo inside crop box DOES show Grab cursor
+        let mut out_photo = egui::FullOutput::default();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                events: vec![egui::Event::PointerMoved(pos2(640.0, 450.0))],
+                ..Default::default()
+            };
+            out_photo = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    let _ = show_photo_viewport(
+                        ui,
+                        &mut vp_state,
+                        "photo",
+                        1,
+                        Some(Arc::clone(&img)),
+                        &mut edit,
+                        true,
+                        false,
+                        false,
+                        None,
+                    );
+                });
+            });
+            out_photo.textures_delta.clear();
+        }
+        assert_eq!(out_photo.platform_output.cursor_icon, CursorIcon::Grab);
+
+        // 2. Two-finger scroll does NOT pan when unzoomed, and DOES pan X/Y when zoom_toggle is active
+        let mut run_scroll = |state: &mut ViewportState, delta: Vec2| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(pos2(640.0, 450.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta,
+                            modifiers: egui::Modifiers::NONE,
+                            phase: egui::TouchPhase::Move,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        let _ = show_photo_viewport(
+                            ui,
+                            state,
+                            "photo",
+                            1,
+                            Some(Arc::clone(&img)),
+                            &mut edit,
+                            false,
+                            false,
+                            false,
+                            None,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        vp_state.reset_view();
+        run_scroll(&mut vp_state, vec2(-40.0, -25.0));
+        assert_eq!(vp_state.pan, [0.0, 0.0]);
+
+        vp_state.zoom_toggle = true;
+        run_scroll(&mut vp_state, vec2(-40.0, -25.0));
+        assert!(vp_state.pan[0] < 0.0, "expected negative pan.x, got {:?}", vp_state.pan);
+        assert!(vp_state.pan[1] < 0.0, "expected negative pan.y, got {:?}", vp_state.pan);
     }
 }
