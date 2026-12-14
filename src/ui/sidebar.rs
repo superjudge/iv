@@ -260,6 +260,9 @@ pub fn show_library_sidebar(
                             if is_selected && scroll_to_selected {
                                 resp.scroll_to_me(None);
                             }
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
 
                             if is_active {
                                 ui.painter().rect_filled(

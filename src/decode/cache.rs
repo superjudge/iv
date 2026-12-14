@@ -162,6 +162,7 @@ enum WorkerJob {
 
 struct CacheState {
     shutdown: bool,
+    worker_count: usize,
     current_generation: u64,
     active_path: Option<PathBuf>,
     current_window_paths: HashSet<PathBuf>,
@@ -172,14 +173,16 @@ struct CacheState {
     full_queue: Vec<FullJob>,
     thumb_queue: VecDeque<ThumbJob>,
     in_flight_full: HashSet<PathBuf>,
+    in_flight_prefetch: HashSet<PathBuf>,
     in_flight_thumbs: HashSet<(PathBuf, u32)>,
     next_job_seq: u64,
 }
 
 impl CacheState {
-    fn new(full_cap: usize, full_max_bytes: usize, thumb_cap: usize) -> Self {
+    fn new(worker_count: usize, full_cap: usize, full_max_bytes: usize, thumb_cap: usize) -> Self {
         Self {
             shutdown: false,
+            worker_count: worker_count.max(1),
             current_generation: 0,
             active_path: None,
             current_window_paths: HashSet::new(),
@@ -190,6 +193,7 @@ impl CacheState {
             full_queue: Vec::new(),
             thumb_queue: VecDeque::new(),
             in_flight_full: HashSet::new(),
+            in_flight_prefetch: HashSet::new(),
             in_flight_thumbs: HashSet::new(),
             next_job_seq: 0,
         }
@@ -199,6 +203,38 @@ impl CacheState {
         let current_gen = self.current_generation;
         self.full_queue
             .retain(|job| job.generation >= current_gen);
+
+        // Active-photo priority lane: always runs immediately, never blocked by background jobs.
+        if let Some(active_idx) = self
+            .full_queue
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| {
+                job.priority == 0 || self.active_path.as_deref() == Some(job.path.as_path())
+            })
+            .min_by_key(|(_, j)| (j.priority, j.seq))
+            .map(|(idx, _)| idx)
+        {
+            let job = self.full_queue.swap_remove(active_idx);
+            self.in_flight_full.insert(job.path.clone());
+            return Some(WorkerJob::Full(job));
+        }
+
+        // Active-first gating: hold prefetches and thumbnails while the active photo is decoding.
+        if self
+            .active_path
+            .as_deref()
+            .is_some_and(|p| self.in_flight_full.contains(p))
+        {
+            return None;
+        }
+
+        // Reserve at least one worker slot for immediate active-photo decodes on multi-worker pools.
+        let max_bg_in_flight = self.worker_count.saturating_sub(1).max(1);
+        let bg_in_flight = self.in_flight_prefetch.len() + self.in_flight_thumbs.len();
+        if bg_in_flight >= max_bg_in_flight {
+            return None;
+        }
 
         if !self.full_queue.is_empty() {
             let best_idx = self
@@ -210,6 +246,7 @@ impl CacheState {
                 .unwrap();
             let job = self.full_queue.swap_remove(best_idx);
             self.in_flight_full.insert(job.path.clone());
+            self.in_flight_prefetch.insert(job.path.clone());
             return Some(WorkerJob::Full(job));
         }
 
@@ -271,7 +308,7 @@ impl DecodeCache {
     ) -> Self {
         let count = worker_threads.max(1);
         let shared = Arc::new(DecodeShared {
-            state: Mutex::new(CacheState::new(full_cap, full_max_bytes, thumb_cap)),
+            state: Mutex::new(CacheState::new(count, full_cap, full_max_bytes, thumb_cap)),
             condvar: Condvar::new(),
             has_updates: AtomicBool::new(false),
             repaint_cb: Mutex::new(None),
@@ -354,11 +391,12 @@ impl DecodeCache {
         }
     }
 
-    /// Clears cached full-resolution frames and pending full-res queue (e.g. when switching shoots).
+    /// Clears cached full-resolution frames, pending full-res queue, and pending thumb queue (e.g. when switching shoots).
     pub fn clear_full_cache(&self) {
         let mut state = self.shared.state.lock().unwrap();
         state.full_cache.clear();
         state.full_queue.clear();
+        state.thumb_queue.clear();
         state.current_window_paths.clear();
         state.active_path = None;
     }
@@ -512,9 +550,10 @@ fn record_full_job_outcome(
     path: PathBuf,
     decoded: Result<DecodedImage, String>,
 ) {
-    {
+    let should_wake = {
         let mut state = shared.state.lock().unwrap();
         state.in_flight_full.remove(&path);
+        state.in_flight_prefetch.remove(&path);
 
         match decoded {
             Ok(img) => {
@@ -542,6 +581,10 @@ fn record_full_job_outcome(
                 shared.has_updates.store(true, Ordering::Release);
             }
         }
+        !state.full_queue.is_empty() || !state.thumb_queue.is_empty()
+    };
+    if should_wake {
+        shared.condvar.notify_all();
     }
     shared.notify_repaint();
 }
@@ -573,7 +616,7 @@ fn process_thumb_job(shared: &DecodeShared, job: ThumbJob) {
         },
     };
 
-    {
+    let should_wake = {
         let mut state = shared.state.lock().unwrap();
         state
             .in_flight_thumbs
@@ -599,6 +642,10 @@ fn process_thumb_job(shared: &DecodeShared, job: ThumbJob) {
                 shared.has_updates.store(true, Ordering::Release);
             }
         }
+        !state.full_queue.is_empty() || !state.thumb_queue.is_empty()
+    };
+    if should_wake {
+        shared.condvar.notify_all();
     }
     shared.notify_repaint();
 }
@@ -899,5 +946,106 @@ mod tests {
         assert!(err.contains("decoder panicked: simulated decoder crash"));
         let state = cache.shared.state.lock().unwrap();
         assert!(!state.in_flight_full.contains(&bad_path));
+    }
+
+    #[test]
+    fn active_first_gating_holds_prefetches_until_active_completes_and_reserves_active_slot() {
+        let mut state = CacheState::new(3, 10, 10_000_000, 16);
+        let active_p = PathBuf::from("active.jpg");
+        let n1 = PathBuf::from("n1.jpg");
+        let n2 = PathBuf::from("n2.jpg");
+        let n3 = PathBuf::from("n3.jpg");
+        let thumb_p = PathBuf::from("thumb.jpg");
+
+        state.current_generation = 1;
+        state.active_path = Some(active_p.clone());
+        state.full_queue.push(FullJob {
+            path: n1.clone(),
+            generation: 1,
+            priority: 1,
+            seq: 1,
+        });
+        state.full_queue.push(FullJob {
+            path: n2.clone(),
+            generation: 1,
+            priority: 2,
+            seq: 2,
+        });
+        state.full_queue.push(FullJob {
+            path: n3.clone(),
+            generation: 1,
+            priority: 3,
+            seq: 3,
+        });
+        state.full_queue.push(FullJob {
+            path: active_p.clone(),
+            generation: 1,
+            priority: 0,
+            seq: 0,
+        });
+        state.thumb_queue.push_back(ThumbJob {
+            path: thumb_p.clone(),
+            max_edge: 256,
+        });
+
+        // 1. Active photo pops first regardless of push order.
+        match state.pop_next_job() {
+            Some(WorkerJob::Full(job)) => assert_eq!(job.path, active_p),
+            _ => panic!("expected active full job first"),
+        }
+        assert!(state.in_flight_full.contains(&active_p));
+        assert!(!state.in_flight_prefetch.contains(&active_p));
+
+        // 2. While active photo is in flight, prefetches and thumbs are held back.
+        assert!(state.pop_next_job().is_none());
+
+        // 3. Once active finishes, up to worker_count - 1 (= 2) background jobs run concurrently.
+        state.in_flight_full.remove(&active_p);
+        match state.pop_next_job() {
+            Some(WorkerJob::Full(job)) => assert_eq!(job.path, n1),
+            _ => panic!("expected prefetch n1"),
+        }
+        match state.pop_next_job() {
+            Some(WorkerJob::Full(job)) => assert_eq!(job.path, n2),
+            _ => panic!("expected prefetch n2"),
+        }
+        // 3rd worker slot remains reserved for sudden active-photo navigation.
+        assert!(state.pop_next_job().is_none());
+
+        // 4. Even with all 2 background slots busy, a newly queued active photo pops immediately!
+        let new_active = PathBuf::from("new_active.jpg");
+        state.active_path = Some(new_active.clone());
+        state.full_queue.push(FullJob {
+            path: new_active.clone(),
+            generation: 2,
+            priority: 0,
+            seq: 4,
+        });
+        state.current_generation = 2;
+        match state.pop_next_job() {
+            Some(WorkerJob::Full(job)) => assert_eq!(job.path, new_active),
+            _ => panic!("expected new active photo to preempt into reserved slot"),
+        }
+    }
+
+    #[test]
+    fn clear_full_cache_also_clears_pending_thumb_queue() {
+        let dir = TempDir::new().unwrap();
+        let cache = DecodeCache::new(1);
+        {
+            let mut state = cache.shared.state.lock().unwrap();
+            // Hold a fake active in-flight job so the worker stays gated and doesn't drain thumb_queue.
+            let blocker = dir.path().join("BLOCKER.JPG");
+            state.active_path = Some(blocker.clone());
+            state.in_flight_full.insert(blocker);
+        }
+        cache.request_thumbnail(dir.path().join("A.JPG"), 256);
+        assert_eq!(cache.shared.state.lock().unwrap().thumb_queue.len(), 1);
+
+        cache.clear_full_cache();
+        let state = cache.shared.state.lock().unwrap();
+        assert!(state.thumb_queue.is_empty());
+        assert!(state.full_queue.is_empty());
+        assert!(state.active_path.is_none());
     }
 }

@@ -1538,6 +1538,8 @@ impl IvApp {
                 self.ensure_active_exif_populated();
                 self.request_decode_window();
 
+                let mut pending_exif = pending_exif;
+                pending_exif.retain(|(key, _)| !self.lazy_exif_checked.contains(key));
                 if !pending_exif.is_empty() {
                     let gen_counter = Arc::clone(&self.exif_scan_generation);
                     let ctx = self.egui_ctx.clone();
@@ -1546,6 +1548,15 @@ impl IvApp {
                     let _ = std::thread::Builder::new()
                         .name("iv-exif-scan".to_string())
                         .spawn(move || {
+                            for _ in 0..3 {
+                                if gen_counter.load(Ordering::Relaxed) != my_gen {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            if gen_counter.load(Ordering::Relaxed) != my_gen {
+                                return;
+                            }
                             let mut headers = Vec::with_capacity(pending_exif.len());
                             for (key, path) in pending_exif {
                                 if gen_counter.load(Ordering::Relaxed) != my_gen {
@@ -2279,13 +2290,14 @@ impl IvApp {
             self.help_open = false;
         }
 
-        // Gentle repaint while background decode or thumbnail generation is actively filling the view
-        if decode_pending_active {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        } else if grid_pending_thumbs > 0 {
-            ctx.request_repaint_after(Duration::from_millis(32));
-        } else if self.library_scanning || self.execute_in_flight || self.exif_scan_rx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        // Gentle safety-net repaint while background work is active; workers wake the UI
+        // immediately on completion/progress via ctx.request_repaint().
+        if decode_pending_active
+            || grid_pending_thumbs > 0
+            || self.library_scanning
+            || self.execute_in_flight
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else if let Some(finished_at) = self.last_execute_finished_at {
             let remaining = EXECUTE_TOAST_TTL.saturating_sub(finished_at.elapsed());
             ctx.request_repaint_after(remaining + Duration::from_millis(16));
