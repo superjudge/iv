@@ -509,7 +509,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "aspect",
         aliases: &[],
-        usage: ":aspect <next|free|original|4:5|1:1|3:2|16:9|flip>",
+        usage: ":aspect <next|free|original|4:5|1:1|4:3|3:2|16:9|flip>",
         description: "Set, cycle, or flip crop aspect ratio preset",
         category: CommandCategory::Edit,
         takes_count: false,
@@ -570,6 +570,7 @@ fn aspect_arg(preset: AspectPreset) -> &'static str {
         AspectPreset::Original => "original",
         AspectPreset::Ratio4x5 => "4:5",
         AspectPreset::Ratio1x1 => "1:1",
+        AspectPreset::Ratio4x3 => "4:3",
         AspectPreset::Ratio3x2 => "3:2",
         AspectPreset::Ratio16x9 => "16:9",
     }
@@ -829,10 +830,11 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
             "original" | "orig" => Ok(Action::SetAspect(AspectPreset::Original)),
             "4:5" => Ok(Action::SetAspect(AspectPreset::Ratio4x5)),
             "1:1" => Ok(Action::SetAspect(AspectPreset::Ratio1x1)),
+            "4:3" => Ok(Action::SetAspect(AspectPreset::Ratio4x3)),
             "3:2" => Ok(Action::SetAspect(AspectPreset::Ratio3x2)),
             "16:9" => Ok(Action::SetAspect(AspectPreset::Ratio16x9)),
             "flip" => Ok(Action::FlipAspect),
-            _ => Err("Usage: aspect <next|free|original|4:5|1:1|3:2|16:9|flip>".to_string()),
+            _ => Err("Usage: aspect <next|free|original|4:5|1:1|4:3|3:2|16:9|flip>".to_string()),
         },
         "aspect-next" => {
             reject_extra_args(&verb, rest)?;
@@ -902,7 +904,9 @@ pub fn complete_command(prefix: &str) -> Vec<String> {
             "levels" => ("levels", &["auto", "reset"]),
             "aspect" => (
                 "aspect",
-                &["1:1", "16:9", "3:2", "4:5", "flip", "free", "next", "original"],
+                &[
+                    "1:1", "16:9", "3:2", "4:3", "4:5", "flip", "free", "next", "original",
+                ],
             ),
             "open-selected" | "open_selected" => ("open-selected", &["keep-sidebar"]),
             _ => return Vec::new(),
@@ -1018,6 +1022,10 @@ mod tests {
             parse_command("aspect 4:5"),
             Ok(Action::SetAspect(AspectPreset::Ratio4x5))
         );
+        assert_eq!(
+            parse_command("aspect 4:3"),
+            Ok(Action::SetAspect(AspectPreset::Ratio4x3))
+        );
         assert_eq!(parse_command("aspect next"), Ok(Action::CycleAspect));
         assert_eq!(parse_command("aspect flip"), Ok(Action::FlipAspect));
         assert_eq!(parse_command("reset"), Ok(Action::ResetEdits));
@@ -1088,7 +1096,10 @@ mod tests {
             complete_command("levels "),
             vec!["levels auto", "levels reset"]
         );
-        assert_eq!(complete_command("aspect 4"), vec!["aspect 4:5"]);
+        assert_eq!(
+            complete_command("aspect 4"),
+            vec!["aspect 4:3", "aspect 4:5"]
+        );
         assert_eq!(
             complete_command("open-selected k"),
             vec!["open-selected keep-sidebar"]
@@ -1145,6 +1156,7 @@ mod tests {
             Action::SetWhitePoint(245),
             Action::AutoLevels,
             Action::ResetLevels,
+            Action::SetAspect(AspectPreset::Ratio4x3),
             Action::SetAspect(AspectPreset::Ratio16x9),
             Action::CycleAspect,
             Action::FlipAspect,

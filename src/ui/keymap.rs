@@ -770,7 +770,8 @@ fn next_aspect_preset(current: AspectPreset) -> AspectPreset {
         AspectPreset::Free => AspectPreset::Original,
         AspectPreset::Original => AspectPreset::Ratio4x5,
         AspectPreset::Ratio4x5 => AspectPreset::Ratio1x1,
-        AspectPreset::Ratio1x1 => AspectPreset::Ratio3x2,
+        AspectPreset::Ratio1x1 => AspectPreset::Ratio4x3,
+        AspectPreset::Ratio4x3 => AspectPreset::Ratio3x2,
         AspectPreset::Ratio3x2 => AspectPreset::Ratio16x9,
         AspectPreset::Ratio16x9 => AspectPreset::Free,
     }
@@ -1072,6 +1073,10 @@ mod tests {
         assert_eq!(
             r.handle_key(key("c")),
             vec![Action::SetAspect(AspectPreset::Ratio1x1)]
+        );
+        assert_eq!(
+            r.handle_key(key("c")),
+            vec![Action::SetAspect(AspectPreset::Ratio4x3)]
         );
         assert_eq!(
             r.handle_key(key("c")),

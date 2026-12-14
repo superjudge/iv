@@ -735,6 +735,7 @@ pub fn show_crop_toolbar(
                             (AspectPreset::Original, "Orig"),
                             (AspectPreset::Ratio4x5, "4:5"),
                             (AspectPreset::Ratio1x1, "1:1"),
+                            (AspectPreset::Ratio4x3, "4:3"),
                             (AspectPreset::Ratio3x2, "3:2"),
                             (AspectPreset::Ratio16x9, "16:9"),
                         ];

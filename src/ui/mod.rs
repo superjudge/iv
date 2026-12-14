@@ -914,7 +914,8 @@ impl IvApp {
                         AspectPreset::Free => AspectPreset::Original,
                         AspectPreset::Original => AspectPreset::Ratio4x5,
                         AspectPreset::Ratio4x5 => AspectPreset::Ratio1x1,
-                        AspectPreset::Ratio1x1 => AspectPreset::Ratio3x2,
+                        AspectPreset::Ratio1x1 => AspectPreset::Ratio4x3,
+                        AspectPreset::Ratio4x3 => AspectPreset::Ratio3x2,
                         AspectPreset::Ratio3x2 => AspectPreset::Ratio16x9,
                         AspectPreset::Ratio16x9 => AspectPreset::Free,
                     };

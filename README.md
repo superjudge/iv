@@ -137,7 +137,7 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 | Key(s) | Command | Action |
 |---|---|---|
 | `Drag Handles` / `]` / `[` | `:straighten ±0.5` | Resize/move crop box or straighten horizon (`±15°`) |
-| `c` | `:aspect next` | Cycle aspect preset (`Free`, `Orig`, `4:5`, `1:1`, `3:2`, `16:9`) |
+| `c` | `:aspect next` | Cycle aspect preset (`Free`, `Orig`, `4:5`, `1:1`, `4:3`, `3:2`, `16:9`) |
 | `f` | `:aspect flip` | Flip aspect orientation (Landscape / Portrait) |
 | `r` / `R` | `:rotate cw` / `:rotate ccw` | Rotate 90° clockwise / counter-clockwise |
 | `:crop reset` | `:crop reset` | Reset crop, aspect preset, and straighten |

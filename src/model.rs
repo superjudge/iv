@@ -62,6 +62,7 @@ pub enum AspectPreset {
     Original,
     Ratio4x5,
     Ratio1x1,
+    Ratio4x3,
     Ratio3x2,
     Ratio16x9,
 }
@@ -75,6 +76,7 @@ impl AspectPreset {
             AspectPreset::Original => Some(if portrait { 1.0 / safe_img } else { safe_img }),
             AspectPreset::Ratio4x5 => Some(if portrait { 4.0 / 5.0 } else { 5.0 / 4.0 }),
             AspectPreset::Ratio1x1 => Some(1.0),
+            AspectPreset::Ratio4x3 => Some(if portrait { 3.0 / 4.0 } else { 4.0 / 3.0 }),
             AspectPreset::Ratio3x2 => Some(if portrait { 2.0 / 3.0 } else { 3.0 / 2.0 }),
             AspectPreset::Ratio16x9 => Some(if portrait { 9.0 / 16.0 } else { 16.0 / 9.0 }),
         }
@@ -246,6 +248,7 @@ impl EditParams {
             let crop_label = match self.aspect {
                 AspectPreset::Ratio4x5 => "4:5",
                 AspectPreset::Ratio1x1 => "1:1",
+                AspectPreset::Ratio4x3 => "4:3",
                 AspectPreset::Ratio3x2 => "3:2",
                 AspectPreset::Ratio16x9 => "16:9",
                 AspectPreset::Free | AspectPreset::Original => "Crop",
@@ -1029,8 +1032,16 @@ mod tests {
         assert!((r4x5.h - 1.0).abs() < 1e-5);
         assert!(((r4x5.w * img_aspect) / r4x5.h - 0.8).abs() < 1e-5);
 
+        // 4:3 landscape & portrait fit full original image height/width respectively
+        let r4x3_land = apply_aspect_preset(r4x5, AspectPreset::Ratio4x3, false, img_aspect, 0.0);
+        assert!((r4x3_land.h - 1.0).abs() < 1e-5);
+        assert!(((r4x3_land.w * img_aspect) / r4x3_land.h - 4.0 / 3.0).abs() < 1e-5);
+        let r4x3_port = apply_aspect_preset(r4x3_land, AspectPreset::Ratio4x3, true, img_aspect, 0.0);
+        assert!((r4x3_port.h - 1.0).abs() < 1e-5);
+        assert!(((r4x3_port.w * img_aspect) / r4x3_port.h - 3.0 / 4.0).abs() < 1e-5);
+
         // Switching to 16:9 fills full width of original image (never shrinks from 4:5!)
-        let r16x9 = apply_aspect_preset(r4x5, AspectPreset::Ratio16x9, false, img_aspect, 0.0);
+        let r16x9 = apply_aspect_preset(r4x3_port, AspectPreset::Ratio16x9, false, img_aspect, 0.0);
         assert!((r16x9.w - 1.0).abs() < 1e-5);
         assert!(((r16x9.w * img_aspect) / r16x9.h - 16.0 / 9.0).abs() < 1e-5);
 
