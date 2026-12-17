@@ -73,10 +73,7 @@ fn copy_atomic_then_remove(src: &Path, dst: &Path) -> Result<MoveOutcome, std::i
             "destination has no parent directory",
         ));
     };
-    let file_name = dst
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("photo");
+    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("photo");
     let pid = std::process::id();
 
     let mut tmp_path = None;
@@ -651,7 +648,10 @@ mod tests {
         assert!(root.join("rejected/B.JPG").is_file());
         assert!(!root.join("B.JPG").exists());
         assert!(root.join("C.JPG").is_file());
-        assert!(!root.join("trash").exists(), "trash/ must be created lazily");
+        assert!(
+            !root.join("trash").exists(),
+            "trash/ must be created lazily"
+        );
 
         assert!(root.join("exported/social/A.jpg").is_file());
         assert!(!root.join("exported/social/D.jpg").exists());
@@ -724,7 +724,10 @@ mod tests {
         assert_eq!(summary.conflicts.len(), 1);
         assert_eq!(summary.conflicts[0].stem, "A");
         assert_eq!(summary.moved, 0);
-        assert_eq!(std::fs::read(root.join("selected/A.JPG")).unwrap(), unrelated);
+        assert_eq!(
+            std::fs::read(root.join("selected/A.JPG")).unwrap(),
+            unrelated
+        );
         assert!(root.join("A.JPG").is_file());
 
         let photo_a = shoot.photos.iter().find(|p| p.stem == "A").unwrap();
@@ -770,7 +773,11 @@ mod tests {
 
         let presets = test_presets();
         let mut shoot = open_shoot(root).unwrap();
-        let idx_keep = shoot.photos.iter().position(|p| p.stem == "KEEP_ME").unwrap();
+        let idx_keep = shoot
+            .photos
+            .iter()
+            .position(|p| p.stem == "KEEP_ME")
+            .unwrap();
         shoot.set_mark(idx_keep, Mark::Keep);
         shoot.set_edit(
             idx_keep,

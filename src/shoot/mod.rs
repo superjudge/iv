@@ -183,7 +183,11 @@ fn push_slot_candidate(
     path: PathBuf,
 ) {
     if !list.iter().any(|f| f.folder == slot) {
-        list.push(DiscoveredFile { folder: slot, stem, path });
+        list.push(DiscoveredFile {
+            folder: slot,
+            stem,
+            path,
+        });
     }
 }
 
@@ -354,10 +358,12 @@ fn compare_photos(a: &PhotoItem, b: &PhotoItem) -> std::cmp::Ordering {
     }
 }
 
+type ResolvedTrackedPair = (String, FolderSlot, Option<PathBuf>, Option<PathBuf>, Mark);
+
 fn resolve_pair_for_tracked(
     candidates: DiscoveredCandidates,
     rec: Option<&mut TrackedPhoto>,
-) -> Option<(String, FolderSlot, Option<PathBuf>, Option<PathBuf>, Mark)> {
+) -> Option<ResolvedTrackedPair> {
     if let Some(rec) = rec {
         let preferred = rec.current_folder.or(rec.last_executed_folder);
         let avoid = if preferred.is_none() && rec.mark_dirty {
@@ -604,12 +610,7 @@ pub fn reconcile_shoot_in_place(shoot: &mut Shoot) -> Result<(), ShootError> {
     let discovered = scan_disk_photos(&shoot.root)?;
     let prev_photos = std::mem::take(&mut shoot.photos);
     let tracked = tracked_from_shoot_photos(prev_photos);
-    shoot.photos = reconcile_tracked(
-        tracked,
-        discovered,
-        &mut shoot.stale_exports_to_clean,
-        None,
-    );
+    shoot.photos = reconcile_tracked(tracked, discovered, &mut shoot.stale_exports_to_clean, None);
     Ok(())
 }
 
@@ -1160,8 +1161,12 @@ mod tests {
             "social".to_string(),
             ExportRecord {
                 filename: "C.jpg".to_string(),
-                fingerprint: compute_export_fingerprint(&c_path, &EditParams::default(), &presets[0])
-                    .unwrap(),
+                fingerprint: compute_export_fingerprint(
+                    &c_path,
+                    &EditParams::default(),
+                    &presets[0],
+                )
+                .unwrap(),
             },
         );
         let mut init_photos = BTreeMap::new();
@@ -1424,8 +1429,14 @@ mod tests {
     #[test]
     fn open_shoot_fast_skips_exif_and_apply_hydrated_exif_sorts_without_dirtying_manifest() {
         let dir = TempDir::new().unwrap();
-        write_jpeg(&dir.path().join("IMG_LATE_NAME.JPG"), Some("2026:12:13 08:00:00"));
-        write_jpeg(&dir.path().join("IMG_EARLY_NAME.JPG"), Some("2026:12:13 12:00:00"));
+        write_jpeg(
+            &dir.path().join("IMG_LATE_NAME.JPG"),
+            Some("2026:12:13 08:00:00"),
+        );
+        write_jpeg(
+            &dir.path().join("IMG_EARLY_NAME.JPG"),
+            Some("2026:12:13 12:00:00"),
+        );
 
         let (mut shoot, pending) = open_shoot_fast(dir.path()).unwrap();
         assert_eq!(pending.len(), 2);

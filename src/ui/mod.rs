@@ -18,9 +18,7 @@ use crate::config::{Config, load_or_init_config};
 use crate::decode::DecodedImage;
 use crate::decode::cache::DecodeCache;
 use crate::decode::{ExifHeader, read_exif_header};
-use crate::histogram::{
-    HistogramData, HistogramMode, compute_auto_levels, compute_histogram,
-};
+use crate::histogram::{HistogramData, HistogramMode, compute_auto_levels, compute_histogram};
 use crate::model::{
     AspectPreset, EditParams, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
 };
@@ -293,6 +291,8 @@ impl HistogramCacheKey {
     }
 }
 
+type ExifScanBatch = (u64, PathBuf, Vec<(String, ExifHeader)>);
+
 /// Main `iv` desktop application state implementing `eframe::App`.
 pub struct IvApp {
     config: Config,
@@ -337,7 +337,7 @@ pub struct IvApp {
     pending_execute_count: usize,
     lazy_exif_checked: HashSet<String>,
     exif_scan_generation: Arc<AtomicU64>,
-    exif_scan_rx: Option<crossbeam_channel::Receiver<(u64, PathBuf, Vec<(String, ExifHeader)>)>>,
+    exif_scan_rx: Option<crossbeam_channel::Receiver<ExifScanBatch>>,
     last_window_title: String,
     egui_ctx: Option<egui::Context>,
 }
@@ -355,8 +355,10 @@ impl IvApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
         if let Some(render_state) = &cc.wgpu_render_state {
-            let resources =
-                crate::gpu::PhotoRenderResources::new(&render_state.device, render_state.target_format);
+            let resources = crate::gpu::PhotoRenderResources::new(
+                &render_state.device,
+                render_state.target_format,
+            );
             render_state
                 .renderer
                 .write()
@@ -429,16 +431,18 @@ impl IvApp {
         egui_ctx: Option<egui::Context>,
         sync_library_scan: bool,
     ) -> Self {
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1).clamp(1, 3));
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get().saturating_sub(1).clamp(1, 3));
         let key_router = KeyRouter::new(&config.ux);
         let sidebar_open = launch_target.is_none();
         let sidebar_focused = sidebar_open;
 
-        let drives = if sync_library_scan && launch_target.is_none() && !config.library_roots.is_empty() {
-            scan_library(&config.library_roots, &library_cache_path)
-        } else {
-            Vec::new()
-        };
+        let drives =
+            if sync_library_scan && launch_target.is_none() && !config.library_roots.is_empty() {
+                scan_library(&config.library_roots, &library_cache_path)
+            } else {
+                Vec::new()
+            };
 
         let decode_cache = DecodeCache::new(workers);
         if let Some(ctx_wake) = egui_ctx.clone() {
@@ -596,8 +600,7 @@ impl IvApp {
                 if sidebar_nav {
                     // Left/h in focused sidebar leaves shoot selection untouched
                 } else if zoom_pan_active {
-                    self.viewport
-                        .pan_by(ZOOM_PAN_STEP * (n.max(1) as f32), 0.0);
+                    self.viewport.pan_by(ZOOM_PAN_STEP * (n.max(1) as f32), 0.0);
                 } else {
                     self.move_in_filtered(-(n as isize));
                 }
@@ -606,8 +609,7 @@ impl IvApp {
                 if sidebar_nav {
                     self.move_sidebar_selection(-(n as isize));
                 } else if zoom_pan_active {
-                    self.viewport
-                        .pan_by(0.0, ZOOM_PAN_STEP * (n.max(1) as f32));
+                    self.viewport.pan_by(0.0, ZOOM_PAN_STEP * (n.max(1) as f32));
                 } else {
                     let step = if self.grid_view {
                         n.saturating_mul(self.last_grid_cols.max(1))
@@ -844,9 +846,10 @@ impl IvApp {
             Action::AdjustStraighten(delta) => {
                 if !sidebar_nav {
                     self.mutate_active_edit(|edit, dims| {
-                        edit.straighten_deg =
-                            ((edit.straighten_deg + delta) * 10.0).round().clamp(-150.0, 150.0)
-                                / 10.0;
+                        edit.straighten_deg = ((edit.straighten_deg + delta) * 10.0)
+                            .round()
+                            .clamp(-150.0, 150.0)
+                            / 10.0;
                         let rot_a = rotated_aspect(dims, edit.rotate_90);
                         edit.crop =
                             clamp_crop_to_rotated_bounds(edit.crop, rot_a, edit.straighten_deg);
@@ -1055,11 +1058,14 @@ impl IvApp {
             }
         }
 
-        let done_msg = self.execute_done_rx.as_ref().and_then(|rx| match rx.try_recv() {
-            Ok(res) => Some(Ok(res)),
-            Err(TryRecvError::Disconnected) => Some(Err(())),
-            Err(TryRecvError::Empty) => None,
-        });
+        let done_msg = self
+            .execute_done_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(res) => Some(Ok(res)),
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+                Err(TryRecvError::Empty) => None,
+            });
 
         if let Some(done) = done_msg {
             self.execute_in_flight = false;
@@ -1105,7 +1111,8 @@ impl IvApp {
                 }
                 Err(()) => {
                     self.last_execute_finished_at = None;
-                    self.last_execute_error = Some("Execute worker disconnected unexpectedly".into());
+                    self.last_execute_error =
+                        Some("Execute worker disconnected unexpectedly".into());
                     updated = true;
                 }
             }
@@ -1325,13 +1332,13 @@ impl IvApp {
             self.active_idx = Some(fallback);
             self.viewport.reset_view();
             self.scroll_grid_to_active = true;
-        } else if self.config.ux.auto_advance_on_mark && !self.grid_view {
-            if let Some(pos) = filtered_after.iter().position(|&p| p == idx)
-                && pos + 1 < filtered_after.len()
-            {
-                self.active_idx = Some(filtered_after[pos + 1]);
-                self.viewport.reset_view();
-            }
+        } else if self.config.ux.auto_advance_on_mark
+            && !self.grid_view
+            && let Some(pos) = filtered_after.iter().position(|&p| p == idx)
+            && pos + 1 < filtered_after.len()
+        {
+            self.active_idx = Some(filtered_after[pos + 1]);
+            self.viewport.reset_view();
         }
 
         self.sync_active_shoot_counts_into_drives();
@@ -1390,7 +1397,8 @@ impl IvApp {
     fn active_histogram(&mut self, display_edit: &EditParams) -> Option<HistogramData> {
         let photo = self.active_photo()?.clone();
         let (img, is_thumb) = self.active_decoded_or_thumb(&photo)?;
-        let key = HistogramCacheKey::new(&photo.key, self.decode_generation, is_thumb, display_edit);
+        let key =
+            HistogramCacheKey::new(&photo.key, self.decode_generation, is_thumb, display_edit);
         if let Some((cached_key, cached_data)) = &self.cached_histogram
             && cached_key == &key
         {
@@ -1479,7 +1487,10 @@ impl IvApp {
         self.flush_if_dirty();
 
         let (shoot_dir, target_file): (&Path, Option<&Path>) = if target.is_file() {
-            let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             (parent, Some(target))
         } else {
             (target, None)
@@ -1509,10 +1520,7 @@ impl IvApp {
                 let my_gen = self.exif_scan_generation.fetch_add(1, Ordering::Relaxed) + 1;
                 self.exif_scan_rx = None;
                 let shoot_root_clone = shoot.root.clone();
-                let switching_shoot = self
-                    .shoot
-                    .as_ref()
-                    .is_none_or(|s| s.root != shoot.root);
+                let switching_shoot = self.shoot.as_ref().is_none_or(|s| s.root != shoot.root);
 
                 self.shoot = Some(shoot);
                 self.active_idx = selected_idx;
@@ -1714,15 +1722,20 @@ impl IvApp {
                         c.request_repaint();
                     }
                 }
-                let (res, shoot_out) = worker
-                    .join()
-                    .unwrap_or_else(|_| (Err(crate::shoot::ShootError::Io(std::io::Error::other("execute worker panicked"))), Shoot {
-                        root: PathBuf::new(),
-                        photos: Vec::new(),
-                        manifest_dirty: false,
-                        had_manifest_on_disk: false,
-                        stale_exports_to_clean: Vec::new(),
-                    }));
+                let (res, shoot_out) = worker.join().unwrap_or_else(|_| {
+                    (
+                        Err(crate::shoot::ShootError::Io(std::io::Error::other(
+                            "execute worker panicked",
+                        ))),
+                        Shoot {
+                            root: PathBuf::new(),
+                            photos: Vec::new(),
+                            manifest_dirty: false,
+                            had_manifest_on_disk: false,
+                            stale_exports_to_clean: Vec::new(),
+                        },
+                    )
+                });
                 let payload = match res {
                     Ok(summary) => Ok((shoot_out, summary)),
                     Err(err) => Err(err.to_string()),
@@ -1895,7 +1908,8 @@ impl IvApp {
         }
 
         // Handle dropped files/folders
-        let dropped_path = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
+        let dropped_path =
+            ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         if let Some(path) = dropped_path {
             self.open_target(&path);
         }
@@ -2566,7 +2580,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.decode_cache.get_full(&img_path).is_none() {
             app.poll_background();
-            assert!(Instant::now() < deadline, "timed out decoding 300x200 image");
+            assert!(
+                Instant::now() < deadline,
+                "timed out decoding 300x200 image"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -2728,7 +2745,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.decode_cache.get_full_error(&bad_path).is_none() {
             app.poll_background();
-            assert!(Instant::now() < deadline, "timed out waiting for full error");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for full error"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -2765,7 +2785,10 @@ mod tests {
             .is_thumb_failed(&bad_path, grid::THUMB_REQUEST_EDGE)
         {
             app.poll_background();
-            assert!(Instant::now() < deadline, "timed out waiting for thumb failure");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for thumb failure"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -2867,7 +2890,10 @@ mod tests {
         assert_eq!(active.exif.model.as_deref(), Some("GR III"));
         assert_eq!(active.exif.iso, Some(400));
         assert!(!app.shoot().unwrap().manifest_dirty);
-        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), legacy_json);
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            legacy_json
+        );
     }
 
     #[test]
@@ -3006,7 +3032,11 @@ mod tests {
             alt: false,
         });
         assert_eq!(app.active_photo().unwrap().stem, "A");
-        assert!(app.viewport.pan[0] < 0.0, "expected pan right (pan[0] < 0), got {:?}", app.viewport.pan);
+        assert!(
+            app.viewport.pan[0] < 0.0,
+            "expected pan right (pan[0] < 0), got {:?}",
+            app.viewport.pan
+        );
 
         app.handle_key_event(KeyEvent {
             key: "h".to_string(),
@@ -3023,7 +3053,11 @@ mod tests {
             alt: false,
         });
         assert_eq!(app.active_photo().unwrap().stem, "A");
-        assert!(app.viewport.pan[1] < 0.0, "expected pan down (pan[1] < 0), got {:?}", app.viewport.pan);
+        assert!(
+            app.viewport.pan[1] < 0.0,
+            "expected pan down (pan[1] < 0), got {:?}",
+            app.viewport.pan
+        );
 
         app.handle_key_event(KeyEvent {
             key: "k".to_string(),
@@ -3245,7 +3279,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.library_scanning {
             app.poll_background();
-            assert!(Instant::now() < deadline, "timed out waiting for library scan");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for library scan"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(app.drives().len(), 1);
@@ -3306,7 +3343,10 @@ mod tests {
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close));
-        assert!(!sent_close, "Action::Quit must not send Close while execute is in flight");
+        assert!(
+            !sent_close,
+            "Action::Quit must not send Close while execute is in flight"
+        );
     }
 
     #[test]
@@ -3467,7 +3507,10 @@ enabled = true
         );
         // Immediately after open_target, active photo #0 is A_LATE (filename order) with EXIF + capture_time
         assert_eq!(app.active_photo().unwrap().stem, "A_LATE");
-        assert_eq!(app.active_photo().unwrap().exif.make.as_deref(), Some("FUJIFILM"));
+        assert_eq!(
+            app.active_photo().unwrap().exif.make.as_deref(),
+            Some("FUJIFILM")
+        );
         assert!(app.active_photo().unwrap().capture_time.is_some());
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3538,11 +3581,13 @@ enabled = true
             std::fs::write(shoot_dir.join("B.JPG"), &jpg).unwrap();
         }
 
-        let mut cfg = Config::default();
-        cfg.library_roots = vec![crate::config::LibraryRoot {
-            name: "Lib".to_string(),
-            path: root.clone(),
-        }];
+        let cfg = Config {
+            library_roots: vec![crate::config::LibraryRoot {
+                name: "Lib".to_string(),
+                path: root.clone(),
+            }],
+            ..Default::default()
+        };
 
         let mut app = IvApp::new_headless(None, cfg, None, dir.path().join("cache.json"));
         assert!(app.sidebar_open());
@@ -3588,10 +3633,7 @@ enabled = true
         app.handle_key_event(plain_key("Enter"));
         assert!(!app.sidebar_open());
         assert!(!app.sidebar_focused());
-        assert_eq!(
-            app.shoot().unwrap().root,
-            app.online_shoot_paths()[10]
-        );
+        assert_eq!(app.shoot().unwrap().root, app.online_shoot_paths()[10]);
         assert_eq!(app.active_photo().unwrap().stem, "A");
 
         // Next motion ('j' / 'l') immediately navigates images instead of moving the sidebar
@@ -3642,12 +3684,8 @@ enabled = true
             .crop_keymap
             .insert("s".to_string(), "aspect 1:1".to_string());
 
-        let mut app = IvApp::new_headless(
-            Some(shoot_dir),
-            cfg,
-            None,
-            dir.path().join("cache.json"),
-        );
+        let mut app =
+            IvApp::new_headless(Some(shoot_dir), cfg, None, dir.path().join("cache.json"));
 
         let run_cmd = |app: &mut IvApp, cmd: &str| {
             app.handle_key_event(KeyEvent {
@@ -3710,7 +3748,10 @@ enabled = true
             shift: false,
             alt: false,
         });
-        assert_eq!(app.active_photo().unwrap().edit.aspect, AspectPreset::Ratio1x1);
+        assert_eq!(
+            app.active_photo().unwrap().edit.aspect,
+            AspectPreset::Ratio1x1
+        );
     }
 
     #[test]
@@ -3750,7 +3791,10 @@ enabled = true
             .and_then(|p| app.decode_cache.get_full(&p))
             .is_none()
         {
-            assert!(Instant::now() < deadline, "timed out waiting for JPEG decode");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for JPEG decode"
+            );
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
             out.textures_delta.clear();
             std::thread::sleep(Duration::from_millis(10));
@@ -3940,7 +3984,8 @@ enabled = true
         app.poll_background();
         assert!(app.last_execute_summary().is_some());
 
-        app.last_execute_finished_at = Some(Instant::now() - EXECUTE_TOAST_TTL - Duration::from_millis(50));
+        app.last_execute_finished_at =
+            Some(Instant::now() - EXECUTE_TOAST_TTL - Duration::from_millis(50));
         assert!(app.poll_background());
         assert!(app.last_execute_summary().is_none());
         assert!(app.last_execute_finished_at.is_none());

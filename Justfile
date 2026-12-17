@@ -77,7 +77,19 @@ fmt:
 fmt-check:
     cargo fmt --check
 
-# Run Clippy lints across all targets
+# Run Clippy lints across all targets (warnings denied)
 [group('quality')]
 clippy:
-    cargo clippy --all-targets
+    cargo clippy --all-targets -- -D warnings
+
+# Lint sources (alias for strict Clippy check)
+[group('quality')]
+lint:
+    cargo clippy --all-targets -- -D warnings
+
+# THE gate: fmt-check + lint + build + test; definition of done
+[group('quality')]
+verify: fmt-check
+    @just lint
+    @just build
+    @just test

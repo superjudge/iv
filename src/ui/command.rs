@@ -388,7 +388,13 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "crop",
-        aliases: &["edit", "enter-crop", "enter_crop", "enter-edit", "enter_edit"],
+        aliases: &[
+            "edit",
+            "enter-crop",
+            "enter_crop",
+            "enter-edit",
+            "enter_edit",
+        ],
         usage: ":crop [reset]",
         description: "Enter Crop & Straighten mode or reset crop",
         category: CommandCategory::Edit,
@@ -692,9 +698,7 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
         }
         "filter" => {
             if rest.is_empty() {
-                return Err(
-                    "Usage: filter <all|unhandled|kept|rejected|trash|cycle>".to_string()
-                );
+                return Err("Usage: filter <all|unhandled|kept|rejected|trash|cycle>".to_string());
             }
             match rest.to_ascii_lowercase().as_str() {
                 "all" => Ok(Action::SetFilter(Filter::All)),
@@ -807,18 +811,14 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
             -30.0,
             30.0,
         )?)),
-        "black" | "black-point" | "black_point" => {
-            match parse_level_delta_or_value(&verb, rest)? {
-                Ok(delta) => Ok(Action::AdjustBlackPoint(delta)),
-                Err(val) => Ok(Action::SetBlackPoint(val)),
-            }
-        }
-        "white" | "white-point" | "white_point" => {
-            match parse_level_delta_or_value(&verb, rest)? {
-                Ok(delta) => Ok(Action::AdjustWhitePoint(delta)),
-                Err(val) => Ok(Action::SetWhitePoint(val)),
-            }
-        }
+        "black" | "black-point" | "black_point" => match parse_level_delta_or_value(&verb, rest)? {
+            Ok(delta) => Ok(Action::AdjustBlackPoint(delta)),
+            Err(val) => Ok(Action::SetBlackPoint(val)),
+        },
+        "white" | "white-point" | "white_point" => match parse_level_delta_or_value(&verb, rest)? {
+            Ok(delta) => Ok(Action::AdjustWhitePoint(delta)),
+            Err(val) => Ok(Action::SetWhitePoint(val)),
+        },
         "levels" => match rest.to_ascii_lowercase().as_str() {
             "auto" => Ok(Action::AutoLevels),
             "reset" => Ok(Action::ResetLevels),
@@ -878,7 +878,15 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
 pub fn command_requires_arg(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
-        "filter" | "open" | "rotate" | "exposure" | "straighten" | "aspect" | "black" | "white" | "levels"
+        "filter"
+            | "open"
+            | "rotate"
+            | "exposure"
+            | "straighten"
+            | "aspect"
+            | "black"
+            | "white"
+            | "levels"
     )
 }
 
@@ -949,10 +957,7 @@ mod tests {
         assert_eq!(parse_command(":keep"), Ok(Action::SetMark(Mark::Keep)));
         assert_eq!(parse_command("reject"), Ok(Action::SetMark(Mark::Reject)));
         assert_eq!(parse_command("trash"), Ok(Action::SetMark(Mark::Trash)));
-        assert_eq!(
-            parse_command("unmark"),
-            Ok(Action::SetMark(Mark::Unmarked))
-        );
+        assert_eq!(parse_command("unmark"), Ok(Action::SetMark(Mark::Unmarked)));
         assert_eq!(
             parse_command("filter kept"),
             Ok(Action::SetFilter(Filter::Kept))
@@ -1086,7 +1091,10 @@ mod tests {
             complete_command("sidebar "),
             vec!["sidebar hide", "sidebar show", "sidebar toggle"]
         );
-        assert_eq!(complete_command("rotate c"), vec!["rotate ccw", "rotate cw"]);
+        assert_eq!(
+            complete_command("rotate c"),
+            vec!["rotate ccw", "rotate cw"]
+        );
         assert_eq!(
             complete_command("histogram "),
             vec![

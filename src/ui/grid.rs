@@ -194,8 +194,7 @@ pub fn show_grid_view(
                                 vec2(cell_w - 8.0, thumb_h - 6.0),
                             );
 
-                            let display_path =
-                                photo.jpeg_path.as_ref().or(photo.raw_path.as_ref());
+                            let display_path = photo.jpeg_path.as_ref().or(photo.raw_path.as_ref());
                             let rot = photo.edit.rotate_90 % 4;
                             if let Some(path) = display_path {
                                 let tex_key = (path.clone(), rot);
@@ -213,10 +212,8 @@ pub fn show_grid_view(
                                     {
                                         thumb_failed = true;
                                     } else {
-                                        decode_cache.request_thumbnail(
-                                            path.clone(),
-                                            THUMB_REQUEST_EDGE,
-                                        );
+                                        decode_cache
+                                            .request_thumbnail(path.clone(), THUMB_REQUEST_EDGE);
                                         out.pending_thumbnails += 1;
                                     }
                                 }
@@ -266,7 +263,8 @@ pub fn show_grid_view(
 
                             // Mark indicator dot in top-right corner of thumbnail
                             if let Some(dot_color) = mark_dot_color(photo.mark) {
-                                let dot_center = pos2(thumb_box.right() - 10.0, thumb_box.top() + 10.0);
+                                let dot_center =
+                                    pos2(thumb_box.right() - 10.0, thumb_box.top() + 10.0);
                                 ui.painter().circle_filled(
                                     dot_center,
                                     6.5,
@@ -350,7 +348,13 @@ mod tests {
         };
         let rotated = decoded_to_color_image(&img, 1);
         assert_eq!(rotated.size, [1, 2]);
-        assert_eq!(rotated.pixels[0], Color32::from_rgba_unmultiplied(255, 0, 0, 255));
-        assert_eq!(rotated.pixels[1], Color32::from_rgba_unmultiplied(0, 0, 255, 255));
+        assert_eq!(
+            rotated.pixels[0],
+            Color32::from_rgba_unmultiplied(255, 0, 0, 255)
+        );
+        assert_eq!(
+            rotated.pixels[1],
+            Color32::from_rgba_unmultiplied(0, 0, 255, 255)
+        );
     }
 }

@@ -4,8 +4,8 @@ use crate::config::UxConfig;
 use crate::model::{AspectPreset, Mark};
 
 pub use crate::ui::command::{
-    Action, COMMANDS, CommandCategory, CommandSpec, Filter, command_requires_arg,
-    complete_command, parse_command,
+    Action, COMMANDS, CommandCategory, CommandSpec, Filter, command_requires_arg, complete_command,
+    parse_command,
 };
 
 /// Active modal interaction state.
@@ -428,15 +428,22 @@ impl KeyRouter {
             self.pending_sequence.push_str(&c.to_string());
         }
         for step in &self.chord {
-            self.pending_sequence
-                .push_str(&format_pending_token(step, &self.leader, &self.localleader));
+            self.pending_sequence.push_str(&format_pending_token(
+                step,
+                &self.leader,
+                &self.localleader,
+            ));
         }
     }
 }
 
 /// Parses a human-readable keybinding sequence (e.g. `"gg"`, `"<leader>fk"`, `"<C-d>"`, `"<Tab>"`)
 /// into normalized `KeyEvent` key tokens.
-pub fn parse_key_sequence(raw: &str, leader: &str, localleader: &str) -> Result<Vec<String>, String> {
+pub fn parse_key_sequence(
+    raw: &str,
+    leader: &str,
+    localleader: &str,
+) -> Result<Vec<String>, String> {
     if raw.is_empty() {
         return Err("Empty key sequence".to_string());
     }
@@ -838,9 +845,11 @@ mod tests {
 
     #[test]
     fn leader_and_localleader_chords_and_custom_leader() {
-        let mut ux = UxConfig::default();
-        ux.leader = " ".into();
-        ux.localleader = ",".into();
+        let ux = UxConfig {
+            leader: " ".into(),
+            localleader: ",".into(),
+            ..Default::default()
+        };
         let mut r = KeyRouter::new(&ux);
         assert!(r.handle_key(key(" ")).is_empty());
         assert_eq!(r.pending_sequence(), "<leader>");
@@ -859,9 +868,11 @@ mod tests {
         assert_eq!(r.handle_key(key("h")), vec![Action::ToggleHistogramMode]);
 
         // Custom leader and all filter chords
-        let mut custom = UxConfig::default();
-        custom.leader = ";".into();
-        custom.localleader = "\\".into();
+        let custom = UxConfig {
+            leader: ";".into(),
+            localleader: "\\".into(),
+            ..Default::default()
+        };
         let mut r2 = KeyRouter::new(&custom);
         for (ch, expected) in [
             ("a", Filter::All),
@@ -874,10 +885,7 @@ mod tests {
             assert_eq!(r2.pending_sequence(), "<leader>");
             assert!(r2.handle_key(key("f")).is_empty());
             assert_eq!(r2.pending_sequence(), "<leader>f");
-            assert_eq!(
-                r2.handle_key(key(ch)),
-                vec![Action::SetFilter(expected)]
-            );
+            assert_eq!(r2.handle_key(key(ch)), vec![Action::SetFilter(expected)]);
             assert_eq!(r2.pending_sequence(), "");
         }
 
@@ -891,9 +899,11 @@ mod tests {
         assert_eq!(r2.handle_key(key("c")), vec![Action::EnterCrop]);
 
         // Same leader and localleader still supports <localleader>c
-        let mut same = UxConfig::default();
-        same.leader = ",".into();
-        same.localleader = ",".into();
+        let same = UxConfig {
+            leader: ",".into(),
+            localleader: ",".into(),
+            ..Default::default()
+        };
         let mut r3 = KeyRouter::new(&same);
         assert!(r3.handle_key(key(",")).is_empty());
         assert_eq!(r3.handle_key(key("c")), vec![Action::EnterCrop]);
@@ -1037,24 +1047,12 @@ mod tests {
         assert_eq!(r.handle_key(key("+")), vec![Action::AdjustExposure(0.1)]);
         assert_eq!(r.handle_key(key("-")), vec![Action::AdjustExposure(-0.1)]);
         assert_eq!(r.handle_key(key("b")), vec![Action::AdjustBlackPoint(2)]);
-        assert_eq!(
-            r.handle_key(shift("B")),
-            vec![Action::AdjustBlackPoint(-2)]
-        );
+        assert_eq!(r.handle_key(shift("B")), vec![Action::AdjustBlackPoint(-2)]);
         assert_eq!(r.handle_key(key("w")), vec![Action::AdjustWhitePoint(-2)]);
-        assert_eq!(
-            r.handle_key(shift("W")),
-            vec![Action::AdjustWhitePoint(2)]
-        );
+        assert_eq!(r.handle_key(shift("W")), vec![Action::AdjustWhitePoint(2)]);
         assert_eq!(r.handle_key(shift("A")), vec![Action::AutoLevels]);
-        assert_eq!(
-            r.handle_key(key("]")),
-            vec![Action::AdjustStraighten(0.5)]
-        );
-        assert_eq!(
-            r.handle_key(key("[")),
-            vec![Action::AdjustStraighten(-0.5)]
-        );
+        assert_eq!(r.handle_key(key("]")), vec![Action::AdjustStraighten(0.5)]);
+        assert_eq!(r.handle_key(key("[")), vec![Action::AdjustStraighten(-0.5)]);
         // Bare '0' does nothing so accidental taps never reset edits
         assert!(r.handle_key(key("0")).is_empty());
 
@@ -1140,8 +1138,7 @@ mod tests {
         ux.keymap.insert("n".to_string(), "next".to_string());
         ux.keymap
             .insert("<leader>q".to_string(), ":quit".to_string());
-        ux.keymap
-            .insert("<C-n>".to_string(), ":next 5".to_string());
+        ux.keymap.insert("<C-n>".to_string(), ":next 5".to_string());
         // Unbind default 'd' via "nop" and 'x' via ""
         ux.keymap.insert("d".to_string(), "nop".to_string());
         ux.keymap.insert("x".to_string(), "".to_string());

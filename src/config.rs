@@ -427,7 +427,7 @@ mod tests {
         let (cfg, err) = load_or_init_config(&path);
         assert!(err.is_none());
         assert!(path.exists());
-        assert_eq!(cfg.ux.auto_advance_on_mark, true);
+        assert!(cfg.ux.auto_advance_on_mark);
         assert_eq!(cfg.ux.leader, " ");
         assert_eq!(cfg.ux.localleader, ",");
         assert_eq!(cfg.presets.len(), 3);
