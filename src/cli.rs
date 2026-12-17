@@ -130,7 +130,11 @@ mod tests {
         let dash_args = parse_args_from(["iv", "--", "-my-shoot"]).unwrap();
         let dash_cmd = build_detached_command(Path::new("/usr/bin/iv"), &dash_args);
         let mut child_argv = vec!["iv".to_string()];
-        child_argv.extend(dash_cmd.get_args().map(|s| s.to_string_lossy().into_owned()));
+        child_argv.extend(
+            dash_cmd
+                .get_args()
+                .map(|s| s.to_string_lossy().into_owned()),
+        );
         let reparsed = parse_args_from(child_argv).unwrap();
         assert!(reparsed.detached);
         assert_eq!(reparsed.folder, Some(PathBuf::from("-my-shoot")));

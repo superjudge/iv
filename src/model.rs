@@ -1025,7 +1025,13 @@ mod tests {
     #[test]
     fn switching_aspect_presets_always_fits_original_image_and_free_unlocks() {
         let img_aspect = 1.5; // 3:2
-        let orig = apply_aspect_preset(CropRect::full(), AspectPreset::Original, false, img_aspect, 0.0);
+        let orig = apply_aspect_preset(
+            CropRect::full(),
+            AspectPreset::Original,
+            false,
+            img_aspect,
+            0.0,
+        );
         assert!((orig.w - 1.0).abs() < 1e-5 && (orig.h - 1.0).abs() < 1e-5);
 
         let r4x5 = apply_aspect_preset(orig, AspectPreset::Ratio4x5, true, img_aspect, 0.0);
@@ -1036,7 +1042,8 @@ mod tests {
         let r4x3_land = apply_aspect_preset(r4x5, AspectPreset::Ratio4x3, false, img_aspect, 0.0);
         assert!((r4x3_land.h - 1.0).abs() < 1e-5);
         assert!(((r4x3_land.w * img_aspect) / r4x3_land.h - 4.0 / 3.0).abs() < 1e-5);
-        let r4x3_port = apply_aspect_preset(r4x3_land, AspectPreset::Ratio4x3, true, img_aspect, 0.0);
+        let r4x3_port =
+            apply_aspect_preset(r4x3_land, AspectPreset::Ratio4x3, true, img_aspect, 0.0);
         assert!((r4x3_port.h - 1.0).abs() < 1e-5);
         assert!(((r4x3_port.w * img_aspect) / r4x3_port.h - 3.0 / 4.0).abs() < 1e-5);
 

@@ -97,7 +97,8 @@ impl<V> LruCache<V> {
         } else {
             self.total_bytes = self.total_bytes.saturating_add(size_bytes);
             self.order.insert(new_seq, key.clone());
-            self.entries.insert(key.clone(), (new_seq, size_bytes, value));
+            self.entries
+                .insert(key.clone(), (new_seq, size_bytes, value));
         }
 
         loop {
@@ -201,8 +202,7 @@ impl CacheState {
 
     fn pop_next_job(&mut self) -> Option<WorkerJob> {
         let current_gen = self.current_generation;
-        self.full_queue
-            .retain(|job| job.generation >= current_gen);
+        self.full_queue.retain(|job| job.generation >= current_gen);
 
         // Active-photo priority lane: always runs immediately, never blocked by background jobs.
         if let Some(active_idx) = self
@@ -673,8 +673,12 @@ fn downscale_thumbnail(src: &DecodedImage, max_edge: u32) -> DecodedImage {
         (w, max_edge)
     };
 
-    if let Ok(src_view) = ImageRef::new(src.width, src.height, &src.rgba[..expected_len], PixelType::U8x4)
-    {
+    if let Ok(src_view) = ImageRef::new(
+        src.width,
+        src.height,
+        &src.rgba[..expected_len],
+        PixelType::U8x4,
+    ) {
         let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
         let mut resizer = Resizer::new();
         let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
@@ -914,7 +918,10 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while cache.get_full(&img_path).is_none() {
-            assert!(Instant::now() < deadline, "timed out waiting for ensure_full_requested");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ensure_full_requested"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(repaints.load(Ordering::Relaxed) >= 1);
@@ -942,7 +949,9 @@ mod tests {
 
         record_full_job_outcome(&cache.shared, bad_path.clone(), panic_res);
 
-        let err = cache.get_full_error(&bad_path).expect("panic must record error");
+        let err = cache
+            .get_full_error(&bad_path)
+            .expect("panic must record error");
         assert!(err.contains("decoder panicked: simulated decoder crash"));
         let state = cache.shared.state.lock().unwrap();
         assert!(!state.in_flight_full.contains(&bad_path));

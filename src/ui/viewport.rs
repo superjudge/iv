@@ -399,15 +399,8 @@ fn apply_viewport_pan_delta(
     if delta == Vec2::ZERO || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let preview_u = PhotoUniforms::from_transform(
-        tf,
-        exposure_ev,
-        vp_px,
-        src_size,
-        z_100,
-        state.pan,
-        false,
-    );
+    let preview_u =
+        PhotoUniforms::from_transform(tf, exposure_ev, vp_px, src_size, z_100, state.pan, false);
     state.pan[0] =
         (state.pan[0] + (delta.x / rect.width()) * preview_u.vp_scale[0]).clamp(-0.5, 0.5);
     state.pan[1] =
@@ -795,7 +788,8 @@ mod tests {
                     .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 12.0))
                     .order(egui::Order::Foreground)
                     .show(ui.ctx(), |ui| {
-                        let (_r, _resp) = ui.allocate_exact_size(vec2(300.0, 32.0), egui::Sense::hover());
+                        let (_r, _resp) =
+                            ui.allocate_exact_size(vec2(300.0, 32.0), egui::Sense::hover());
                     });
                 egui::CentralPanel::no_frame().show(ui, |ui| {
                     let _ = show_photo_viewport(
@@ -886,7 +880,15 @@ mod tests {
 
         vp_state.zoom_toggle = true;
         run_scroll(&mut vp_state, vec2(-40.0, -25.0));
-        assert!(vp_state.pan[0] < 0.0, "expected negative pan.x, got {:?}", vp_state.pan);
-        assert!(vp_state.pan[1] < 0.0, "expected negative pan.y, got {:?}", vp_state.pan);
+        assert!(
+            vp_state.pan[0] < 0.0,
+            "expected negative pan.x, got {:?}",
+            vp_state.pan
+        );
+        assert!(
+            vp_state.pan[1] < 0.0,
+            "expected negative pan.y, got {:?}",
+            vp_state.pan
+        );
     }
 }

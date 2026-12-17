@@ -388,7 +388,8 @@ mod tests {
         use crate::shoot::library::ShootSummary;
 
         let ctx = egui::Context::default();
-        let long_rel = "2026/2026-12-13_very_long_catalog_name_with_extra_details_that_exceeds_sidebar_width";
+        let long_rel =
+            "2026/2026-12-13_very_long_catalog_name_with_extra_details_that_exceeds_sidebar_width";
         let drives = vec![LibraryDriveState {
             name: "VeryLongDriveName2026_External_USB_Archive".into(),
             root_path: PathBuf::from("/mnt/usb2026"),
@@ -461,7 +462,15 @@ mod tests {
                         .layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE)
                         .size()
                         .x;
-                    for max_w in [0.0, 2.0, 6.0, 10.0, (full_w - 0.5).max(0.0), full_w, full_w + 10.0] {
+                    for max_w in [
+                        0.0,
+                        2.0,
+                        6.0,
+                        10.0,
+                        (full_w - 0.5).max(0.0),
+                        full_w,
+                        full_w + 10.0,
+                    ] {
                         let res = truncate_text_to_width(ui.painter(), s, &font, max_w);
                         let res_w = ui
                             .painter()

@@ -437,7 +437,9 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
 
 fn rational_from_f32(val: f32) -> Rational {
     const SCALE: u64 = 1000;
-    let scaled = (f64::from(val) * SCALE as f64).round().clamp(1.0, f64::from(u32::MAX));
+    let scaled = (f64::from(val) * SCALE as f64)
+        .round()
+        .clamp(1.0, f64::from(u32::MAX));
     let raw_num = scaled as u64;
     let g = gcd_u64(raw_num, SCALE);
     let num = (raw_num / g).min(u64::from(u32::MAX)) as u32;
@@ -617,7 +619,10 @@ pub fn export_photo_atomic(
     let encoded = match preset.format {
         ExportFormat::Jpeg => {
             let w_u16 = u16::try_from(rendered.width).map_err(|_| {
-                ExportError::InvalidDimensions(format!("JPEG width {} exceeds 65535", rendered.width))
+                ExportError::InvalidDimensions(format!(
+                    "JPEG width {} exceeds 65535",
+                    rendered.width
+                ))
             })?;
             let h_u16 = u16::try_from(rendered.height).map_err(|_| {
                 ExportError::InvalidDimensions(format!(
@@ -707,7 +712,9 @@ mod tests {
             .collect();
         let mut out = Vec::new();
         let encoder = Encoder::new(&mut out, 90);
-        encoder.encode(&luma, width, height, ColorType::Luma).unwrap();
+        encoder
+            .encode(&luma, width, height, ColorType::Luma)
+            .unwrap();
         out
     }
 
@@ -828,9 +835,14 @@ mod tests {
             border_pct: 0,
         };
 
-        let filename =
-            export_photo_atomic(&src_path, &EditParams::default(), &preset, &out_dir, "portrait")
-                .unwrap();
+        let filename = export_photo_atomic(
+            &src_path,
+            &EditParams::default(),
+            &preset,
+            &out_dir,
+            "portrait",
+        )
+        .unwrap();
         assert_eq!(filename, "portrait.jpg");
 
         let out_path = out_dir.join(&filename);
@@ -855,8 +867,16 @@ mod tests {
         assert!(parsed.get_field(Tag::GPSLatitude, In::PRIMARY).is_none());
         assert!(parsed.get_field(Tag::GPSLongitude, In::PRIMARY).is_none());
         assert!(parsed.get_field(Tag::GPSLatitudeRef, In::PRIMARY).is_none());
-        assert!(parsed.get_field(Tag::GPSLongitudeRef, In::PRIMARY).is_none());
-        assert!(parsed.get_field(Tag::GPSInfoIFDPointer, In::PRIMARY).is_none());
+        assert!(
+            parsed
+                .get_field(Tag::GPSLongitudeRef, In::PRIMARY)
+                .is_none()
+        );
+        assert!(
+            parsed
+                .get_field(Tag::GPSInfoIFDPointer, In::PRIMARY)
+                .is_none()
+        );
         assert!(parsed.fields().all(|f| f.ifd_num == In::PRIMARY));
 
         let header = read_exif_header(&out_path);
@@ -1191,14 +1211,9 @@ mod tests {
                 background: None,
                 border_pct: 0,
             };
-            let out_name = export_photo_atomic(
-                &src_path,
-                &EditParams::default(),
-                &preset,
-                &out_dir,
-                name,
-            )
-            .unwrap();
+            let out_name =
+                export_photo_atomic(&src_path, &EditParams::default(), &preset, &out_dir, name)
+                    .unwrap();
             let file = std::fs::File::open(out_dir.join(out_name)).unwrap();
             assert!(
                 Reader::new()

@@ -89,12 +89,7 @@ fn add_histogram_area_mesh(
     painter.add(Shape::mesh(mesh));
 }
 
-fn draw_level_triangle(
-    painter: &egui::Painter,
-    apex: Pos2,
-    fill: Color32,
-    stroke: Stroke,
-) {
+fn draw_level_triangle(painter: &egui::Painter, apex: Pos2, fill: Color32, stroke: Stroke) {
     let pts = vec![
         apex,
         pos2(apex.x - 5.5, apex.y + 9.5),
@@ -108,7 +103,7 @@ fn draw_histogram_widget(
     widget_id: Id,
     hist: Option<&HistogramData>,
     mode: HistogramMode,
-    mut interactive_levels: Option<&mut EditParams>,
+    interactive_levels: Option<&mut EditParams>,
     show_close_button: bool,
 ) -> HistogramWidgetResult {
     let mut res = HistogramWidgetResult::default();
@@ -240,7 +235,7 @@ fn draw_histogram_widget(
         );
     }
 
-    if let Some(edit) = interactive_levels.as_deref_mut() {
+    if let Some(edit) = interactive_levels {
         let bp = edit.black_point.clamp(0.0, 1.0);
         let wp = edit.white_point.clamp(0.0, 1.0);
         if edit.black_level_u8() > 0 {
@@ -296,8 +291,8 @@ fn draw_histogram_widget(
             active_handle = 0;
         } else {
             if track_resp.drag_started()
-                && let Some(pos) = ui
-                    .input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
+                && let Some(pos) =
+                    ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()))
             {
                 let d_black = (pos.x - black_x).abs();
                 let d_white = (pos.x - white_x).abs();
@@ -442,7 +437,9 @@ pub fn show_histogram_overlay(
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .small_button("Auto (A)")
-                                    .on_hover_text("Auto-set black & white points from histogram (A)")
+                                    .on_hover_text(
+                                        "Auto-set black & white points from histogram (A)",
+                                    )
                                     .clicked()
                                 {
                                     out.auto_levels_requested = true;
@@ -501,11 +498,7 @@ pub fn format_exif_line(exif: &ExifSummary, capture_time: Option<NaiveDateTime>)
 /// Renders the non-crashing `config.toml` parse/IO error banner at the top of the window.
 ///
 /// Returns `true` if the user dismissed the banner.
-pub fn show_config_error_banner(
-    ui: &mut egui::Ui,
-    error_msg: &str,
-    config_path: &Path,
-) -> bool {
+pub fn show_config_error_banner(ui: &mut egui::Ui, error_msg: &str, config_path: &Path) -> bool {
     let mut dismissed = false;
     Panel::top("config_error_banner")
         .frame(
@@ -611,7 +604,11 @@ pub fn show_execute_toast(
                             } else {
                                 Color32::from_rgb(74, 222, 128)
                             };
-                            ui.label(RichText::new("Execute finished").strong().color(title_color));
+                            ui.label(
+                                RichText::new("Execute finished")
+                                    .strong()
+                                    .color(title_color),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("×").clicked() {
                                     dismiss = true;
@@ -975,14 +972,13 @@ pub fn show_status_bar(
                             .and_then(|p| p.file_name())
                             .and_then(|n| n.to_str())
                             .unwrap_or(&photo.stem);
-                        let pair_suffix =
-                            if photo.jpeg_path.is_some() && photo.raw_path.is_some() {
-                                " +RAW"
-                            } else if photo.jpeg_path.is_none() && photo.raw_path.is_some() {
-                                " [RAW]"
-                            } else {
-                                ""
-                            };
+                        let pair_suffix = if photo.jpeg_path.is_some() && photo.raw_path.is_some() {
+                            " +RAW"
+                        } else if photo.jpeg_path.is_none() && photo.raw_path.is_some() {
+                            " [RAW]"
+                        } else {
+                            ""
+                        };
                         ui.label(
                             RichText::new(format!("{name}{pair_suffix}"))
                                 .monospace()
@@ -1140,10 +1136,9 @@ pub fn show_status_bar(
                     } else {
                         Color32::from_rgb(38, 44, 54)
                     };
-                    let exec_btn = Button::new(
-                        RichText::new(exec_text).size(11.0).color(Color32::WHITE),
-                    )
-                    .fill(exec_fill);
+                    let exec_btn =
+                        Button::new(RichText::new(exec_text).size(11.0).color(Color32::WHITE))
+                            .fill(exec_fill);
                     if ui
                         .add_enabled(!execute_in_flight && pending_execute_count > 0, exec_btn)
                         .on_hover_text("Run file moves and exports (<leader>x / :w)")
@@ -1413,7 +1408,8 @@ mod tests {
     #[test]
     fn config_banner_keeps_dismiss_visible_in_narrow_window_and_toast_caps_errors() {
         let ctx1 = egui::Context::default();
-        let long_path = Path::new("/very/long/nested/config/directory/that/would/overflow/config.toml");
+        let long_path =
+            Path::new("/very/long/nested/config/directory/that/would/overflow/config.toml");
         let mut out1 = egui::FullOutput::default();
         for _ in 0..3 {
             let raw = egui::RawInput {
@@ -1531,11 +1527,13 @@ mod tests {
 
     #[test]
     fn status_bar_shows_inline_edit_summary_and_original_peek_badge() {
-        use std::path::PathBuf;
         use crate::model::FolderSlot;
+        use std::path::PathBuf;
 
-        let mut edit = EditParams::default();
-        edit.exposure_ev = 0.4;
+        let mut edit = EditParams {
+            exposure_ev: 0.4,
+            ..Default::default()
+        };
         edit.set_black_level_u8(8);
         edit.set_white_level_u8(246);
         let photo = PhotoItem {
@@ -1596,7 +1594,9 @@ mod tests {
 
         let edited_texts = run_bar(false);
         assert!(
-            edited_texts.iter().any(|t| t.contains("+0.40 EV · B 8 / W 246")),
+            edited_texts
+                .iter()
+                .any(|t| t.contains("+0.40 EV · B 8 / W 246")),
             "expected inline edit summary in status bar, got: {edited_texts:?}"
         );
 

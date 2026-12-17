@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use exif::{Field, In, Reader, Rational, Tag, Value};
+use exif::{Field, In, Rational, Reader, Tag, Value};
 use img_parts::ImageEXIF;
 use img_parts::jpeg::Jpeg;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
@@ -293,10 +293,26 @@ fn end_to_end_shoot_workflow_presets_idempotency_and_offline_usb() {
     assert!(!shoot_dir.join(MANIFEST_FILENAME).exists());
     assert_eq!(shoot.photos.len(), 4);
 
-    let idx_0001 = shoot.photos.iter().position(|p| p.stem == "DSCF0001").unwrap();
-    let idx_ricoh = shoot.photos.iter().position(|p| p.stem == "R0000001").unwrap();
-    let idx_0002 = shoot.photos.iter().position(|p| p.stem == "DSCF0002").unwrap();
-    let idx_0003 = shoot.photos.iter().position(|p| p.stem == "DSCF0003").unwrap();
+    let idx_0001 = shoot
+        .photos
+        .iter()
+        .position(|p| p.stem == "DSCF0001")
+        .unwrap();
+    let idx_ricoh = shoot
+        .photos
+        .iter()
+        .position(|p| p.stem == "R0000001")
+        .unwrap();
+    let idx_0002 = shoot
+        .photos
+        .iter()
+        .position(|p| p.stem == "DSCF0002")
+        .unwrap();
+    let idx_0003 = shoot
+        .photos
+        .iter()
+        .position(|p| p.stem == "DSCF0003")
+        .unwrap();
 
     // DSCF0001 is upright 80x120 (portrait aspect = 80 / 120)
     let decoded_0001 = decode_photo_file(&shoot_dir.join("DSCF0001.JPG")).unwrap();
@@ -382,16 +398,39 @@ fn end_to_end_shoot_workflow_presets_idempotency_and_offline_usb() {
             .and_then(|f| f.value.get_uint(0)),
         Some(1)
     );
-    assert!(exif_parsed.get_field(Tag::GPSLatitude, In::PRIMARY).is_none());
-    assert!(exif_parsed.get_field(Tag::GPSLongitude, In::PRIMARY).is_none());
-    assert!(exif_parsed.get_field(Tag::GPSLatitudeRef, In::PRIMARY).is_none());
-    assert!(exif_parsed.get_field(Tag::GPSLongitudeRef, In::PRIMARY).is_none());
-    assert!(exif_parsed.get_field(Tag::GPSInfoIFDPointer, In::PRIMARY).is_none());
+    assert!(
+        exif_parsed
+            .get_field(Tag::GPSLatitude, In::PRIMARY)
+            .is_none()
+    );
+    assert!(
+        exif_parsed
+            .get_field(Tag::GPSLongitude, In::PRIMARY)
+            .is_none()
+    );
+    assert!(
+        exif_parsed
+            .get_field(Tag::GPSLatitudeRef, In::PRIMARY)
+            .is_none()
+    );
+    assert!(
+        exif_parsed
+            .get_field(Tag::GPSLongitudeRef, In::PRIMARY)
+            .is_none()
+    );
+    assert!(
+        exif_parsed
+            .get_field(Tag::GPSInfoIFDPointer, In::PRIMARY)
+            .is_none()
+    );
 
     let decoded_exp_jpg = decode_photo_file(&exp_0001_jpg).unwrap();
     assert!(decoded_exp_jpg.height > decoded_exp_jpg.width);
     let exp_ratio = decoded_exp_jpg.width as f32 / decoded_exp_jpg.height as f32;
-    assert!((exp_ratio - 0.8).abs() < 0.05, "expected ~4:5, got {exp_ratio}");
+    assert!(
+        (exp_ratio - 0.8).abs() < 0.05,
+        "expected ~4:5, got {exp_ratio}"
+    );
 
     // Verify R0000001.webp decodes cleanly
     let webp_bytes = std::fs::read(&exp_ricoh_webp).unwrap();
@@ -439,7 +478,10 @@ fn headless_iv_app_drives_vi_culling_edits_execute_and_flush() {
     let img_a = make_portrait_exif_jpeg(64, 48, "2026:12:13 10:00:01");
     let img_b = make_grayscale_ricoh_jpeg(64, 48, "2026:12:13 10:00:02");
     write_file(&shoot_dir.join("DSCF0001.JPG"), &img_a);
-    write_file(&shoot_dir.join("DSCF0001.RAF"), &make_minimal_fuji_raf(&img_a));
+    write_file(
+        &shoot_dir.join("DSCF0001.RAF"),
+        &make_minimal_fuji_raf(&img_a),
+    );
     write_file(&shoot_dir.join("R0000001.JPG"), &img_b);
 
     let cfg = Config {

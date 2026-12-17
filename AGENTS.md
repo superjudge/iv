@@ -1,5 +1,8 @@
 # Repository Agent Instructions
 
+Process: popperpowers
+Isolation mode: branch
+
 ## Semantic Versioning
 
 - `Cargo.toml` (`package.version`) is the single source of truth for `iv`'s version (surfaced by both `iv --version` and the GUI).
