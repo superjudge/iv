@@ -242,8 +242,8 @@ None.
 | ------- | ----------------------------- | ------------------------ | ------- |
 | INV-1   | `src/fs_atomic.rs` (`write_bytes_atomic`), callers in `config.rs`, `shoot/manifest.rs`, `shoot/library.rs`, `export.rs` | `fs_atomic::tests::{write_bytes_atomic_respects_create_parents_false_and_cleans_up_temp_files, write_bytes_atomic_supports_concurrent_writers_to_same_target}` | verified |
 | INV-2   | `src/shoot/mod.rs` (`Shoot::pending_change_count`, `is_safe_path_component` guards) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
-| INV-3   |                               |                          | pending |
-| INV-4   |                               |                          | pending |
+| INV-3   | `src/decode/mod.rs` (`checked_rgba_len`, `fit_dimensions_to_max`, `resize_rgba_bilinear`) & `decode::cache` / `gpu` / `export` callers | `decode::tests::shared_bilinear_resize_and_bounds_helpers_handle_valid_and_extreme_inputs` | verified |
+| INV-4   | `src/model.rs` (`AspectPreset::next`, `rotated_dims`, `rotated_aspect`), `src/shoot/mod.rs` (`PhotoItem::display_path`) | `model::tests::aspect_next_cycles_all_presets_and_rotated_aspect_guards_zero_dims` + `cargo clippy` | verified |
 | INV-5   |                               |                          | pending |
 | INV-6   |                               |                          | pending |
 | INV-7   |                               |                          | pending |
@@ -255,8 +255,8 @@ None.
 | EDGE-5  | `src/fs_atomic.rs` (`create_parents == false` branch) | `fs_atomic::tests::write_bytes_atomic_respects_create_parents_false_and_cleans_up_temp_files` | verified |
 | EDGE-6  | `src/fs_atomic.rs` (`resolve_target` `""` / `"/"` / `""` filename) | `fs_atomic::tests::write_bytes_atomic_handles_bare_filenames_and_rejects_paths_without_filename` | verified |
 | EDGE-7  | `src/fs_atomic.rs` (`TEMP_SEQ: AtomicU64` + 32 `create_new` attempts) | `fs_atomic::tests::write_bytes_atomic_supports_concurrent_writers_to_same_target` | verified |
-| EDGE-8  |                               |                          | pending |
-| EDGE-9  |                               |                          | pending |
-| EDGE-10 |                               |                          | pending |
+| EDGE-8  | `src/decode/cache.rs` (`downscale_thumbnail` calling `checked_rgba_len`) | `decode::cache::tests::downscale_thumbnail_handles_overflow_and_short_buffer_without_panicking` | verified |
+| EDGE-9  | `src/export.rs` (`scaled_dimensions_for_long_edge` zero/positive guards) | `export::tests::render_for_preset_bounds_extreme_dimensions_and_preserves_40_to_1_framing` | verified |
+| EDGE-10 | `src/model.rs` (`rotated_aspect` `.max(1)` denominator clamp) | `model::tests::aspect_next_cycles_all_presets_and_rotated_aspect_guards_zero_dims` | verified |
 | EDGE-11 |                               |                          | pending |
 | EDGE-12 |                               |                          | pending |

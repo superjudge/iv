@@ -416,7 +416,7 @@ impl KeyRouter {
                 Action::ExitToNormal
             }
             Action::CycleAspect => {
-                self.current_aspect = next_aspect_preset(self.current_aspect);
+                self.current_aspect = self.current_aspect.next();
                 Action::SetAspect(self.current_aspect)
             }
             Action::SetAspect(preset) => {
@@ -791,18 +791,6 @@ fn single_ascii_digit(k: &str) -> Option<usize> {
         }
     }
     None
-}
-
-fn next_aspect_preset(current: AspectPreset) -> AspectPreset {
-    match current {
-        AspectPreset::Free => AspectPreset::Original,
-        AspectPreset::Original => AspectPreset::Ratio4x5,
-        AspectPreset::Ratio4x5 => AspectPreset::Ratio1x1,
-        AspectPreset::Ratio1x1 => AspectPreset::Ratio4x3,
-        AspectPreset::Ratio4x3 => AspectPreset::Ratio3x2,
-        AspectPreset::Ratio3x2 => AspectPreset::Ratio16x9,
-        AspectPreset::Ratio16x9 => AspectPreset::Free,
-    }
 }
 
 #[cfg(test)]

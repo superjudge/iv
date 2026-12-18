@@ -5,7 +5,7 @@ use egui::{Align, Align2, Color32, CornerRadius, Rect, Sense, Stroke, TextureHan
 
 use crate::decode::DecodedImage;
 use crate::decode::cache::DecodeCache;
-use crate::model::Mark;
+use crate::model::{Mark, rotated_dims};
 use crate::shoot::PhotoItem;
 
 const TARGET_CELL_WIDTH: f32 = 220.0;
@@ -58,7 +58,8 @@ pub fn decoded_to_color_image(img: &DecodedImage, rotate_90: u8) -> egui::ColorI
         return egui::ColorImage::from_rgba_unmultiplied([w, h], &img.rgba[..expected]);
     }
 
-    let (ow, oh) = if rot % 2 == 1 { (h, w) } else { (w, h) };
+    let (ow_u32, oh_u32) = rotated_dims(img.width, img.height, rot);
+    let (ow, oh) = (ow_u32 as usize, oh_u32 as usize);
     let mut rotated = vec![0u8; expected];
     let src = &img.rgba[..expected];
     for oy in 0..oh {
@@ -196,10 +197,9 @@ pub fn show_grid_view(
                                 vec2(cell_w - 8.0, thumb_h - 6.0),
                             );
 
-                            let display_path = photo.jpeg_path.as_ref().or(photo.raw_path.as_ref());
                             let rot = photo.edit.rotate_90 % 4;
-                            if let Some(path) = display_path {
-                                let tex_key = (path.clone(), rot);
+                            if let Some(path) = photo.display_path() {
+                                let tex_key = (path.to_path_buf(), rot);
                                 let mut thumb_failed = false;
                                 if !state.textures.contains_key(&tex_key) {
                                     if let Some(thumb) = decode_cache.get_thumbnail(path) {
@@ -214,8 +214,10 @@ pub fn show_grid_view(
                                     {
                                         thumb_failed = true;
                                     } else {
-                                        decode_cache
-                                            .request_thumbnail(path.clone(), THUMB_REQUEST_EDGE);
+                                        decode_cache.request_thumbnail(
+                                            path.to_path_buf(),
+                                            THUMB_REQUEST_EDGE,
+                                        );
                                         out.pending_thumbnails += 1;
                                     }
                                 }

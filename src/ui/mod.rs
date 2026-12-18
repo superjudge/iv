@@ -21,6 +21,7 @@ use crate::decode::{ExifHeader, read_exif_header};
 use crate::histogram::{HistogramData, HistogramMode, compute_auto_levels, compute_histogram};
 use crate::model::{
     AspectPreset, EditParams, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
+    rotated_aspect,
 };
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
 use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
@@ -42,14 +43,6 @@ const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_MSG_TTL: Duration = Duration::from_secs(5);
 const EXECUTE_TOAST_TTL: Duration = Duration::from_secs(3);
 
-fn photo_display_path(photo: &PhotoItem) -> Option<PathBuf> {
-    photo
-        .jpeg_path
-        .as_ref()
-        .or(photo.raw_path.as_ref())
-        .cloned()
-}
-
 fn photo_matches_filter(photo: &PhotoItem, filter: Filter) -> bool {
     match filter {
         Filter::All => true,
@@ -58,15 +51,6 @@ fn photo_matches_filter(photo: &PhotoItem, filter: Filter) -> bool {
         Filter::Rejected => photo.mark == Mark::Reject,
         Filter::Trash => photo.mark == Mark::Trash,
     }
-}
-
-fn rotated_aspect(upright_dims: (u32, u32), rotate_90: u8) -> f32 {
-    let (w, h) = if rotate_90 % 2 == 1 {
-        (upright_dims.1, upright_dims.0)
-    } else {
-        upright_dims
-    };
-    (w.max(1) as f32) / (h.max(1) as f32)
 }
 
 fn round_ev(ev: f32) -> f32 {
@@ -925,15 +909,7 @@ impl IvApp {
             }
             Action::CycleAspect => {
                 if !sidebar_nav && let Some(photo) = self.active_photo() {
-                    let next = match photo.edit.aspect {
-                        AspectPreset::Free => AspectPreset::Original,
-                        AspectPreset::Original => AspectPreset::Ratio4x5,
-                        AspectPreset::Ratio4x5 => AspectPreset::Ratio1x1,
-                        AspectPreset::Ratio1x1 => AspectPreset::Ratio4x3,
-                        AspectPreset::Ratio4x3 => AspectPreset::Ratio3x2,
-                        AspectPreset::Ratio3x2 => AspectPreset::Ratio16x9,
-                        AspectPreset::Ratio16x9 => AspectPreset::Free,
-                    };
+                    let next = photo.edit.aspect.next();
                     self.apply_action(Action::SetAspect(next));
                 }
             }
@@ -1214,12 +1190,7 @@ impl IvApp {
         {
             return;
         }
-        if let Some(path) = photo
-            .jpeg_path
-            .as_deref()
-            .or(photo.raw_path.as_deref())
-            .filter(|p| p.is_file())
-        {
+        if let Some(path) = photo.display_path().filter(|p| p.is_file()) {
             let header = read_exif_header(path);
             if photo.capture_time.is_none() && header.capture_time.is_some() {
                 photo.capture_time = header.capture_time;
@@ -1360,12 +1331,12 @@ impl IvApp {
 
     fn active_upright_dims(&self) -> (u32, u32) {
         if let Some(photo) = self.active_photo()
-            && let Some(path) = photo_display_path(photo)
+            && let Some(path) = photo.display_path()
         {
-            if let Some(img) = self.decode_cache.get_full(&path) {
+            if let Some(img) = self.decode_cache.get_full(path) {
                 return (img.width, img.height);
             }
-            if let Some(thumb) = self.decode_cache.get_thumbnail(&path) {
+            if let Some(thumb) = self.decode_cache.get_thumbnail(path) {
                 return (thumb.width, thumb.height);
             }
         }
@@ -1373,12 +1344,12 @@ impl IvApp {
     }
 
     fn active_decoded_or_thumb(&self, photo: &PhotoItem) -> Option<(Arc<DecodedImage>, bool)> {
-        let path = photo_display_path(photo)?;
-        if let Some(full) = self.decode_cache.get_full(&path) {
+        let path = photo.display_path()?;
+        if let Some(full) = self.decode_cache.get_full(path) {
             return Some((full, false));
         }
         self.decode_cache
-            .get_thumbnail(&path)
+            .get_thumbnail(path)
             .map(|thumb| (thumb, true))
     }
 
@@ -1848,7 +1819,7 @@ impl IvApp {
         }
         let paths: Vec<Option<PathBuf>> = filtered
             .iter()
-            .map(|&idx| photo_display_path(&shoot.photos[idx]))
+            .map(|&idx| shoot.photos[idx].display_path().map(Path::to_path_buf))
             .collect();
         let active_pos = self
             .active_idx
@@ -2233,7 +2204,7 @@ impl IvApp {
             }
 
             if let Some(active) = self.active_photo().cloned() {
-                let display_path = photo_display_path(&active);
+                let display_path = active.display_path().map(Path::to_path_buf);
                 let cached_img = display_path
                     .as_deref()
                     .and_then(|p| self.decode_cache.get_full(p));
@@ -3793,7 +3764,7 @@ enabled = true
         let deadline = Instant::now() + Duration::from_secs(5);
         while app
             .active_photo()
-            .and_then(photo_display_path)
+            .and_then(|p| p.display_path().map(Path::to_path_buf))
             .and_then(|p| app.decode_cache.get_full(&p))
             .is_none()
         {

@@ -10,6 +10,7 @@ use egui::{
 use crate::histogram::{HistogramData, HistogramMode};
 use crate::model::{
     AspectPreset, EditParams, ExifSummary, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
+    rotated_aspect,
 };
 use crate::shoot::PhotoItem;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
@@ -675,15 +676,6 @@ pub fn show_execute_toast(
     dismiss
 }
 
-fn rotated_aspect(upright_dims: (u32, u32), rotate_90: u8) -> f32 {
-    let (w, h) = if rotate_90 % 2 == 1 {
-        (upright_dims.1, upright_dims.0)
-    } else {
-        upright_dims
-    };
-    (w.max(1) as f32) / (h.max(1) as f32)
-}
-
 /// Rotates `edit` by `delta_steps` (mod 4) clockwise 90° steps and clamps/re-applies `crop`
 /// against the new rotated dimensions and active `AspectPreset`.
 pub fn apply_rotate_90_step(edit: &mut EditParams, delta_steps: u8, upright_dims: (u32, u32)) {
@@ -966,9 +958,7 @@ pub fn show_status_bar(
                     if let Some(photo) = active_photo {
                         ui.separator();
                         let name = photo
-                            .jpeg_path
-                            .as_deref()
-                            .or(photo.raw_path.as_deref())
+                            .display_path()
                             .and_then(|p| p.file_name())
                             .and_then(|n| n.to_str())
                             .unwrap_or(&photo.stem);

@@ -236,10 +236,7 @@ fn checked_rgba_len(w: u32, h: u32) -> Result<usize, ExportError> {
             "{w}x{h} outside 1..={MAX_EXPORT_DIMENSION}"
         )));
     }
-    usize::try_from(w)
-        .ok()
-        .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
-        .and_then(|px| px.checked_mul(4))
+    crate::decode::checked_rgba_len(w, h)
         .ok_or_else(|| ExportError::InvalidDimensions(format!("{w}x{h} RGBA size overflow")))
 }
 
@@ -310,21 +307,10 @@ fn resize_rgba_lanczos(
 }
 
 fn scaled_dimensions_for_long_edge(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
-    let long_edge = w.max(h);
-    if max_long_edge > 0 && long_edge > max_long_edge {
-        if w >= h {
-            let dst_h = ((f64::from(h) * f64::from(max_long_edge)) / f64::from(w))
-                .round()
-                .max(1.0) as u32;
-            (max_long_edge, dst_h)
-        } else {
-            let dst_w = ((f64::from(w) * f64::from(max_long_edge)) / f64::from(h))
-                .round()
-                .max(1.0) as u32;
-            (dst_w, max_long_edge)
-        }
-    } else {
+    if max_long_edge == 0 || w == 0 || h == 0 {
         (w, h)
+    } else {
+        crate::decode::fit_dimensions_to_max(w, h, max_long_edge).unwrap_or((w, h))
     }
 }
 
@@ -1778,5 +1764,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!((rendered.width, rendered.height), (4420, 111));
+
+        // CR-0002 EDGE-9: zero max_long_edge or zero dims preserve input dimensions; positive delegates cleanly
+        assert_eq!(scaled_dimensions_for_long_edge(1200, 800, 0), (1200, 800));
+        assert_eq!(scaled_dimensions_for_long_edge(0, 800, 400), (0, 800));
+        assert_eq!(scaled_dimensions_for_long_edge(800, 0, 400), (800, 0));
+        assert_eq!(scaled_dimensions_for_long_edge(1200, 800, 600), (600, 400));
     }
 }
