@@ -565,8 +565,17 @@ impl IvApp {
 
     /// Processes one `KeyEvent` through `KeyRouter` and applies any emitted actions.
     pub fn handle_key_event(&mut self, ev: KeyEvent) {
+        let prev_mode = self.key_router.mode();
+        let sidebar_blocking_crop = prev_mode == Mode::Normal
+            && self.sidebar_open
+            && self.sidebar_focused
+            && !self.help_open;
         let actions = self.key_router.handle_key(ev);
         for action in actions {
+            if sidebar_blocking_crop && matches!(action, Action::EnterCrop) {
+                self.exit_crop_mode();
+                continue;
+            }
             self.apply_action(action);
         }
     }
@@ -782,22 +791,22 @@ impl IvApp {
                 self.sidebar_focused = false;
             }
             Action::EnterCrop => {
-                if sidebar_nav {
-                    return;
-                }
                 self.help_open = false;
                 if let Some(photo) = self.active_photo().cloned() {
                     if photo.jpeg_path.is_none() {
-                        self.exit_crop_mode();
+                        self.key_router.exit_to_normal();
+                        self.straighten_dragging = false;
                         self.set_status("RAW-only photo: cropping disabled (no JPEG)");
                     } else {
                         self.sidebar_focused = false;
                         self.grid_view = false;
                         self.viewport.reset_view();
+                        self.key_router.enter_crop();
                         self.key_router.set_aspect(photo.edit.aspect);
                     }
                 } else {
-                    self.exit_crop_mode();
+                    self.key_router.exit_to_normal();
+                    self.straighten_dragging = false;
                     self.set_status("No photo selected to crop");
                 }
             }
@@ -1352,9 +1361,13 @@ impl IvApp {
     fn active_upright_dims(&self) -> (u32, u32) {
         if let Some(photo) = self.active_photo()
             && let Some(path) = photo_display_path(photo)
-            && let Some(img) = self.decode_cache.get_full(&path)
         {
-            return (img.width, img.height);
+            if let Some(img) = self.decode_cache.get_full(&path) {
+                return (img.width, img.height);
+            }
+            if let Some(thumb) = self.decode_cache.get_thumbnail(&path) {
+                return (thumb.width, thumb.height);
+            }
         }
         (3, 2)
     }
@@ -1469,12 +1482,7 @@ impl IvApp {
 
     fn exit_crop_mode(&mut self) {
         if self.key_router.mode() == Mode::Crop {
-            let _ = self.key_router.handle_key(KeyEvent {
-                key: "Escape".to_string(),
-                ctrl: false,
-                shift: false,
-                alt: false,
-            });
+            self.key_router.exit_to_normal();
         }
         self.straighten_dragging = false;
     }
@@ -1603,7 +1611,8 @@ impl IvApp {
         }
         self.exif_scan_generation.fetch_add(1, Ordering::Relaxed);
         self.exif_scan_rx = None;
-        self.decode_cache.clear_failures();
+        self.decode_cache.clear_all();
+        self.cached_histogram = None;
         self.lazy_exif_checked.clear();
         let mut shoot_reloaded = false;
         let mut shoot_err: Option<String> = None;
@@ -2022,14 +2031,7 @@ impl IvApp {
             StatusBarAction::ToggleGrid => self.apply_action(Action::ToggleGrid),
             StatusBarAction::ToggleCrop => {
                 self.sidebar_focused = false;
-                if self.key_router.mode() == Mode::Normal {
-                    self.handle_key_event(KeyEvent {
-                        key: "c".to_string(),
-                        ctrl: false,
-                        shift: false,
-                        alt: false,
-                    });
-                }
+                self.apply_action(Action::EnterCrop);
             }
             StatusBarAction::CycleFilter => self.cycle_filter(),
             StatusBarAction::Execute => self.apply_action(Action::Execute),
@@ -2201,6 +2203,7 @@ impl IvApp {
             }
 
             if self.grid_view {
+                let filtered = self.filtered_indices();
                 let shoot = self.shoot.as_ref().unwrap();
                 let scroll_flag = std::mem::take(&mut self.scroll_grid_to_active);
                 let grid_out = show_grid_view(
@@ -2741,9 +2744,11 @@ mod tests {
             out
         };
 
-        // Wait for single-view full decode failure to settle
+        // Wait for single-view full decode failure and worker quiescence
         let deadline = Instant::now() + Duration::from_secs(5);
-        while app.decode_cache.get_full_error(&bad_path).is_none() {
+        while app.decode_cache.get_full_error(&bad_path).is_none()
+            || app.decode_cache.has_pending_work()
+        {
             app.poll_background();
             assert!(
                 Instant::now() < deadline,
@@ -2783,6 +2788,7 @@ mod tests {
         while !app
             .decode_cache
             .is_thumb_failed(&bad_path, grid::THUMB_REQUEST_EDGE)
+            || app.decode_cache.has_pending_work()
         {
             app.poll_background();
             assert!(
@@ -4002,5 +4008,274 @@ enabled = true
         app.last_execute_finished_at = None;
         app.poll_background();
         assert!(app.last_execute_summary().is_some());
+    }
+
+    // CR-0001 INV-7, TR-1, TR-2, TR-3, TR-4, TR-5, EDGE-5..EDGE-10
+    #[test]
+    fn crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use std::collections::BTreeMap;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let mut jpg = Vec::new();
+        Encoder::new(&mut jpg, 85)
+            .encode(&[120u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(shoot_dir.join("IMG_1.JPG"), &jpg).unwrap();
+        std::fs::write(shoot_dir.join("RAW_ONLY.RAF"), b"DUMMY_RAW").unwrap();
+
+        let mut keymap = BTreeMap::new();
+        keymap.insert("c".to_string(), "nop".to_string());
+        let mut crop_keymap = BTreeMap::new();
+        crop_keymap.insert("Escape".to_string(), "nop".to_string());
+        let cfg = Config {
+            ux: crate::config::UxConfig {
+                keymap,
+                crop_keymap,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir.clone()),
+            cfg.clone(),
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        // EDGE-5 / TR-2: sidebar_focused_active blocks Normal-mode 'c'
+        let mut app_default = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache2.json"),
+        );
+        app_default.sidebar_open = true;
+        app_default.sidebar_focused = true;
+        app_default.handle_key_event(KeyEvent {
+            key: "c".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app_default.key_router.mode(), Mode::Normal);
+
+        // EDGE-6 / TR-3: :crop while sidebar focused clears sidebar_focused and enters Crop
+        for ch in [":", "c", "r", "o", "p", "Enter"] {
+            app_default.handle_key_event(KeyEvent {
+                key: ch.to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            });
+        }
+        assert_eq!(app_default.key_router.mode(), Mode::Crop);
+        assert!(!app_default.sidebar_focused());
+
+        // EDGE-7 / EDGE-9 / TR-5: direct ToggleCrop / exit_crop_mode work when 'c' and 'Escape' are nop
+        app.sidebar_open = true;
+        app.sidebar_focused = true;
+        // Simulate StatusBarAction::ToggleCrop path
+        app.sidebar_focused = false;
+        app.apply_action(Action::EnterCrop);
+        assert_eq!(app.key_router.mode(), Mode::Crop);
+        assert!(!app.sidebar_focused());
+        app.exit_crop_mode();
+        assert_eq!(app.key_router.mode(), Mode::Normal);
+
+        // EDGE-8 / TR-4: RAW-only photo from Mode::Command settles cleanly in Mode::Normal
+        app.apply_action(Action::MoveNext(1));
+        assert!(app.active_photo().unwrap().jpeg_path.is_none());
+        app.handle_key_event(KeyEvent {
+            key: ":".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.key_router.mode(), Mode::Command);
+        app.apply_action(Action::EnterCrop);
+        assert_eq!(app.key_router.mode(), Mode::Normal);
+
+        // EDGE-10 / TR-5: exit_crop_mode preserves active Mode::Command buffer & Normal pending chord
+        app.handle_key_event(KeyEvent {
+            key: ":".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        app.handle_key_event(KeyEvent {
+            key: "o".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.key_router.mode(), Mode::Command);
+        assert_eq!(app.key_router.command_buffer(), "o");
+        app.exit_crop_mode();
+        assert_eq!(app.key_router.mode(), Mode::Command);
+        assert_eq!(app.key_router.command_buffer(), "o");
+
+        app.key_router.exit_to_normal();
+        app.handle_key_event(KeyEvent {
+            key: " ".to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+        assert_eq!(app.key_router.pending_sequence(), "<leader>");
+        app.exit_crop_mode();
+        assert_eq!(app.key_router.pending_sequence(), "<leader>");
+    }
+
+    // CR-0001 INV-6, EDGE-15
+    #[test]
+    fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("lib");
+        let shoot_a = root.join("2026/shoot-a");
+        let shoot_b = root.join("2026/shoot-b");
+        std::fs::create_dir_all(&shoot_a).unwrap();
+        std::fs::create_dir_all(&shoot_b).unwrap();
+
+        let mut jpg = Vec::new();
+        Encoder::new(&mut jpg, 85)
+            .encode(&[140u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
+            .unwrap();
+        for i in 1..=5 {
+            std::fs::write(shoot_a.join(format!("A{i}.JPG")), &jpg).unwrap();
+        }
+        std::fs::write(shoot_b.join("B1.JPG"), &jpg).unwrap();
+
+        let cfg = Config {
+            library_roots: vec![crate::config::LibraryRoot {
+                name: "Lib".to_string(),
+                path: root,
+            }],
+            ..Default::default()
+        };
+        let mut app = IvApp::new_headless(
+            Some(shoot_a.clone()),
+            cfg,
+            None,
+            dir.path().join("cache.json"),
+        );
+        app.apply_action(Action::ToggleGrid);
+        assert!(app.grid_view());
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+        out.textures_delta.clear();
+
+        // Delete 4 of 5 files externally while in grid view and trigger reload_current (sidebar Rescan).
+        for i in 2..=5 {
+            std::fs::remove_file(shoot_a.join(format!("A{i}.JPG"))).unwrap();
+        }
+        app.reload_current();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+        out.textures_delta.clear();
+        assert_eq!(app.shoot.as_ref().unwrap().photos.len(), 1);
+
+        // Also test show_grid_view directly against stale out-of-bounds indices.
+        let shoot_photos = &app.shoot.as_ref().unwrap().photos;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_grid_view(
+                ui,
+                &mut app.grid,
+                &app.decode_cache,
+                shoot_photos,
+                &[0, 4, 99],
+                Some(0),
+                false,
+            );
+        });
+        out.textures_delta.clear();
+
+        // Switching to a smaller shoot while in grid_view resets cleanly without panic.
+        assert!(app.open_target(&shoot_b));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+        out.textures_delta.clear();
+    }
+
+    // CR-0001 EDGE-16, INV-8, EDGE-17
+    #[test]
+    fn active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file() {
+        use jpeg_encoder::{ColorType, Encoder};
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        let img_path = shoot_dir.join("IMG.JPG");
+
+        let mut red_jpg = Vec::new();
+        let red = [240u8, 10, 10].repeat(12 * 18);
+        Encoder::new(&mut red_jpg, 95)
+            .encode(&red, 12, 18, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(&img_path, &red_jpg).unwrap();
+
+        let mut app = IvApp::new_headless(
+            Some(shoot_dir),
+            Config::default(),
+            None,
+            dir.path().join("cache.json"),
+        );
+
+        // EDGE-16: before full decode finishes, cached portrait thumbnail provides dims (12, 18).
+        app.decode_cache.clear_all();
+        app.decode_cache.request_thumbnail(img_path.clone(), 320);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.decode_cache.get_thumbnail(&img_path).is_none() {
+            assert!(Instant::now() < deadline, "timed out waiting for thumb");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.decode_cache.get_full(&img_path).is_none());
+        assert_eq!(app.active_upright_dims(), (12, 18));
+
+        // Ensure full frame is decoded with red pixels first.
+        app.request_decode_window();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.decode_cache.get_full(&img_path).is_none() {
+            assert!(Instant::now() < deadline, "timed out waiting for full");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.decode_cache.get_full(&img_path).unwrap().rgba[0] > 180);
+
+        // Overwrite file with blue pixels and :reload; new pixels must be decoded fresh.
+        let mut blue_jpg = Vec::new();
+        let blue = [10u8, 20, 245].repeat(12 * 18);
+        Encoder::new(&mut blue_jpg, 95)
+            .encode(&blue, 12, 18, ColorType::Rgb)
+            .unwrap();
+        std::fs::write(&img_path, &blue_jpg).unwrap();
+
+        app.reload_current();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.decode_cache.get_full(&img_path).is_none()
+            || app.decode_cache.get_thumbnail(&img_path).is_none()
+        {
+            if app.decode_cache.get_thumbnail(&img_path).is_none() {
+                app.decode_cache.request_thumbnail(img_path.clone(), 320);
+            }
+            assert!(Instant::now() < deadline, "timed out after reload");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let reloaded_full = app.decode_cache.get_full(&img_path).unwrap();
+        assert!(reloaded_full.rgba[2] > 180 && reloaded_full.rgba[0] < 60);
+
+        // EDGE-17: reload_current with no shoot open does not desync DecodeCache current_generation.
+        app.shoot = None;
+        app.active_idx = None;
+        let gen_before = app.decode_generation;
+        app.reload_current();
+        app.reload_current();
+        assert_eq!(app.decode_generation, gen_before);
     }
 }

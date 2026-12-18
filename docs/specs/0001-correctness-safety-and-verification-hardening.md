@@ -256,35 +256,35 @@ None.
 | INV-3   | `src/export.rs` (`MAX_EXPORT_DIMENSION`, `checked_rgba_len`, `validate_crop_for_export`, `render_for_preset`) | `export::tests::render_for_preset_bounds_extreme_dimensions_and_preserves_40_to_1_framing` | verified |
 | INV-4   | `src/decode/mod.rs` (`ExifGps::sanitized`), `src/export.rs` (`build_clean_standard_exif`) | `decode::tests::reads_and_sanitizes_gps_exif_pairs_and_drops_invalid_or_unpaired_tags`, `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` | verified |
 | INV-5   | `src/shoot/manifest.rs` (`Manifest.stale_exports`), `src/shoot/mod.rs`, `src/shoot/execute.rs` | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore` | verified |
-| INV-6   |                               |                          | pending |
-| INV-7   |                               |                          | pending |
-| INV-8   |                               |                          | pending |
-| INV-9   |                               |                          | pending |
+| INV-6   | `src/ui/mod.rs` (`show_ui` recomputes `filtered`), `src/ui/grid.rs` (`photos.get`) | `ui::tests::grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch` | verified |
+| INV-7   | `src/ui/keymap.rs` (`enter_crop`/`exit_to_normal`), `src/ui/mod.rs` (`IvApp`) | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer` | verified |
+| INV-8   | `src/decode/cache.rs` (`clear_all`, `cache_epoch`), `src/ui/mod.rs` (`reload_current`) | `decode::cache::tests::clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint`, `ui::tests::active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file` | verified |
+| INV-9   | `src/decode/cache.rs` (`has_pending_work`, `ActiveWorkerGuard`, window-gated `notify_repaint`) | `decode::cache::tests::clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint`, `ui::tests::corrupt_file_stops_retrying_and_shows_preview_unavailable_without_60hz_spin` | verified |
 | INV-10  |                               |                          | pending |
-| TR-1    |                               |                          | pending |
-| TR-2    |                               |                          | pending |
-| TR-3    |                               |                          | pending |
-| TR-4    |                               |                          | pending |
-| TR-5    |                               |                          | pending |
+| TR-1    | `src/ui/keymap.rs`, `src/ui/mod.rs` (`handle_key_event`, `apply_action`)   | `ui::tests::interactive_commands_and_remapped_normal_and_edit_keymaps_drive_app`             | verified |
+| TR-2    | `src/ui/mod.rs` (`handle_key_event` `sidebar_blocking_crop` guard)          | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer` (`EDGE-5`) | verified |
+| TR-3    | `src/ui/mod.rs` (`apply_action(Action::EnterCrop)`, `StatusBarAction::ToggleCrop`) | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer` (`EDGE-6`, `EDGE-7`) | verified |
+| TR-4    | `src/ui/mod.rs` (`apply_action(Action::EnterCrop)` `exit_to_normal`)        | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer` (`EDGE-8`) | verified |
+| TR-5    | `src/ui/mod.rs` (`exit_crop_mode` `Mode::Crop` guard + `exit_to_normal`)    | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer` (`EDGE-9`, `EDGE-10`) | verified |
 | TR-6    | `src/shoot/manifest.rs`, `src/shoot/mod.rs` (`to_manifest`/`seed_stale_exports`), `src/shoot/execute.rs` (`run_cleanup` before `run_exports`) | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore` | verified |
 | TR-7    | `src/shoot/execute.rs` (`run_exports`, `clean_one_tracked_export`)          | `execute::tests::execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files` | verified |
 | EDGE-1  | `src/decode/mod.rs` (`ExifGps`), `src/export.rs` (`build_clean_standard_exif`) | `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` (`edge1`) | verified |
 | EDGE-2  | `src/decode/mod.rs` (`ExifGps::sanitized`), `src/export.rs` (`build_clean_standard_exif`) | `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` (`edge2` + empty `ExifGps::default()`) | verified |
 | EDGE-3  | `src/decode/mod.rs` (`ExifGps::sanitized`), `src/export.rs` (`build_clean_standard_exif`) | `decode::tests::reads_and_sanitizes_gps_exif_pairs_and_drops_invalid_or_unpaired_tags`, `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` | verified |
 | EDGE-4  | `src/export.rs` (`export_photo_atomic` `keep_exif` gate)                    | `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` (`edge4`) | verified |
-| EDGE-5  |                               |                          | pending |
-| EDGE-6  |                               |                          | pending |
-| EDGE-7  |                               |                          | pending |
-| EDGE-8  |                               |                          | pending |
-| EDGE-9  |                               |                          | pending |
-| EDGE-10 |                               |                          | pending |
+| EDGE-5  | `src/ui/mod.rs` (`handle_key_event`)                                        | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer`           | verified |
+| EDGE-6  | `src/ui/mod.rs` (`apply_action(Action::EnterCrop)`)                         | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer`           | verified |
+| EDGE-7  | `src/ui/mod.rs` (`StatusBarAction::ToggleCrop`)                             | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer`           | verified |
+| EDGE-8  | `src/ui/mod.rs` (`apply_action(Action::EnterCrop)`)                         | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer`           | verified |
+| EDGE-9  | `src/ui/mod.rs` (`exit_crop_mode`)                                          | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer`           | verified |
+| EDGE-10 | `src/ui/mod.rs` (`exit_crop_mode`)                                          | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer`           | verified |
 | EDGE-11 | `src/config.rs` (`parse_hex_rgb`)                                           | `config::tests::parse_hex_rgb_rejects_non_ascii_and_signs_without_panicking`                 | verified |
 | EDGE-12 | `src/config.rs` (`is_safe_path_component`), `src/shoot/execute.rs`          | `execute::tests::execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files` | verified |
 | EDGE-13 | `src/export.rs` (`render_for_preset`, `validate_crop_for_export`, `checked_rgba_len`) | `export::tests::render_for_preset_bounds_extreme_dimensions_and_preserves_40_to_1_framing` | verified |
 | EDGE-14 | `src/shoot/manifest.rs`, `src/shoot/mod.rs`, `src/shoot/execute.rs`         | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore`, `manifest::tests::save_manifest_atomic_writes_pretty_json_and_roundtrips_without_leftover_temps`, `manifest::tests::partial_manifest_json_uses_safe_defaults` | verified |
-| EDGE-15 |                               |                          | pending |
-| EDGE-16 |                               |                          | pending |
-| EDGE-17 |                               |                          | pending |
-| EDGE-18 |                               |                          | pending |
+| EDGE-15 | `src/ui/mod.rs` (`show_ui`), `src/ui/grid.rs` (`photos.get`)                | `ui::tests::grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch`              | verified |
+| EDGE-16 | `src/ui/mod.rs` (`active_upright_dims`)                                     | `ui::tests::active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file`      | verified |
+| EDGE-17 | `src/decode/cache.rs` (`clear_all`), `src/ui/mod.rs` (`reload_current`)     | `decode::cache::tests::clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint`, `ui::tests::active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file` | verified |
+| EDGE-18 | `src/decode/cache.rs` (`has_pending_work`, `ActiveWorkerGuard`), `src/ui/mod.rs` | `decode::cache::tests::clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint`, `ui::tests::corrupt_file_stops_retrying_and_shows_preview_unavailable_without_60hz_spin` | verified |
 | EDGE-19 |                               |                          | pending |
 | EDGE-20 |                               |                          | pending |

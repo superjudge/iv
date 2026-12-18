@@ -152,7 +152,9 @@ pub fn show_grid_view(
                                 break;
                             }
                             let photo_idx = filtered_indices[fpos];
-                            let photo = &photos[photo_idx];
+                            let Some(photo) = photos.get(photo_idx) else {
+                                continue;
+                            };
                             let is_active = active_photo_idx == Some(photo_idx);
 
                             let (cell_rect, resp) =
