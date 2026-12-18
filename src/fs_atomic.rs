@@ -101,6 +101,18 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmps.is_empty());
+
+        // Trigger a post-create rename failure (renaming a file onto an existing directory)
+        // and confirm the temporary file is removed on error (`CR-0002 INV-1`).
+        let dir_target = dir.path().join("existing_dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(write_bytes_atomic(&dir_target, b"x", false).is_err());
+        let leftover_after_rename_err: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_after_rename_err.is_empty());
     }
 
     #[test]
