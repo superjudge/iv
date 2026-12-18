@@ -48,12 +48,73 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
+/// Sanitized GPS metadata extracted from EXIF tags.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExifGps {
+    pub latitude_ref: Option<String>,
+    pub latitude: Option<[(u32, u32); 3]>,
+    pub longitude_ref: Option<String>,
+    pub longitude: Option<[(u32, u32); 3]>,
+    pub altitude_ref: Option<u8>,
+    pub altitude: Option<(u32, u32)>,
+}
+
+fn sanitize_gps_ref(raw: Option<&str>, allowed: &[&str]) -> Option<String> {
+    let cleaned = raw?.replace('\0', "");
+    let norm = cleaned.trim().to_ascii_uppercase();
+    allowed.contains(&norm.as_str()).then_some(norm)
+}
+
+impl ExifGps {
+    /// Validates and normalizes GPS pairs (latitude, longitude, altitude), returning `None` if no pair is valid.
+    pub fn sanitized(&self) -> Option<ExifGps> {
+        let (latitude_ref, latitude) = match (
+            sanitize_gps_ref(self.latitude_ref.as_deref(), &["N", "S"]),
+            self.latitude
+                .filter(|coords| coords.iter().all(|&(_, denom)| denom > 0)),
+        ) {
+            (Some(r), Some(coords)) => (Some(r), Some(coords)),
+            _ => (None, None),
+        };
+
+        let (longitude_ref, longitude) = match (
+            sanitize_gps_ref(self.longitude_ref.as_deref(), &["E", "W"]),
+            self.longitude
+                .filter(|coords| coords.iter().all(|&(_, denom)| denom > 0)),
+        ) {
+            (Some(r), Some(coords)) => (Some(r), Some(coords)),
+            _ => (None, None),
+        };
+
+        let (altitude_ref, altitude) = match (
+            self.altitude_ref.filter(|&v| v <= 1),
+            self.altitude.filter(|&(_, denom)| denom > 0),
+        ) {
+            (Some(r), Some(alt)) => (Some(r), Some(alt)),
+            _ => (None, None),
+        };
+
+        if latitude.is_none() && longitude.is_none() && altitude.is_none() {
+            return None;
+        }
+        Some(ExifGps {
+            latitude_ref,
+            latitude,
+            longitude_ref,
+            longitude,
+            altitude_ref,
+            altitude,
+        })
+    }
+}
+
 /// Header-only EXIF metadata extracted from an image or RAW file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExifHeader {
     pub orientation: u16,
     pub capture_time: Option<NaiveDateTime>,
     pub summary: ExifSummary,
+    pub gps: Option<ExifGps>,
 }
 
 impl Default for ExifHeader {
@@ -62,6 +123,7 @@ impl Default for ExifHeader {
             orientation: 1,
             capture_time: None,
             summary: ExifSummary::default(),
+            gps: None,
         }
     }
 }
@@ -291,6 +353,9 @@ fn merge_exif_headers(state: &mut Cr3ExifState, src: ExifHeader, src_capture_is_
     if dst.summary.copyright.is_none() {
         dst.summary.copyright = src.summary.copyright;
     }
+    if dst.gps.is_none() {
+        dst.gps = src.gps;
+    }
 }
 
 fn extract_exif_header(exif: &Exif) -> ExifHeader {
@@ -354,6 +419,18 @@ fn extract_exif_header_with_options(exif: &Exif, allow_tiff_fallback: bool) -> (
             .filter(|&v| v > 0)
     });
     let copyright = read_ascii_tag(exif, Tag::Copyright, true, allow_tiff_fallback);
+    let gps = ExifGps {
+        latitude_ref: read_ascii_tag(exif, Tag::GPSLatitudeRef, false, false),
+        latitude: read_gps_rationals_3(exif, Tag::GPSLatitude),
+        longitude_ref: read_ascii_tag(exif, Tag::GPSLongitudeRef, false, false),
+        longitude: read_gps_rationals_3(exif, Tag::GPSLongitude),
+        altitude_ref: exif
+            .get_field(Tag::GPSAltitudeRef, In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0))
+            .and_then(|v| u8::try_from(v).ok()),
+        altitude: read_gps_rational_1(exif, Tag::GPSAltitude),
+    }
+    .sanitized();
 
     (
         ExifHeader {
@@ -370,9 +447,34 @@ fn extract_exif_header_with_options(exif: &Exif, allow_tiff_fallback: bool) -> (
                 iso,
                 copyright,
             },
+            gps,
         },
         capture_is_original,
     )
+}
+
+fn read_gps_rationals_3(exif: &Exif, tag: Tag) -> Option<[(u32, u32); 3]> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    let Value::Rational(rats) = &field.value else {
+        return None;
+    };
+    if rats.len() != 3 {
+        return None;
+    }
+    Some([
+        (rats[0].num, rats[0].denom),
+        (rats[1].num, rats[1].denom),
+        (rats[2].num, rats[2].denom),
+    ])
+}
+
+fn read_gps_rational_1(exif: &Exif, tag: Tag) -> Option<(u32, u32)> {
+    let field = exif.get_field(tag, In::PRIMARY)?;
+    let Value::Rational(rats) = &field.value else {
+        return None;
+    };
+    let r = rats.first()?;
+    Some((r.num, r.denom))
 }
 
 fn read_ascii_tag(
@@ -1425,5 +1527,134 @@ mod tests {
         assert_eq!(h_prvw.summary.exposure_time_sec, Some((1, 100)));
         assert_eq!(h_prvw.summary.shutter.as_deref(), Some("1/100s"));
         assert_eq!(h_prvw.summary.iso, Some(100));
+    }
+
+    // CR-0001 INV-4, EDGE-1, EDGE-3
+    #[test]
+    fn reads_and_sanitizes_gps_exif_pairs_and_drops_invalid_or_unpaired_tags() {
+        let dir = TempDir::new().unwrap();
+        let base_jpeg = encode_rgb_jpeg(16, 12, &vec![120u8; 16 * 12 * 3], 90);
+
+        let full_gps = inject_exif_into_jpeg(
+            base_jpeg.clone(),
+            build_exif_bytes(vec![
+                Field {
+                    tag: Tag::Orientation,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Short(vec![1]),
+                },
+                Field {
+                    tag: Tag::GPSLatitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"n \0".to_vec()]),
+                },
+                Field {
+                    tag: Tag::GPSLatitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![
+                        Rational::from((59, 1)),
+                        Rational::from((20, 1)),
+                        Rational::from((15, 1)),
+                    ]),
+                },
+                Field {
+                    tag: Tag::GPSLongitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"e".to_vec()]),
+                },
+                Field {
+                    tag: Tag::GPSLongitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![
+                        Rational::from((18, 1)),
+                        Rational::from((4, 1)),
+                        Rational::from((10, 1)),
+                    ]),
+                },
+                Field {
+                    tag: Tag::GPSAltitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Byte(vec![0]),
+                },
+                Field {
+                    tag: Tag::GPSAltitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![Rational::from((42, 1))]),
+                },
+            ]),
+        );
+        let full_path = dir.path().join("full_gps.jpg");
+        std::fs::write(&full_path, &full_gps).unwrap();
+        let h_full = read_exif_header(&full_path);
+        assert_eq!(
+            h_full.gps,
+            Some(ExifGps {
+                latitude_ref: Some("N".to_string()),
+                latitude: Some([(59, 1), (20, 1), (15, 1)]),
+                longitude_ref: Some("E".to_string()),
+                longitude: Some([(18, 1), (4, 1), (10, 1)]),
+                altitude_ref: Some(0),
+                altitude: Some((42, 1)),
+            })
+        );
+
+        let partial_gps = inject_exif_into_jpeg(
+            base_jpeg,
+            build_exif_bytes(vec![
+                Field {
+                    tag: Tag::GPSLatitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"S".to_vec()]),
+                },
+                Field {
+                    tag: Tag::GPSLatitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![
+                        Rational::from((12, 1)),
+                        Rational::from((34, 1)),
+                        Rational::from((56, 1)),
+                    ]),
+                },
+                Field {
+                    tag: Tag::GPSLongitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"X".to_vec()]),
+                },
+                Field {
+                    tag: Tag::GPSLongitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![
+                        Rational::from((1, 1)),
+                        Rational::from((2, 1)),
+                        Rational::from((3, 0)),
+                    ]),
+                },
+                Field {
+                    tag: Tag::GPSAltitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Byte(vec![99]),
+                },
+                Field {
+                    tag: Tag::GPSAltitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![Rational::from((10, 1))]),
+                },
+            ]),
+        );
+        let partial_path = dir.path().join("partial_gps.jpg");
+        std::fs::write(&partial_path, &partial_gps).unwrap();
+        let h_partial = read_exif_header(&partial_path);
+        assert_eq!(
+            h_partial.gps,
+            Some(ExifGps {
+                latitude_ref: Some("S".to_string()),
+                latitude: Some([(12, 1), (34, 1), (56, 1)]),
+                longitude_ref: None,
+                longitude: None,
+                altitude_ref: None,
+                altitude: None,
+            })
+        );
+        assert_eq!(ExifGps::default().sanitized(), None);
     }
 }

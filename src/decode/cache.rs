@@ -165,6 +165,8 @@ struct CacheState {
     shutdown: bool,
     worker_count: usize,
     current_generation: u64,
+    cache_epoch: u64,
+    active_workers: usize,
     active_path: Option<PathBuf>,
     current_window_paths: HashSet<PathBuf>,
     full_cache: LruCache<Arc<DecodedImage>>,
@@ -185,6 +187,8 @@ impl CacheState {
             shutdown: false,
             worker_count: worker_count.max(1),
             current_generation: 0,
+            cache_epoch: 0,
+            active_workers: 0,
             active_path: None,
             current_window_paths: HashSet::new(),
             full_cache: LruCache::with_byte_budget(full_cap, full_max_bytes),
@@ -200,7 +204,7 @@ impl CacheState {
         }
     }
 
-    fn pop_next_job(&mut self) -> Option<WorkerJob> {
+    fn pop_next_job(&mut self) -> Option<(WorkerJob, u64)> {
         let current_gen = self.current_generation;
         self.full_queue.retain(|job| job.generation >= current_gen);
 
@@ -217,7 +221,8 @@ impl CacheState {
         {
             let job = self.full_queue.swap_remove(active_idx);
             self.in_flight_full.insert(job.path.clone());
-            return Some(WorkerJob::Full(job));
+            self.active_workers += 1;
+            return Some((WorkerJob::Full(job), self.cache_epoch));
         }
 
         // Active-first gating: hold prefetches and thumbnails while the active photo is decoding.
@@ -247,13 +252,15 @@ impl CacheState {
             let job = self.full_queue.swap_remove(best_idx);
             self.in_flight_full.insert(job.path.clone());
             self.in_flight_prefetch.insert(job.path.clone());
-            return Some(WorkerJob::Full(job));
+            self.active_workers += 1;
+            return Some((WorkerJob::Full(job), self.cache_epoch));
         }
 
         if let Some(job) = self.thumb_queue.pop_front() {
             self.in_flight_thumbs
                 .insert((job.path.clone(), job.max_edge));
-            return Some(WorkerJob::Thumb(job));
+            self.active_workers += 1;
+            return Some((WorkerJob::Thumb(job), self.cache_epoch));
         }
 
         None
@@ -478,6 +485,30 @@ impl DecodeCache {
         state.failed_thumbs.clear();
     }
 
+    /// Clears all cached frames, thumbnails, failures, and queues, bumping the internal epoch
+    /// so in-flight pre-reload worker completions are discarded without mutating `current_generation`.
+    pub fn clear_all(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.full_cache.clear();
+        state.thumb_cache.clear();
+        state.failed_full.clear();
+        state.failed_thumbs.clear();
+        state.full_queue.clear();
+        state.thumb_queue.clear();
+        state.in_flight_full.clear();
+        state.in_flight_prefetch.clear();
+        state.in_flight_thumbs.clear();
+        state.current_window_paths.clear();
+        state.active_path = None;
+        state.cache_epoch = state.cache_epoch.saturating_add(1);
+    }
+
+    /// Returns `true` while any worker is active (including pending `notify_repaint()`) or queued work exists.
+    pub fn has_pending_work(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.active_workers > 0 || !state.full_queue.is_empty() || !state.thumb_queue.is_empty()
+    }
+
     /// Returns a cached thumbnail image if already generated.
     pub fn get_thumbnail(&self, path: &Path) -> Option<Arc<DecodedImage>> {
         let mut state = self.shared.state.lock().unwrap();
@@ -493,7 +524,7 @@ impl DecodeCache {
 impl Drop for DecodeCache {
     fn drop(&mut self) {
         {
-            let mut state = self.shared.state.lock().unwrap();
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.shutdown = true;
             state.full_queue.clear();
             state.thumb_queue.clear();
@@ -505,24 +536,37 @@ impl Drop for DecodeCache {
     }
 }
 
+struct ActiveWorkerGuard<'a>(&'a DecodeShared);
+
+impl Drop for ActiveWorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_workers = state.active_workers.saturating_sub(1);
+        if !state.full_queue.is_empty() || !state.thumb_queue.is_empty() {
+            self.0.condvar.notify_all();
+        }
+    }
+}
+
 fn worker_loop(shared: Arc<DecodeShared>) {
     loop {
-        let job = {
+        let (job, job_epoch) = {
             let mut state = shared.state.lock().unwrap();
             loop {
                 if state.shutdown {
                     return;
                 }
-                if let Some(job) = state.pop_next_job() {
-                    break job;
+                if let Some(item) = state.pop_next_job() {
+                    break item;
                 }
                 state = shared.condvar.wait(state).unwrap();
             }
         };
 
+        let _guard = ActiveWorkerGuard(&shared);
         match job {
-            WorkerJob::Full(job) => process_full_job(&shared, job),
-            WorkerJob::Thumb(job) => process_thumb_job(&shared, job),
+            WorkerJob::Full(job) => process_full_job(&shared, job, job_epoch),
+            WorkerJob::Thumb(job) => process_thumb_job(&shared, job, job_epoch),
         }
     }
 }
@@ -549,54 +593,88 @@ fn record_full_job_outcome(
     shared: &DecodeShared,
     path: PathBuf,
     decoded: Result<DecodedImage, String>,
+    job_epoch: u64,
 ) {
-    let should_wake = {
+    let (updated, should_wake) = {
         let mut state = shared.state.lock().unwrap();
-        state.in_flight_full.remove(&path);
-        state.in_flight_prefetch.remove(&path);
-
-        match decoded {
-            Ok(img) => {
-                state.failed_full.remove(&path);
-                if state.current_window_paths.contains(&path) {
-                    let size_bytes = img.rgba.len();
-                    let protected = state.active_path.clone();
-                    state.full_cache.insert_with_options(
-                        path,
-                        Arc::new(img),
-                        size_bytes,
-                        protected.as_deref(),
-                        2,
-                    );
-                    shared.has_updates.store(true, Ordering::Release);
-                }
-            }
-            Err(err) => {
+        if job_epoch != state.cache_epoch {
+            if let Err(err) = decoded {
                 tracing::warn!(
                     path = %path.display(),
                     error = %err,
-                    "background photo decode failed"
+                    "discarding stale-epoch background photo decode error"
                 );
-                state.failed_full.insert(path, err);
-                shared.has_updates.store(true, Ordering::Release);
             }
+            (
+                false,
+                !state.full_queue.is_empty() || !state.thumb_queue.is_empty(),
+            )
+        } else {
+            state.in_flight_full.remove(&path);
+            state.in_flight_prefetch.remove(&path);
+
+            let updated = if state.current_window_paths.contains(&path) {
+                match decoded {
+                    Ok(img) => {
+                        state.failed_full.remove(&path);
+                        let size_bytes = img.rgba.len();
+                        let protected = state.active_path.clone();
+                        state.full_cache.insert_with_options(
+                            path,
+                            Arc::new(img),
+                            size_bytes,
+                            protected.as_deref(),
+                            2,
+                        );
+                        shared.has_updates.store(true, Ordering::Release);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "background photo decode failed"
+                        );
+                        state.failed_full.insert(path, err);
+                        shared.has_updates.store(true, Ordering::Release);
+                        true
+                    }
+                }
+            } else {
+                if let Err(err) = decoded {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "discarding off-window background photo decode error"
+                    );
+                }
+                false
+            };
+            (
+                updated,
+                !state.full_queue.is_empty() || !state.thumb_queue.is_empty(),
+            )
         }
-        !state.full_queue.is_empty() || !state.thumb_queue.is_empty()
     };
     if should_wake {
         shared.condvar.notify_all();
     }
-    shared.notify_repaint();
+    if updated {
+        shared.notify_repaint();
+    }
 }
 
-fn process_full_job(shared: &DecodeShared, job: FullJob) {
+fn process_full_job(shared: &DecodeShared, job: FullJob, job_epoch: u64) {
     let decoded = decode_photo_catch_unwind(&job.path);
-    record_full_job_outcome(shared, job.path, decoded);
+    record_full_job_outcome(shared, job.path, decoded, job_epoch);
 }
 
-fn process_thumb_job(shared: &DecodeShared, job: ThumbJob) {
+fn process_thumb_job(shared: &DecodeShared, job: ThumbJob, job_epoch: u64) {
     let cached_full = {
         let state = shared.state.lock().unwrap();
+        if job_epoch != state.cache_epoch {
+            return;
+        }
         state.full_cache.peek(&job.path).cloned()
     };
 
@@ -616,38 +694,57 @@ fn process_thumb_job(shared: &DecodeShared, job: ThumbJob) {
         },
     };
 
-    let should_wake = {
+    let (updated, should_wake) = {
         let mut state = shared.state.lock().unwrap();
-        state
-            .in_flight_thumbs
-            .remove(&(job.path.clone(), job.max_edge));
-
-        match thumb_res {
-            Ok(thumb) => {
-                state
-                    .failed_thumbs
-                    .remove(&(job.path.clone(), job.max_edge));
-                state
-                    .thumb_cache
-                    .insert(job.path, (job.max_edge, Arc::new(thumb)));
-                shared.has_updates.store(true, Ordering::Release);
-            }
-            Err(err) => {
+        if job_epoch != state.cache_epoch {
+            if let Err(err) = thumb_res {
                 tracing::warn!(
                     path = %job.path.display(),
                     error = %err,
-                    "background thumbnail generation failed"
+                    "discarding stale-epoch background thumbnail error"
                 );
-                state.failed_thumbs.insert((job.path, job.max_edge), err);
-                shared.has_updates.store(true, Ordering::Release);
             }
+            (
+                false,
+                !state.full_queue.is_empty() || !state.thumb_queue.is_empty(),
+            )
+        } else {
+            state
+                .in_flight_thumbs
+                .remove(&(job.path.clone(), job.max_edge));
+
+            match thumb_res {
+                Ok(thumb) => {
+                    state
+                        .failed_thumbs
+                        .remove(&(job.path.clone(), job.max_edge));
+                    state
+                        .thumb_cache
+                        .insert(job.path, (job.max_edge, Arc::new(thumb)));
+                    shared.has_updates.store(true, Ordering::Release);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %job.path.display(),
+                        error = %err,
+                        "background thumbnail generation failed"
+                    );
+                    state.failed_thumbs.insert((job.path, job.max_edge), err);
+                    shared.has_updates.store(true, Ordering::Release);
+                }
+            }
+            (
+                true,
+                !state.full_queue.is_empty() || !state.thumb_queue.is_empty(),
+            )
         }
-        !state.full_queue.is_empty() || !state.thumb_queue.is_empty()
     };
     if should_wake {
         shared.condvar.notify_all();
     }
-    shared.notify_repaint();
+    if updated {
+        shared.notify_repaint();
+    }
 }
 
 fn downscale_thumbnail(src: &DecodedImage, max_edge: u32) -> DecodedImage {
@@ -883,11 +980,11 @@ mod tests {
         }
 
         // Complete active_path first (oldest seq), then n1 and n2 (exceeding 85,000 byte budget).
-        record_full_job_outcome(&cache.shared, active_path.clone(), Ok(make_img(10)));
-        record_full_job_outcome(&cache.shared, n1.clone(), Ok(make_img(20)));
-        record_full_job_outcome(&cache.shared, n2.clone(), Ok(make_img(30)));
+        record_full_job_outcome(&cache.shared, active_path.clone(), Ok(make_img(10)), 0);
+        record_full_job_outcome(&cache.shared, n1.clone(), Ok(make_img(20)), 0);
+        record_full_job_outcome(&cache.shared, n2.clone(), Ok(make_img(30)), 0);
         // Stale off-window completion must be discarded without polluting full_cache.
-        record_full_job_outcome(&cache.shared, off_window.clone(), Ok(make_img(40)));
+        record_full_job_outcome(&cache.shared, off_window.clone(), Ok(make_img(40)), 0);
 
         // active_path must remain cached (protected) while n1 (oldest evictable) was evicted.
         assert!(cache.get_full(&active_path).is_some());
@@ -936,6 +1033,7 @@ mod tests {
         let cache = DecodeCache::new(1);
         {
             let mut state = cache.shared.state.lock().unwrap();
+            state.current_window_paths.insert(bad_path.clone());
             state.in_flight_full.insert(bad_path.clone());
         }
 
@@ -947,7 +1045,7 @@ mod tests {
                 Err(payload) => Err(format_panic_payload(payload)),
             };
 
-        record_full_job_outcome(&cache.shared, bad_path.clone(), panic_res);
+        record_full_job_outcome(&cache.shared, bad_path.clone(), panic_res, 0);
 
         let err = cache
             .get_full_error(&bad_path)
@@ -999,7 +1097,7 @@ mod tests {
 
         // 1. Active photo pops first regardless of push order.
         match state.pop_next_job() {
-            Some(WorkerJob::Full(job)) => assert_eq!(job.path, active_p),
+            Some((WorkerJob::Full(job), _)) => assert_eq!(job.path, active_p),
             _ => panic!("expected active full job first"),
         }
         assert!(state.in_flight_full.contains(&active_p));
@@ -1011,11 +1109,11 @@ mod tests {
         // 3. Once active finishes, up to worker_count - 1 (= 2) background jobs run concurrently.
         state.in_flight_full.remove(&active_p);
         match state.pop_next_job() {
-            Some(WorkerJob::Full(job)) => assert_eq!(job.path, n1),
+            Some((WorkerJob::Full(job), _)) => assert_eq!(job.path, n1),
             _ => panic!("expected prefetch n1"),
         }
         match state.pop_next_job() {
-            Some(WorkerJob::Full(job)) => assert_eq!(job.path, n2),
+            Some((WorkerJob::Full(job), _)) => assert_eq!(job.path, n2),
             _ => panic!("expected prefetch n2"),
         }
         // 3rd worker slot remains reserved for sudden active-photo navigation.
@@ -1032,7 +1130,7 @@ mod tests {
         });
         state.current_generation = 2;
         match state.pop_next_job() {
-            Some(WorkerJob::Full(job)) => assert_eq!(job.path, new_active),
+            Some((WorkerJob::Full(job), _)) => assert_eq!(job.path, new_active),
             _ => panic!("expected new active photo to preempt into reserved slot"),
         }
     }
@@ -1056,5 +1154,86 @@ mod tests {
         assert!(state.thumb_queue.is_empty());
         assert!(state.full_queue.is_empty());
         assert!(state.active_path.is_none());
+    }
+
+    // CR-0001 INV-8, INV-9, EDGE-17, EDGE-18
+    #[test]
+    fn clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new().unwrap();
+        let old_path = dir.path().join("IMG.JPG");
+        let off_path = dir.path().join("OFF.JPG");
+        let cache = DecodeCache::new(1);
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        cache.set_repaint_callback(Arc::new(move || {
+            repaints_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let old_epoch = {
+            let mut state = cache.shared.state.lock().unwrap();
+            state.current_generation = 2;
+            state.current_window_paths.insert(old_path.clone());
+            state.in_flight_full.insert(old_path.clone());
+            state.in_flight_thumbs.insert((old_path.clone(), 320));
+            state.cache_epoch
+        };
+
+        // Off-window Ok and Err completions must emit zero repaints and not pollute cache/failures.
+        record_full_job_outcome(
+            &cache.shared,
+            off_path.clone(),
+            Ok(DecodedImage {
+                width: 4,
+                height: 4,
+                rgba: vec![9; 64],
+            }),
+            old_epoch,
+        );
+        record_full_job_outcome(
+            &cache.shared,
+            off_path.clone(),
+            Err("off-window err".to_string()),
+            old_epoch,
+        );
+        assert_eq!(repaints.load(Ordering::Relaxed), 0);
+        assert!(cache.get_full(&off_path).is_none());
+        assert!(cache.get_full_error(&off_path).is_none());
+        assert!(!cache.poll_updates());
+
+        // clear_all bumps cache_epoch, clears queues/caches, and leaves current_generation intact.
+        cache.clear_all();
+        let new_gen = cache.shared.state.lock().unwrap().current_generation;
+        assert_eq!(new_gen, 2);
+
+        // Pre-reload in-flight full completion (old_epoch) must be discarded cleanly.
+        record_full_job_outcome(
+            &cache.shared,
+            old_path.clone(),
+            Ok(DecodedImage {
+                width: 4,
+                height: 4,
+                rgba: vec![111; 64],
+            }),
+            old_epoch,
+        );
+        assert!(cache.get_full(&old_path).is_none());
+        assert_eq!(repaints.load(Ordering::Relaxed), 0);
+
+        // Pre-reload thumbnail job (old_epoch) must be discarded by process_thumb_job too.
+        write_solid_jpeg(&old_path, 32, 32, [10, 20, 30]);
+        process_thumb_job(
+            &cache.shared,
+            ThumbJob {
+                path: old_path.clone(),
+                max_edge: 16,
+            },
+            old_epoch,
+        );
+        assert!(cache.get_thumbnail(&old_path).is_none());
+        assert_eq!(repaints.load(Ordering::Relaxed), 0);
+        assert!(!cache.has_pending_work());
     }
 }

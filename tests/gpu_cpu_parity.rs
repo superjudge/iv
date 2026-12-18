@@ -262,6 +262,14 @@ fn wgsl_shader_compiles_and_validates_with_naga() {
         member_offset("dim_factor"),
         std::mem::offset_of!(PhotoUniforms, dim_factor)
     );
+    assert_eq!(
+        member_offset("black_point"),
+        std::mem::offset_of!(PhotoUniforms, black_point)
+    );
+    assert_eq!(
+        member_offset("white_point"),
+        std::mem::offset_of!(PhotoUniforms, white_point)
+    );
 }
 
 #[test]
@@ -319,6 +327,36 @@ fn gpu_shader_matches_cpu_export_within_tolerance() {
                 exposure_ev: 0.6,
                 black_point: 14.0 / 255.0,
                 white_point: 238.0 / 255.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "+6.0 EV max exposure",
+            EditParams {
+                exposure_ev: 6.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "-6.0 EV min exposure",
+            EditParams {
+                exposure_ev: -6.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "extreme levels B 254 / W 255",
+            EditParams {
+                black_point: 254.0 / 255.0,
+                white_point: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "extreme levels B 0 / W 1",
+            EditParams {
+                black_point: 0.0,
+                white_point: 1.0 / 255.0,
                 ..Default::default()
             },
         ),
@@ -524,6 +562,17 @@ fn photo_render_resources_reuses_cached_texture_for_same_key_and_generation() {
 
     assert!(resources.prepare_photo(&device, &queue, "photo_b", 2, Some(&img), u2));
     assert_eq!(resources.texture_upload_count(), 3);
+
+    // CR-0001 INV-10, EDGE-19: oversized texture downscales cleanly, caches on source dims + max_dim,
+    // rejects max_dim == 0, and re-uploads when max_dim shrinks.
+    let big = build_synthetic_image(128, 96);
+    assert!(resources.prepare_photo_with_max_dim(&device, &queue, "big", 1, Some(&big), u1, 64));
+    assert_eq!(resources.texture_upload_count(), 4);
+    assert!(resources.prepare_photo_with_max_dim(&device, &queue, "big", 1, Some(&big), u2, 64));
+    assert_eq!(resources.texture_upload_count(), 4);
+    assert!(!resources.prepare_photo_with_max_dim(&device, &queue, "big", 1, Some(&big), u2, 0));
+    assert!(resources.prepare_photo_with_max_dim(&device, &queue, "big", 1, Some(&big), u2, 32));
+    assert_eq!(resources.texture_upload_count(), 5);
 }
 
 #[test]

@@ -27,6 +27,13 @@ pub struct ExportRecord {
     pub fingerprint: String,
 }
 
+/// Persisted stale export entry queued for removal on the next `execute_shoot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleExportRecord {
+    pub preset: String,
+    pub filename: String,
+}
+
 /// Persisted per-photo culling, edit, timestamp, and export state inside `.iv.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -49,6 +56,8 @@ pub struct Manifest {
     pub version: u32,
     #[serde(default)]
     pub photos: BTreeMap<String, PhotoRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_exports: Vec<StaleExportRecord>,
 }
 
 impl Default for Manifest {
@@ -56,6 +65,7 @@ impl Default for Manifest {
         Self {
             version: MANIFEST_VERSION,
             photos: BTreeMap::new(),
+            stale_exports: Vec::new(),
         }
     }
 }
@@ -193,12 +203,14 @@ mod tests {
         let manifest = Manifest {
             version: MANIFEST_VERSION,
             photos,
+            stale_exports: Vec::new(),
         };
 
         save_manifest_atomic(dir.path(), &manifest).unwrap();
         let raw = std::fs::read_to_string(dir.path().join(MANIFEST_FILENAME)).unwrap();
         assert!(raw.contains('\n'));
         assert!(raw.contains("\"version\": 1"));
+        assert!(!raw.contains("stale_exports"));
 
         let loaded = load_manifest(dir.path()).unwrap().unwrap();
         assert_eq!(loaded, manifest);
@@ -221,6 +233,7 @@ mod tests {
         .unwrap();
         let loaded = load_manifest(dir.path()).unwrap().unwrap();
         assert_eq!(loaded.version, MANIFEST_VERSION);
+        assert!(loaded.stale_exports.is_empty());
         let rec = &loaded.photos["img1"];
         assert_eq!(rec.stem, "IMG1");
         assert_eq!(rec.mark, Mark::Unmarked);

@@ -140,6 +140,27 @@ impl KeyRouter {
         self.current_aspect = aspect;
     }
 
+    /// Enters Crop mode directly and clears any pending chord, count, or command state.
+    pub fn enter_crop(&mut self) {
+        self.mode = Mode::Crop;
+        self.clear_pending_input();
+    }
+
+    /// Exits directly to Normal mode and clears any pending chord, count, or command state.
+    pub fn exit_to_normal(&mut self) {
+        self.mode = Mode::Normal;
+        self.clear_pending_input();
+    }
+
+    fn clear_pending_input(&mut self) {
+        self.command_buffer.clear();
+        self.pending_sequence.clear();
+        self.count = None;
+        self.chord.clear();
+        self.completion_candidates.clear();
+        self.completion_index = 0;
+    }
+
     /// Reloads leader keys and keymap overrides from `ux` while preserving active mode and aspect.
     pub fn reload_ux(&mut self, ux: &UxConfig) {
         let mut updated = Self::new(ux);
