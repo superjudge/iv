@@ -1,6 +1,6 @@
 # 0001 — Correctness, Data Safety, and Verification Hardening
 
-Status: approved <!-- draft | approved | implemented | superseded by NNNN -->
+Status: implemented <!-- draft | approved | implemented | superseded by NNNN -->
 Date: 2026-12-18
 Author: Johan Liseborn
 
