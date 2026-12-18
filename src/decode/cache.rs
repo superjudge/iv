@@ -1172,13 +1172,14 @@ mod tests {
             repaints_cb.fetch_add(1, Ordering::Relaxed);
         }));
 
-        cache.request_window(2, 0, &[Some(old_path.clone())]);
-        let old_epoch = cache.shared.state.lock().unwrap().cache_epoch;
-        {
+        let old_epoch = {
             let mut state = cache.shared.state.lock().unwrap();
+            state.current_generation = 2;
+            state.current_window_paths.insert(old_path.clone());
             state.in_flight_full.insert(old_path.clone());
             state.in_flight_thumbs.insert((old_path.clone(), 320));
-        }
+            state.cache_epoch
+        };
 
         // Off-window Ok and Err completions must emit zero repaints and not pollute cache/failures.
         record_full_job_outcome(

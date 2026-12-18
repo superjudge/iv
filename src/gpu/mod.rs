@@ -6,6 +6,8 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::CallbackResources;
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use wgpu::util::DeviceExt as _;
 
 use crate::decode::DecodedImage;
@@ -185,11 +187,32 @@ impl PhotoUniforms {
     }
 }
 
+pub(crate) fn fit_dimensions_to_max(width: u32, height: u32, max_dim: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || max_dim == 0 {
+        return None;
+    }
+    if width.max(height) <= max_dim {
+        return Some((width, height));
+    }
+    if width >= height {
+        let dst_h = ((f64::from(height) * f64::from(max_dim)) / f64::from(width))
+            .round()
+            .clamp(1.0, f64::from(max_dim)) as u32;
+        Some((max_dim, dst_h))
+    } else {
+        let dst_w = ((f64::from(width) * f64::from(max_dim)) / f64::from(height))
+            .round()
+            .clamp(1.0, f64::from(max_dim)) as u32;
+        Some((dst_w, max_dim))
+    }
+}
+
 struct CachedPhotoTexture {
     photo_key: String,
     generation: u64,
-    width: u32,
-    height: u32,
+    source_width: u32,
+    source_height: u32,
+    max_dim: u32,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
@@ -342,15 +365,41 @@ impl PhotoRenderResources {
         photo_key: &str,
         generation: u64,
         image: Option<&DecodedImage>,
+        uniforms: PhotoUniforms,
+    ) -> bool {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        self.prepare_photo_with_max_dim(
+            device, queue, photo_key, generation, image, uniforms, max_dim,
+        )
+    }
+
+    /// Updates uniforms and uploads `image`, proportionally downscaling when exceeding `max_dim`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_photo_with_max_dim(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        photo_key: &str,
+        generation: u64,
+        image: Option<&DecodedImage>,
         mut uniforms: PhotoUniforms,
+        max_dim: u32,
     ) -> bool {
         uniforms.output_is_srgb = u32::from(self.target_is_srgb);
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
+        let effective_max = max_dim.min(device.limits().max_texture_dimension_2d);
+        if effective_max == 0 {
+            return false;
+        }
+
         let cache_hit = self.cached_texture.as_ref().is_some_and(|cached| {
             cached.photo_key == photo_key
                 && cached.generation == generation
-                && image.is_none_or(|img| cached.width == img.width && cached.height == img.height)
+                && cached.max_dim == effective_max
+                && image.is_none_or(|img| {
+                    cached.source_width == img.width && cached.source_height == img.height
+                })
         });
         if cache_hit {
             return true;
@@ -359,20 +408,51 @@ impl PhotoRenderResources {
         let Some(img) = image else {
             return false;
         };
-        let max_dim = device.limits().max_texture_dimension_2d;
-        let expected_bytes = img.width as usize * img.height as usize * 4;
-        if img.width == 0
-            || img.height == 0
-            || img.width > max_dim
-            || img.height > max_dim
-            || img.rgba.len() < expected_bytes
-        {
+        let Some((dst_w, dst_h)) = fit_dimensions_to_max(img.width, img.height, effective_max)
+        else {
+            return false;
+        };
+        let Some(expected_bytes) = usize::try_from(img.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(img.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        if img.rgba.len() < expected_bytes {
             return false;
         }
 
+        let downscaled_buf;
+        let upload_rgba: &[u8] = if (dst_w, dst_h) == (img.width, img.height) {
+            &img.rgba[..expected_bytes]
+        } else {
+            let Ok(src_view) = ImageRef::new(
+                img.width,
+                img.height,
+                &img.rgba[..expected_bytes],
+                PixelType::U8x4,
+            ) else {
+                return false;
+            };
+            let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
+            let mut resizer = Resizer::new();
+            let options =
+                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+            if resizer.resize(&src_view, &mut dst_view, &options).is_err() {
+                return false;
+            }
+            downscaled_buf = dst_view.into_vec();
+            &downscaled_buf
+        };
+
         let size = wgpu::Extent3d {
-            width: img.width,
-            height: img.height,
+            width: dst_w,
+            height: dst_h,
             depth_or_array_layers: 1,
         };
         // Upload raw sRGB bytes into Rgba8Unorm so textureSampleLevel performs raw byte-space
@@ -395,11 +475,11 @@ impl PhotoRenderResources {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &img.rgba[..expected_bytes],
+            upload_rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * img.width),
-                rows_per_image: Some(img.height),
+                bytes_per_row: Some(4 * dst_w),
+                rows_per_image: Some(dst_h),
             },
             size,
         );
@@ -423,8 +503,9 @@ impl PhotoRenderResources {
         if let Some(old) = self.cached_texture.replace(CachedPhotoTexture {
             photo_key: photo_key.to_string(),
             generation,
-            width: img.width,
-            height: img.height,
+            source_width: img.width,
+            source_height: img.height,
+            max_dim: effective_max,
             texture,
             bind_group,
         }) {
@@ -709,4 +790,21 @@ pub fn render_offscreen_for_test(src: &DecodedImage, edit: &EditParams) -> Optio
         height: out_h,
         rgba,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_dimensions_to_max;
+
+    // CR-0001 INV-10, EDGE-19
+    #[test]
+    fn fit_dimensions_to_max_preserves_within_bound_and_clamps_short_edge() {
+        assert_eq!(fit_dimensions_to_max(0, 100, 4096), None);
+        assert_eq!(fit_dimensions_to_max(100, 0, 4096), None);
+        assert_eq!(fit_dimensions_to_max(100, 100, 0), None);
+        assert_eq!(fit_dimensions_to_max(4000, 3000, 4096), Some((4000, 3000)));
+        assert_eq!(fit_dimensions_to_max(10000, 3, 4096), Some((4096, 1)));
+        assert_eq!(fit_dimensions_to_max(3, 10000, 4096), Some((1, 4096)));
+        assert_eq!(fit_dimensions_to_max(128, 96, 64), Some((64, 48)));
+    }
 }

@@ -260,7 +260,7 @@ None.
 | INV-7   | `src/ui/keymap.rs` (`enter_crop`/`exit_to_normal`), `src/ui/mod.rs` (`IvApp`) | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer` | verified |
 | INV-8   | `src/decode/cache.rs` (`clear_all`, `cache_epoch`), `src/ui/mod.rs` (`reload_current`) | `decode::cache::tests::clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint`, `ui::tests::active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file` | verified |
 | INV-9   | `src/decode/cache.rs` (`has_pending_work`, `ActiveWorkerGuard`, window-gated `notify_repaint`) | `decode::cache::tests::clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint`, `ui::tests::corrupt_file_stops_retrying_and_shows_preview_unavailable_without_60hz_spin` | verified |
-| INV-10  |                               |                          | pending |
+| INV-10  | `src/gpu/mod.rs` (`fit_dimensions_to_max`, `prepare_photo_with_max_dim`)     | `gpu::tests::fit_dimensions_to_max_preserves_within_bound_and_clamps_short_edge`, `gpu_cpu_parity::photo_render_resources_reuses_cached_texture_for_same_key_and_generation` | verified |
 | TR-1    | `src/ui/keymap.rs`, `src/ui/mod.rs` (`handle_key_event`, `apply_action`)   | `ui::tests::interactive_commands_and_remapped_normal_and_edit_keymaps_drive_app`             | verified |
 | TR-2    | `src/ui/mod.rs` (`handle_key_event` `sidebar_blocking_crop` guard)          | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer` (`EDGE-5`) | verified |
 | TR-3    | `src/ui/mod.rs` (`apply_action(Action::EnterCrop)`, `StatusBarAction::ToggleCrop`) | `ui::tests::crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer` (`EDGE-6`, `EDGE-7`) | verified |
@@ -286,5 +286,5 @@ None.
 | EDGE-16 | `src/ui/mod.rs` (`active_upright_dims`)                                     | `ui::tests::active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file`      | verified |
 | EDGE-17 | `src/decode/cache.rs` (`clear_all`), `src/ui/mod.rs` (`reload_current`)     | `decode::cache::tests::clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint`, `ui::tests::active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file` | verified |
 | EDGE-18 | `src/decode/cache.rs` (`has_pending_work`, `ActiveWorkerGuard`), `src/ui/mod.rs` | `decode::cache::tests::clear_all_discards_stale_epoch_workers_preserves_generation_and_suppresses_off_window_repaint`, `ui::tests::corrupt_file_stops_retrying_and_shows_preview_unavailable_without_60hz_spin` | verified |
-| EDGE-19 |                               |                          | pending |
-| EDGE-20 |                               |                          | pending |
+| EDGE-19 | `src/gpu/mod.rs` (`fit_dimensions_to_max`, `prepare_photo_with_max_dim`)     | `gpu::tests::fit_dimensions_to_max_preserves_within_bound_and_clamps_short_edge`, `gpu_cpu_parity::photo_render_resources_reuses_cached_texture_for_same_key_and_generation` | verified |
+| EDGE-20 | `tests/gpu_cpu_parity.rs` (`black_point`/`white_point`, `±6.0 EV`, extreme levels) | `gpu_cpu_parity::wgsl_shader_compiles_and_validates_with_naga`, `gpu_cpu_parity::gpu_shader_matches_cpu_export_within_tolerance` | verified |
