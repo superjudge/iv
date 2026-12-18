@@ -2,21 +2,15 @@ use egui::Modifiers;
 
 use super::*;
 use crate::model::{AspectPreset, Mark};
+use crate::test_fixtures::{encode_rgb_jpeg, encode_rgb_jpeg_with_exif, write_solid_jpeg};
+use tempfile::TempDir;
 
 #[test]
 fn show_ui_renders_modes_debounces_manifest_and_never_writes_on_view_only() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
     for name in ["A.JPG", "B.JPG"] {
-        let mut buf = Vec::new();
-        let enc = Encoder::new(&mut buf, 85);
-        enc.encode(&[128u8; 32 * 24 * 3], 32, 24, ColorType::Rgb)
-            .unwrap();
-        std::fs::write(shoot_dir.join(name), buf).unwrap();
+        write_solid_jpeg(&shoot_dir.join(name), 32, 24, [128, 128, 128]);
     }
     let cache_path = dir.path().join("cache.json");
 
@@ -90,20 +84,13 @@ fn show_ui_renders_modes_debounces_manifest_and_never_writes_on_view_only() {
 }
 
 #[test]
-fn rotate_90_in_edit_mode_reapplies_aspect_and_clamps_crop_to_rotated_bounds() {
+fn rotate_90_in_crop_mode_reapplies_aspect_and_clamps_crop_to_rotated_bounds() {
     use crate::model::{CropRect, NormalizedTransform};
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
 
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-    let mut buf = Vec::new();
-    let enc = Encoder::new(&mut buf, 90);
-    enc.encode(&[128u8; 300 * 200 * 3], 300, 200, ColorType::Rgb)
-        .unwrap();
     let img_path = shoot_dir.join("LANDSCAPE.JPG");
-    std::fs::write(&img_path, buf).unwrap();
+    write_solid_jpeg(&img_path, 300, 200, [128, 128, 128]);
 
     let mut app = IvApp::new_headless(
         Some(shoot_dir),
@@ -191,21 +178,12 @@ fn rotate_90_in_edit_mode_reapplies_aspect_and_clamps_crop_to_rotated_bounds() {
 }
 
 #[test]
-fn switching_to_empty_shoot_from_edit_mode_resets_to_normal_mode() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
+fn switching_to_empty_shoot_from_crop_mode_resets_to_normal_mode() {
     let dir = TempDir::new().unwrap();
     let shoot_a = dir.path().join("shoot_a");
     let shoot_b_empty = dir.path().join("shoot_b_empty");
-    std::fs::create_dir_all(&shoot_a).unwrap();
     std::fs::create_dir_all(&shoot_b_empty).unwrap();
-
-    let mut buf = Vec::new();
-    let enc = Encoder::new(&mut buf, 85);
-    enc.encode(&[100u8; 32 * 24 * 3], 32, 24, ColorType::Rgb)
-        .unwrap();
-    std::fs::write(shoot_a.join("IMG_1.JPG"), buf).unwrap();
+    write_solid_jpeg(&shoot_a.join("IMG_1.JPG"), 32, 24, [100, 100, 100]);
 
     let mut app = IvApp::new_headless(
         Some(shoot_a),
@@ -246,8 +224,6 @@ fn switching_to_empty_shoot_from_edit_mode_resets_to_normal_mode() {
 
 #[test]
 fn corrupt_file_stops_retrying_and_shows_preview_unavailable_without_60hz_spin() {
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
     std::fs::create_dir_all(&shoot_dir).unwrap();
@@ -350,19 +326,11 @@ fn corrupt_file_stops_retrying_and_shows_preview_unavailable_without_60hz_spin()
 fn legacy_manifest_lazily_populates_active_exif_without_dirtying_disk() {
     use chrono::NaiveDate;
     use exif::{Field, In, Rational, Tag, Value};
-    use img_parts::ImageEXIF;
-    use img_parts::jpeg::Jpeg;
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
 
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
     std::fs::create_dir_all(&shoot_dir).unwrap();
 
-    let mut jpeg_bytes = Vec::new();
-    Encoder::new(&mut jpeg_bytes, 85)
-        .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
-        .unwrap();
     let fields = vec![
         Field {
             tag: Tag::Make,
@@ -385,16 +353,7 @@ fn legacy_manifest_lazily_populates_active_exif_without_dirtying_disk() {
             value: Value::Short(vec![400]),
         },
     ];
-    let mut writer = exif::experimental::Writer::new();
-    for f in &fields {
-        writer.push_field(f);
-    }
-    let mut exif_cur = std::io::Cursor::new(Vec::new());
-    writer.write(&mut exif_cur, true).unwrap();
-    let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-    jpeg.set_exif(Some(exif_cur.into_inner().into()));
-    let mut out = Vec::new();
-    jpeg.encoder().write_to(&mut out).unwrap();
+    let out = encode_rgb_jpeg_with_exif(16, 16, &[100u8; 16 * 16 * 3], &fields);
     std::fs::write(shoot_dir.join("R0001.JPG"), out).unwrap();
 
     // Simulate older .iv.json with capture_time: Some(...) and NO exif field
@@ -435,19 +394,10 @@ fn legacy_manifest_lazily_populates_active_exif_without_dirtying_disk() {
 }
 
 #[test]
-fn raw_only_photo_disables_edit_mode_mutations_and_exits_edit_on_navigation() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
+fn raw_only_photo_disables_crop_mode_mutations_and_exits_crop_on_navigation() {
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-
-    let mut jpg_bytes = Vec::new();
-    Encoder::new(&mut jpg_bytes, 85)
-        .encode(&[120u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
-        .unwrap();
-    std::fs::write(shoot_dir.join("A_JPEG.JPG"), &jpg_bytes).unwrap();
+    write_solid_jpeg(&shoot_dir.join("A_JPEG.JPG"), 16, 16, [120, 120, 120]);
     std::fs::write(shoot_dir.join("B_RAW_ONLY.RAF"), b"RAW_BYTES").unwrap();
 
     let mut app = IvApp::new_headless(
@@ -521,7 +471,7 @@ fn raw_only_photo_disables_edit_mode_mutations_and_exits_edit_on_navigation() {
     });
     assert_eq!(app.mode(), Mode::Crop);
 
-    // Mark A_JPEG as Kept, filter Unhandled -> lands on B_RAW_ONLY -> must exit Edit mode!
+    // Mark A_JPEG as Kept, filter Unhandled -> lands on B_RAW_ONLY -> must exit Crop mode!
     app.apply_action(Action::SetMark(Mark::Keep));
     app.apply_action(Action::SetFilter(Filter::Unhandled));
     assert_eq!(app.active_photo().unwrap().stem, "B_RAW_ONLY");
@@ -530,18 +480,10 @@ fn raw_only_photo_disables_edit_mode_mutations_and_exits_edit_on_navigation() {
 
 #[test]
 fn zoom_toggle_routes_hjkl_and_arrows_to_pan_without_switching_photos() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
     for name in ["A.JPG", "B.JPG"] {
-        let mut buf = Vec::new();
-        Encoder::new(&mut buf, 85)
-            .encode(&[128u8; 32 * 24 * 3], 32, 24, ColorType::Rgb)
-            .unwrap();
-        std::fs::write(shoot_dir.join(name), buf).unwrap();
+        write_solid_jpeg(&shoot_dir.join(name), 32, 24, [128, 128, 128]);
     }
 
     let mut app = IvApp::new_headless(
@@ -641,26 +583,18 @@ fn zoom_toggle_routes_hjkl_and_arrows_to_pan_without_switching_photos() {
 #[test]
 fn sidebar_keyboard_navigation_moves_through_online_shoots_opens_and_unfocuses() {
     use crate::config::LibraryRoot;
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
 
     let dir = TempDir::new().unwrap();
     let online_root = dir.path().join("drive_online");
     let shoot_1 = online_root.join("2026/01_first");
     let shoot_2 = online_root.join("2026/02_second");
-    std::fs::create_dir_all(&shoot_1).unwrap();
-    std::fs::create_dir_all(&shoot_2).unwrap();
 
     for (shoot, name) in [
         (&shoot_1, "IMG_1A.JPG"),
         (&shoot_1, "IMG_1B.JPG"),
         (&shoot_2, "IMG_2A.JPG"),
     ] {
-        let mut buf = Vec::new();
-        Encoder::new(&mut buf, 85)
-            .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
-            .unwrap();
-        std::fs::write(shoot.join(name), buf).unwrap();
+        write_solid_jpeg(&shoot.join(name), 16, 16, [100, 100, 100]);
     }
 
     let offline_root = dir.path().join("drive_offline_missing");
@@ -767,18 +701,11 @@ fn sidebar_keyboard_navigation_moves_through_online_shoots_opens_and_unfocuses()
 #[test]
 fn toggling_sidebar_in_direct_mode_triggers_library_scan() {
     use crate::config::LibraryRoot;
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
 
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("library");
     let shoot_dir = root.join("2026/05_trip");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-    let mut buf = Vec::new();
-    Encoder::new(&mut buf, 85)
-        .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
-        .unwrap();
-    std::fs::write(shoot_dir.join("IMG_1.JPG"), buf).unwrap();
+    write_solid_jpeg(&shoot_dir.join("IMG_1.JPG"), 16, 16, [100, 100, 100]);
 
     let cfg = Config {
         library_roots: vec![LibraryRoot {
@@ -830,17 +757,9 @@ fn toggling_sidebar_in_direct_mode_triggers_library_scan() {
 
 #[test]
 fn quit_is_refused_while_execute_is_in_flight() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-    let mut buf = Vec::new();
-    Encoder::new(&mut buf, 85)
-        .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
-        .unwrap();
-    std::fs::write(shoot_dir.join("IMG_1.JPG"), buf).unwrap();
+    write_solid_jpeg(&shoot_dir.join("IMG_1.JPG"), 16, 16, [100, 100, 100]);
 
     let mut app = IvApp::new_headless(
         Some(shoot_dir),
@@ -889,19 +808,15 @@ fn quit_is_refused_while_execute_is_in_flight() {
 
 #[test]
 fn reload_reloads_config_presets_and_surfaces_malformed_toml() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let config_path = dir.path().join("config.toml");
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-    let mut buf = Vec::new();
-    Encoder::new(&mut buf, 85)
-        .encode(&[120u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
-        .unwrap();
-    std::fs::create_dir_all(shoot_dir.join("selected")).unwrap();
-    std::fs::write(shoot_dir.join("selected/IMG_1.JPG"), &buf).unwrap();
+    write_solid_jpeg(
+        &shoot_dir.join("selected/IMG_1.JPG"),
+        16,
+        16,
+        [120, 120, 120],
+    );
 
     // Write initial config with one preset and run execute so pending_count == 0
     std::fs::write(
@@ -982,17 +897,9 @@ enabled = true
 #[test]
 fn open_target_opens_immediately_and_hydrates_exif_in_background_preserving_active_photo() {
     use exif::{Field, In, Tag, Value};
-    use img_parts::ImageEXIF;
-    use img_parts::jpeg::Jpeg;
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
 
     let make_exif_jpeg = |dt: &str, make: &str, model: &str| -> Vec<u8> {
-        let mut jpeg_bytes = Vec::new();
-        Encoder::new(&mut jpeg_bytes, 85)
-            .encode(&[100u8; 16 * 16 * 3], 16, 16, ColorType::Rgb)
-            .unwrap();
-        let fields = vec![
+        let fields = [
             Field {
                 tag: Tag::DateTimeOriginal,
                 ifd_num: In::PRIMARY,
@@ -1009,17 +916,7 @@ fn open_target_opens_immediately_and_hydrates_exif_in_background_preserving_acti
                 value: Value::Ascii(vec![model.as_bytes().to_vec()]),
             },
         ];
-        let mut writer = exif::experimental::Writer::new();
-        for f in &fields {
-            writer.push_field(f);
-        }
-        let mut exif_cur = std::io::Cursor::new(Vec::new());
-        writer.write(&mut exif_cur, true).unwrap();
-        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-        jpeg.set_exif(Some(exif_cur.into_inner().into()));
-        let mut out = Vec::new();
-        jpeg.encoder().write_to(&mut out).unwrap();
-        out
+        encode_rgb_jpeg_with_exif(16, 16, &[100u8; 16 * 16 * 3], &fields)
     };
 
     let dir = TempDir::new().unwrap();
@@ -1068,8 +965,6 @@ fn open_target_opens_immediately_and_hydrates_exif_in_background_preserving_acti
 
 #[test]
 fn single_key_s_toggles_folder_sidebar_open_and_closed() {
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
     std::fs::create_dir_all(&shoot_dir).unwrap();
@@ -1103,20 +998,12 @@ fn single_key_s_toggles_folder_sidebar_open_and_closed() {
 
 #[test]
 fn ctrl_d_u_pages_sidebar_ctrl_w_switches_focus_and_enter_focuses_image_window() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("library");
     for i in 0..25usize {
         let shoot_dir = root.join(format!("shoot_{i:02}"));
-        std::fs::create_dir_all(&shoot_dir).unwrap();
-        let mut jpg = Vec::new();
-        Encoder::new(&mut jpg, 85)
-            .encode(&[100u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-            .unwrap();
-        std::fs::write(shoot_dir.join("A.JPG"), &jpg).unwrap();
-        std::fs::write(shoot_dir.join("B.JPG"), &jpg).unwrap();
+        write_solid_jpeg(&shoot_dir.join("A.JPG"), 8, 8, [100, 100, 100]);
+        write_solid_jpeg(&shoot_dir.join("B.JPG"), 8, 8, [100, 100, 100]);
     }
 
     let cfg = Config {
@@ -1198,19 +1085,16 @@ fn ctrl_d_u_pages_sidebar_ctrl_w_switches_focus_and_enter_focuses_image_window()
 }
 
 #[test]
-fn interactive_commands_and_remapped_normal_and_edit_keymaps_drive_app() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
+fn interactive_commands_and_remapped_normal_and_crop_keymaps_drive_app() {
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-    let mut jpg = Vec::new();
-    Encoder::new(&mut jpg, 85)
-        .encode(&[100u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-        .unwrap();
     for i in 0..4usize {
-        std::fs::write(shoot_dir.join(format!("IMG_{i}.JPG")), &jpg).unwrap();
+        write_solid_jpeg(
+            &shoot_dir.join(format!("IMG_{i}.JPG")),
+            8,
+            8,
+            [100, 100, 100],
+        );
     }
 
     let mut cfg = Config::default();
@@ -1293,9 +1177,6 @@ fn interactive_commands_and_remapped_normal_and_edit_keymaps_drive_app() {
 
 #[test]
 fn histogram_levels_auto_levels_and_hold_backslash_peek_work_end_to_end() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
     std::fs::create_dir_all(&shoot_dir).unwrap();
@@ -1307,10 +1188,7 @@ fn histogram_levels_auto_levels_and_hold_backslash_peek_work_end_to_end() {
             rgb.extend_from_slice(&[v, v, v]);
         }
     }
-    let mut jpg = Vec::new();
-    Encoder::new(&mut jpg, 95)
-        .encode(&rgb, 32, 32, ColorType::Rgb)
-        .unwrap();
+    let jpg = encode_rgb_jpeg(32, 32, &rgb, 95);
     std::fs::write(shoot_dir.join("IMG_0.JPG"), &jpg).unwrap();
 
     let mut app = IvApp::new_headless(
@@ -1478,17 +1356,10 @@ fn histogram_levels_auto_levels_and_hold_backslash_peek_work_end_to_end() {
 #[test]
 fn exposure_clamps_to_six_ev_and_clean_execute_toast_auto_closes_after_ttl() {
     use crate::shoot::execute::ExecuteConflict;
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
 
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-    let mut jpg = Vec::new();
-    Encoder::new(&mut jpg, 85)
-        .encode(&[120u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-        .unwrap();
-    std::fs::write(shoot_dir.join("IMG_0.JPG"), &jpg).unwrap();
+    write_solid_jpeg(&shoot_dir.join("IMG_0.JPG"), 8, 8, [120, 120, 120]);
 
     let mut app = IvApp::new_headless(
         Some(shoot_dir),
@@ -1544,18 +1415,11 @@ fn exposure_clamps_to_six_ev_and_clean_execute_toast_auto_closes_after_ttl() {
 // CR-0001 INV-7, TR-1, TR-2, TR-3, TR-4, TR-5, EDGE-5..EDGE-10
 #[test]
 fn crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer() {
-    use jpeg_encoder::{ColorType, Encoder};
     use std::collections::BTreeMap;
-    use tempfile::TempDir;
 
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-    let mut jpg = Vec::new();
-    Encoder::new(&mut jpg, 85)
-        .encode(&[120u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-        .unwrap();
-    std::fs::write(shoot_dir.join("IMG_1.JPG"), &jpg).unwrap();
+    write_solid_jpeg(&shoot_dir.join("IMG_1.JPG"), 8, 8, [120, 120, 120]);
     std::fs::write(shoot_dir.join("RAW_ONLY.RAF"), b"DUMMY_RAW").unwrap();
 
     let mut keymap = BTreeMap::new();
@@ -1665,24 +1529,14 @@ fn crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer() {
 // CR-0001 INV-6, EDGE-15
 #[test]
 fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let root = dir.path().join("lib");
     let shoot_a = root.join("2026/shoot-a");
     let shoot_b = root.join("2026/shoot-b");
-    std::fs::create_dir_all(&shoot_a).unwrap();
-    std::fs::create_dir_all(&shoot_b).unwrap();
-
-    let mut jpg = Vec::new();
-    Encoder::new(&mut jpg, 85)
-        .encode(&[140u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-        .unwrap();
     for i in 1..=5 {
-        std::fs::write(shoot_a.join(format!("A{i}.JPG")), &jpg).unwrap();
+        write_solid_jpeg(&shoot_a.join(format!("A{i}.JPG")), 8, 8, [140, 140, 140]);
     }
-    std::fs::write(shoot_b.join("B1.JPG"), &jpg).unwrap();
+    write_solid_jpeg(&shoot_b.join("B1.JPG"), 8, 8, [140, 140, 140]);
 
     let cfg = Config {
         library_roots: vec![crate::config::LibraryRoot {
@@ -1737,20 +1591,10 @@ fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
 // CR-0001 EDGE-16, INV-8, EDGE-17
 #[test]
 fn active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file() {
-    use jpeg_encoder::{ColorType, Encoder};
-    use tempfile::TempDir;
-
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
     let img_path = shoot_dir.join("IMG.JPG");
-
-    let mut red_jpg = Vec::new();
-    let red = [240u8, 10, 10].repeat(12 * 18);
-    Encoder::new(&mut red_jpg, 95)
-        .encode(&red, 12, 18, ColorType::Rgb)
-        .unwrap();
-    std::fs::write(&img_path, &red_jpg).unwrap();
+    write_solid_jpeg(&img_path, 12, 18, [240, 10, 10]);
 
     let mut app = IvApp::new_headless(
         Some(shoot_dir),
@@ -1780,12 +1624,7 @@ fn active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file(
     assert!(app.decode_cache.get_full(&img_path).unwrap().rgba[0] > 180);
 
     // Overwrite file with blue pixels and :reload; new pixels must be decoded fresh.
-    let mut blue_jpg = Vec::new();
-    let blue = [10u8, 20, 245].repeat(12 * 18);
-    Encoder::new(&mut blue_jpg, 95)
-        .encode(&blue, 12, 18, ColorType::Rgb)
-        .unwrap();
-    std::fs::write(&img_path, &blue_jpg).unwrap();
+    write_solid_jpeg(&img_path, 12, 18, [10, 20, 245]);
 
     app.reload_current();
     let deadline = Instant::now() + Duration::from_secs(5);

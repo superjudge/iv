@@ -840,44 +840,14 @@ pub fn decode_photo_file(path: &Path) -> Result<DecodedImage, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::{encode_luma_jpeg, encode_rgb_jpeg, inject_exif_into_jpeg};
     use chrono::NaiveDate;
     use exif::{Field, In, Rational, Tag, Value};
-    use img_parts::ImageEXIF;
-    use img_parts::jpeg::Jpeg;
-    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    use jpeg_encoder::{ColorType, Encoder};
     use tempfile::TempDir;
 
-    fn encode_rgb_jpeg(w: u16, h: u16, pixels: &[u8], quality: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut encoder = Encoder::new(&mut out, quality);
-        encoder.set_sampling_factor(SamplingFactor::F_1_1);
-        encoder.encode(pixels, w, h, ColorType::Rgb).unwrap();
-        out
-    }
-
-    fn encode_luma_jpeg(w: u16, h: u16, pixels: &[u8], quality: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        let encoder = Encoder::new(&mut out, quality);
-        encoder.encode(pixels, w, h, ColorType::Luma).unwrap();
-        out
-    }
-
     fn build_exif_bytes(fields: Vec<Field>) -> Vec<u8> {
-        let mut writer = exif::experimental::Writer::new();
-        for f in &fields {
-            writer.push_field(f);
-        }
-        let mut cur = std::io::Cursor::new(Vec::new());
-        writer.write(&mut cur, true).unwrap();
-        cur.into_inner()
-    }
-
-    fn inject_exif_into_jpeg(jpeg_bytes: Vec<u8>, exif_tiff_bytes: Vec<u8>) -> Vec<u8> {
-        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-        jpeg.set_exif(Some(exif_tiff_bytes.into()));
-        let mut out = Vec::new();
-        jpeg.encoder().write_to(&mut out).unwrap();
-        out
+        crate::test_fixtures::build_exif_bytes(&fields)
     }
 
     #[test]

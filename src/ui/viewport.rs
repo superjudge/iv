@@ -13,7 +13,7 @@ const HANDLE_HIT_RADIUS_PT: f32 = 10.0;
 const HANDLE_DRAW_RADIUS_PT: f32 = 4.5;
 const MIN_CROP_EXTENT: f32 = 0.04;
 
-/// Interactive crop handle or box-move drag target in Edit mode.
+/// Interactive crop handle or box-move drag target in Crop mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CropDragHandle {
     Move,

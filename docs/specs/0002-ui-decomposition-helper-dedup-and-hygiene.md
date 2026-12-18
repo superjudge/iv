@@ -245,9 +245,9 @@ None.
 | INV-3   | `src/decode/mod.rs` (`checked_rgba_len`, `fit_dimensions_to_max`, `resize_rgba_bilinear`) & `decode::cache` / `gpu` / `export` callers | `decode::tests::shared_bilinear_resize_and_bounds_helpers_handle_valid_and_extreme_inputs` | verified |
 | INV-4   | `src/model.rs` (`AspectPreset::next`, `rotated_dims`, `rotated_aspect`), `src/shoot/mod.rs` (`PhotoItem::display_path`) | `model::tests::aspect_next_cycles_all_presets_and_rotated_aspect_guards_zero_dims` + `cargo clippy` | verified |
 | INV-5   | `src/ui/{mod,overlays,viewport,sidebar}.rs` (`AppLaunchConfig`, `StatusBarState`, `PhotoViewportInput`, `LibrarySidebarInput`, `apply_viewport_pan_delta`) | `cargo clippy --all-targets -- -D warnings` + `rg -n too_many_arguments src/ui/` empty | verified |
-| INV-6   |                               |                          | pending |
+| INV-6   | `src/ui/{command,keymap,grid}.rs`, `src/model.rs` (removed dead metadata; preserved legacy aliases) | `rg -n 'CommandCategory\|takes_count\|inscribed_crop_for_angle' src/ tests/` empty + `ui::keymap::tests::legacy_edit_keymap_config_and_edit_command_aliases_remain_functional` | verified |
 | INV-7   | `src/ui/theme.rs` + `src/ui/mod.rs` (`pub use input::translate_egui_events`) | `ui::theme::tests::theme_preserves_exact_prior_palette_and_distinct_mark_shades` + `ui::input::tests::*` | verified |
-| INV-8   |                               |                          | pending |
+| INV-8   | `src/lib.rs` (`#[cfg(test)] pub(crate) mod test_fixtures`), `README.md` | `cargo build` (non-test build) + `just verify` + `README.md` synced to `default_crop_bindings()`/`Config` defaults | verified |
 | EDGE-1  | `src/shoot/mod.rs` (`pending_change_count` stale filter) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
 | EDGE-2  | `src/shoot/mod.rs` (`pending_change_count` preset/filename filter) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
 | EDGE-3  | `src/shoot/mod.rs` (`pending_change_count` unsafe existing `rec.filename` guard) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
@@ -259,4 +259,4 @@ None.
 | EDGE-9  | `src/export.rs` (`scaled_dimensions_for_long_edge` zero/positive guards) | `export::tests::render_for_preset_bounds_extreme_dimensions_and_preserves_40_to_1_framing` | verified |
 | EDGE-10 | `src/model.rs` (`rotated_aspect` `.max(1)` denominator clamp) | `model::tests::aspect_next_cycles_all_presets_and_rotated_aspect_guards_zero_dims` | verified |
 | EDGE-11 | `src/ui/viewport.rs` (`apply_viewport_pan_delta` guards & `[-0.5, 0.5]` clamp) | `ui::viewport::tests::apply_viewport_pan_delta_guards_zero_rect_zero_delta_and_clamps_rotated_crop` | verified |
-| EDGE-12 |                               |                          | pending |
+| EDGE-12 | `src/config.rs` (`alias = "edit_keymap"`), `src/ui/command.rs` (`"edit"` aliases) | `ui::keymap::tests::legacy_edit_keymap_config_and_edit_command_aliases_remain_functional` | verified |

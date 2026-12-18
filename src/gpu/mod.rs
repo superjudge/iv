@@ -29,7 +29,7 @@ pub struct PhotoUniforms {
     pub vp_offset: [f32; 2],
     /// Exposure compensation in EV stops applied in linear sRGB light.
     pub exposure_ev: f32,
-    /// Non-zero in Edit mode to show the full rotated photo dimmed outside `crop_rect`.
+    /// Non-zero in Crop mode to show the full rotated photo dimmed outside `crop_rect`.
     pub show_crop_context: u32,
     /// Active crop bounds `[center_u, center_v, half_w, half_h]` in frame UV space.
     pub crop_rect: [f32; 4],

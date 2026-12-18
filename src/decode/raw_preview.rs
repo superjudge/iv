@@ -647,20 +647,14 @@ fn find_valid_jpeg_end(data: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::decode::decode_jpeg_bytes_srgb;
+    use crate::test_fixtures::encode_solid_rgb_jpeg;
     use img_parts::ImageEXIF;
     use img_parts::jpeg::Jpeg;
     use jpeg_encoder::{ColorType, Encoder};
     use tempfile::TempDir;
 
     fn encode_test_jpeg(w: u16, h: u16, rgb_fill: [u8; 3], quality: u8) -> Vec<u8> {
-        let mut pixels = Vec::with_capacity(usize::from(w) * usize::from(h) * 3);
-        for _ in 0..(usize::from(w) * usize::from(h)) {
-            pixels.extend_from_slice(&rgb_fill);
-        }
-        let mut out = Vec::new();
-        let encoder = Encoder::new(&mut out, quality);
-        encoder.encode(&pixels, w, h, ColorType::Rgb).unwrap();
-        out
+        encode_solid_rgb_jpeg(w, h, rgb_fill, quality)
     }
 
     fn build_tiff_ifd_le(entries: &[(u16, u16, u32, u32)], next_ifd_offset: u32) -> Vec<u8> {

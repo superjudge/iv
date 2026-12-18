@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use egui::{Align, Align2, Color32, CornerRadius, Rect, Sense, Stroke, TextureHandle, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, TextureHandle, pos2, vec2};
 
 use super::theme::{
     AMBER_ACCENT, CANVAS_BG, ERROR_RED, FOCUS_BLUE, SLATE_MUTED, TEXT_LIGHT_200, TEXT_PLACEHOLDER,
@@ -316,7 +316,6 @@ pub fn show_grid_view(
             });
     });
 
-    let _ = Align::Center;
     out
 }
 

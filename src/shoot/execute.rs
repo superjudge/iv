@@ -587,21 +587,13 @@ mod tests {
         load_manifest, save_manifest_atomic,
     };
     use crate::shoot::open_shoot;
-    use jpeg_encoder::{ColorType, Encoder};
+    use crate::test_fixtures::{sample_presets as test_presets, write_solid_jpeg};
     use std::collections::BTreeMap;
     use std::path::Path;
     use tempfile::TempDir;
 
     fn write_test_jpeg(path: &Path, fill: u8) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        let mut out = Vec::new();
-        let encoder = Encoder::new(&mut out, 88);
-        encoder
-            .encode(&[fill; 16 * 12 * 3], 16, 12, ColorType::Rgb)
-            .unwrap();
-        std::fs::write(path, out).unwrap();
+        write_solid_jpeg(path, 16, 12, [fill, fill, fill]);
     }
 
     fn write_dummy_raw(path: &Path) {
@@ -609,35 +601,6 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, b"DUMMY_RAW_BYTES").unwrap();
-    }
-
-    fn test_presets() -> Vec<ExportPreset> {
-        vec![
-            ExportPreset {
-                name: "social".to_string(),
-                format: ExportFormat::Jpeg,
-                max_long_edge: 2048,
-                quality: 88,
-                keep_exif: true,
-                strip_gps: true,
-                enabled: true,
-                canvas_aspect: None,
-                background: None,
-                border_pct: 0,
-            },
-            ExportPreset {
-                name: "web".to_string(),
-                format: ExportFormat::Webp,
-                max_long_edge: 2560,
-                quality: 85,
-                keep_exif: true,
-                strip_gps: true,
-                enabled: false,
-                canvas_aspect: None,
-                background: None,
-                border_pct: 0,
-            },
-        ]
     }
 
     #[test]

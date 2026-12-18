@@ -779,20 +779,9 @@ fn downscale_thumbnail(src: &DecodedImage, max_edge: u32) -> DecodedImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jpeg_encoder::{ColorType, Encoder};
+    use crate::test_fixtures::write_solid_jpeg;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
-
-    fn write_solid_jpeg(path: &Path, w: u16, h: u16, rgb: [u8; 3]) {
-        let mut pixels = Vec::with_capacity(usize::from(w) * usize::from(h) * 3);
-        for _ in 0..(usize::from(w) * usize::from(h)) {
-            pixels.extend_from_slice(&rgb);
-        }
-        let mut out = Vec::new();
-        let encoder = Encoder::new(&mut out, 90);
-        encoder.encode(&pixels, w, h, ColorType::Rgb).unwrap();
-        std::fs::write(path, out).unwrap();
-    }
 
     #[test]
     fn prefetches_active_and_neighbor_window_and_generates_thumbnails() {

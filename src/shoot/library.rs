@@ -250,19 +250,11 @@ mod tests {
     use super::*;
     use crate::model::Mark;
     use crate::shoot::open_shoot;
-    use jpeg_encoder::{ColorType, Encoder};
+    use crate::test_fixtures::write_solid_jpeg;
     use tempfile::TempDir;
 
     fn write_tiny_jpeg(path: &Path) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        let mut bytes = Vec::new();
-        let encoder = Encoder::new(&mut bytes, 85);
-        encoder
-            .encode(&[128u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-            .unwrap();
-        std::fs::write(path, bytes).unwrap();
+        write_solid_jpeg(path, 8, 8, [128, 128, 128]);
     }
 
     #[test]

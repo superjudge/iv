@@ -750,11 +750,11 @@ mod tests {
     use crate::config::ExportFormat;
     use crate::decode::{decode_photo_file, read_exif_header};
     use crate::model::{CropRect, ExifSummary, apply_exposure_srgb};
+    use crate::test_fixtures::{encode_luma_jpeg, encode_rgb_jpeg_with_exif};
     use chrono::NaiveDate;
     use exif::{Field, In, Rational, Reader, Tag, Value};
     use img_parts::ImageEXIF;
     use img_parts::jpeg::Jpeg;
-    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
     use tempfile::TempDir;
 
     fn make_rgb_jpeg_with_exif(
@@ -763,35 +763,14 @@ mod tests {
         rgb: &[u8],
         exif_fields: Vec<Field>,
     ) -> Vec<u8> {
-        let mut jpeg_bytes = Vec::new();
-        let mut encoder = Encoder::new(&mut jpeg_bytes, 95);
-        encoder.set_sampling_factor(SamplingFactor::F_1_1);
-        encoder.encode(rgb, width, height, ColorType::Rgb).unwrap();
-
-        let mut writer = exif::experimental::Writer::new();
-        for f in &exif_fields {
-            writer.push_field(f);
-        }
-        let mut exif_cur = std::io::Cursor::new(Vec::new());
-        writer.write(&mut exif_cur, true).unwrap();
-
-        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-        jpeg.set_exif(Some(exif_cur.into_inner().into()));
-        let mut out = Vec::new();
-        jpeg.encoder().write_to(&mut out).unwrap();
-        out
+        encode_rgb_jpeg_with_exif(width, height, rgb, &exif_fields)
     }
 
     fn make_luma_jpeg(width: u16, height: u16) -> Vec<u8> {
         let luma: Vec<u8> = (0..usize::from(width) * usize::from(height))
             .map(|i| ((i * 5) % 256) as u8)
             .collect();
-        let mut out = Vec::new();
-        let encoder = Encoder::new(&mut out, 90);
-        encoder
-            .encode(&luma, width, height, ColorType::Luma)
-            .unwrap();
-        out
+        encode_luma_jpeg(width, height, &luma, 90)
     }
 
     #[test]

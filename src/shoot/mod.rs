@@ -808,42 +808,28 @@ impl Shoot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ExportFormat;
     use crate::shoot::manifest::{
         MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, save_manifest_atomic,
     };
+    use crate::test_fixtures::{encode_rgb_jpeg_with_exif, encode_solid_rgb_jpeg, sample_presets};
     use chrono::NaiveDate;
     use exif::{Field, In, Tag, Value};
-    use img_parts::ImageEXIF;
-    use img_parts::jpeg::Jpeg;
-    use jpeg_encoder::{ColorType, Encoder};
     use tempfile::TempDir;
 
     fn make_jpeg_bytes(datetime_original: Option<&str>) -> Vec<u8> {
-        let mut jpeg_bytes = Vec::new();
-        let encoder = Encoder::new(&mut jpeg_bytes, 85);
-        encoder
-            .encode(&[128u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-            .unwrap();
-
         if let Some(dt) = datetime_original {
-            let mut writer = exif::experimental::Writer::new();
-            let field = Field {
-                tag: Tag::DateTimeOriginal,
-                ifd_num: In::PRIMARY,
-                value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
-            };
-            writer.push_field(&field);
-            let mut exif_cur = std::io::Cursor::new(Vec::new());
-            writer.write(&mut exif_cur, true).unwrap();
-
-            let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-            jpeg.set_exif(Some(exif_cur.into_inner().into()));
-            let mut out = Vec::new();
-            jpeg.encoder().write_to(&mut out).unwrap();
-            out
+            encode_rgb_jpeg_with_exif(
+                8,
+                8,
+                &[128u8; 8 * 8 * 3],
+                &[Field {
+                    tag: Tag::DateTimeOriginal,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
+                }],
+            )
         } else {
-            jpeg_bytes
+            encode_solid_rgb_jpeg(8, 8, [128, 128, 128], 85)
         }
     }
 
@@ -859,35 +845,6 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, b"DUMMY_RAW").unwrap();
-    }
-
-    fn sample_presets() -> Vec<ExportPreset> {
-        vec![
-            ExportPreset {
-                name: "social".to_string(),
-                format: ExportFormat::Jpeg,
-                max_long_edge: 2048,
-                quality: 88,
-                keep_exif: true,
-                strip_gps: true,
-                enabled: true,
-                canvas_aspect: None,
-                background: None,
-                border_pct: 0,
-            },
-            ExportPreset {
-                name: "web".to_string(),
-                format: ExportFormat::Webp,
-                max_long_edge: 2560,
-                quality: 90,
-                keep_exif: true,
-                strip_gps: true,
-                enabled: false,
-                canvas_aspect: None,
-                background: None,
-                border_pct: 0,
-            },
-        ]
     }
 
     #[test]
@@ -1388,12 +1345,6 @@ mod tests {
     #[test]
     fn exif_summary_persists_across_save_and_reopen() {
         let dir = TempDir::new().unwrap();
-        let mut jpeg_bytes = Vec::new();
-        let encoder = Encoder::new(&mut jpeg_bytes, 85);
-        encoder
-            .encode(&[128u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-            .unwrap();
-
         let fields = vec![
             Field {
                 tag: Tag::Make,
@@ -1431,16 +1382,7 @@ mod tests {
                 value: Value::Ascii(vec![b"2026:12:13 10:00:00".to_vec()]),
             },
         ];
-        let mut writer = exif::experimental::Writer::new();
-        for f in &fields {
-            writer.push_field(f);
-        }
-        let mut exif_cur = std::io::Cursor::new(Vec::new());
-        writer.write(&mut exif_cur, true).unwrap();
-        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-        jpeg.set_exif(Some(exif_cur.into_inner().into()));
-        let mut out = Vec::new();
-        jpeg.encoder().write_to(&mut out).unwrap();
+        let out = encode_rgb_jpeg_with_exif(8, 8, &[128u8; 8 * 8 * 3], &fields);
         std::fs::write(dir.path().join("IMG_EXIF.JPG"), out).unwrap();
 
         let mut shoot = open_shoot(dir.path()).unwrap();
