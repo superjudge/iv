@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use egui::{Color32, CursorIcon, PointerButton, Pos2, Rect, Stroke, Vec2, pos2};
 
+use super::theme::{CANVAS_BG, ERROR_RED, FOCUS_BLUE, TEXT_PLACEHOLDER};
 use crate::decode::DecodedImage;
 use crate::gpu::{PhotoUniforms, PhotoViewportCallback};
 use crate::model::{
@@ -370,11 +371,7 @@ fn draw_crop_overlay(
 
     for (kind, pos) in handle_positions(crop_rect) {
         let is_hot = active_handle == Some(kind) || hovered_handle == Some(kind);
-        let fill = if is_hot {
-            Color32::from_rgb(56, 189, 248)
-        } else {
-            Color32::WHITE
-        };
+        let fill = if is_hot { FOCUS_BLUE } else { Color32::WHITE };
         let radius = if is_hot {
             HANDLE_DRAW_RADIUS_PT + 1.5
         } else {
@@ -385,59 +382,60 @@ fn draw_crop_overlay(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_viewport_pan_delta(
     state: &mut ViewportState,
-    tf: &NormalizedTransform,
-    exposure_ev: f32,
-    vp_px: [f32; 2],
-    src_size: [f32; 2],
-    z_100: f32,
+    vp_scale: [f32; 2],
     rect: Rect,
     delta: Vec2,
 ) {
     if delta == Vec2::ZERO || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let preview_u =
-        PhotoUniforms::from_transform(tf, exposure_ev, vp_px, src_size, z_100, state.pan, false);
-    state.pan[0] =
-        (state.pan[0] + (delta.x / rect.width()) * preview_u.vp_scale[0]).clamp(-0.5, 0.5);
-    state.pan[1] =
-        (state.pan[1] + (delta.y / rect.height()) * preview_u.vp_scale[1]).clamp(-0.5, 0.5);
+    state.pan[0] = (state.pan[0] + (delta.x / rect.width()) * vp_scale[0]).clamp(-0.5, 0.5);
+    state.pan[1] = (state.pan[1] + (delta.y / rect.height()) * vp_scale[1]).clamp(-0.5, 0.5);
 }
 
-/// Renders the GPU-accelerated single-photo viewport with zoom/pan and Edit-mode crop handles.
+/// Borrowed inputs for rendering [`show_photo_viewport`].
+pub struct PhotoViewportInput<'a> {
+    pub photo_key: &'a str,
+    pub generation: u64,
+    pub image: Option<Arc<DecodedImage>>,
+    pub crop_mode: bool,
+    pub straighten_dragging: bool,
+    pub is_decoding: bool,
+    pub decode_error: Option<&'a str>,
+}
+
+/// Renders the GPU-accelerated single-photo viewport with zoom/pan and Crop-mode handles.
 ///
 /// Returns `true` if the user interactively modified `edit.crop`.
-#[allow(clippy::too_many_arguments)]
 pub fn show_photo_viewport(
     ui: &mut egui::Ui,
     state: &mut ViewportState,
-    photo_key: &str,
-    generation: u64,
-    image: Option<Arc<DecodedImage>>,
+    input: PhotoViewportInput<'_>,
     edit: &mut EditParams,
-    edit_mode: bool,
-    straighten_dragging: bool,
-    is_decoding: bool,
-    decode_error: Option<&str>,
 ) -> bool {
+    let PhotoViewportInput {
+        photo_key,
+        generation,
+        image,
+        crop_mode,
+        straighten_dragging,
+        is_decoding,
+        decode_error,
+    } = input;
+
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-    ui.painter()
-        .rect_filled(rect, 0.0, Color32::from_rgb(16, 18, 22));
+    ui.painter().rect_filled(rect, 0.0, CANVAS_BG);
 
     let Some(img) = image else {
         let (label, color) = if let Some(err) = decode_error {
-            (
-                format!("Preview unavailable\n{err}"),
-                Color32::from_rgb(248, 113, 113),
-            )
+            (format!("Preview unavailable\n{err}"), ERROR_RED)
         } else if is_decoding {
-            ("Decoding…".to_string(), Color32::from_gray(150))
+            ("Decoding…".to_string(), TEXT_PLACEHOLDER)
         } else {
-            ("No preview available".to_string(), Color32::from_gray(150))
+            ("No preview available".to_string(), TEXT_PLACEHOLDER)
         };
         ui.painter().text(
             rect.center(),
@@ -459,7 +457,7 @@ pub fn show_photo_viewport(
     let (out_w, out_h) = tf.output_size(img.width, img.height);
     let mut edit_changed = false;
 
-    if edit_mode {
+    if crop_mode {
         state.hold_zoom = false;
         state.zoom_toggle = false;
         state.pan = [0.0, 0.0];
@@ -556,6 +554,16 @@ pub fn show_photo_viewport(
     } else {
         state.active_crop_drag = None;
         let z_100 = zoom_100_scale(out_w, out_h, vp_px);
+        let preview_vp_scale = PhotoUniforms::from_transform(
+            &tf,
+            edit.exposure_ev,
+            vp_px,
+            [img.width as f32, img.height as f32],
+            z_100,
+            [0.0, 0.0],
+            false,
+        )
+        .vp_scale;
         let primary_down = ui.input(|i| i.pointer.primary_down());
 
         if !state.zoom_toggle {
@@ -572,16 +580,7 @@ pub fn show_photo_viewport(
                     }
                     state.hold_zoom = true;
                 } else {
-                    apply_viewport_pan_delta(
-                        state,
-                        &tf,
-                        edit.exposure_ev,
-                        vp_px,
-                        [img.width as f32, img.height as f32],
-                        z_100,
-                        rect,
-                        response.drag_delta(),
-                    );
+                    apply_viewport_pan_delta(state, preview_vp_scale, rect, response.drag_delta());
                 }
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             } else if state.hold_zoom {
@@ -591,16 +590,7 @@ pub fn show_photo_viewport(
         } else {
             state.hold_zoom = false;
             if response.dragged_by(PointerButton::Primary) {
-                apply_viewport_pan_delta(
-                    state,
-                    &tf,
-                    edit.exposure_ev,
-                    vp_px,
-                    [img.width as f32, img.height as f32],
-                    z_100,
-                    rect,
-                    response.drag_delta(),
-                );
+                apply_viewport_pan_delta(state, preview_vp_scale, rect, response.drag_delta());
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             } else if response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -609,16 +599,7 @@ pub fn show_photo_viewport(
 
         if state.is_zoomed() && response.hovered() {
             let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
-            apply_viewport_pan_delta(
-                state,
-                &tf,
-                edit.exposure_ev,
-                vp_px,
-                [img.width as f32, img.height as f32],
-                z_100,
-                rect,
-                scroll_delta,
-            );
+            apply_viewport_pan_delta(state, preview_vp_scale, rect, scroll_delta);
         }
 
         let active_zoom = if state.is_zoomed() { z_100 } else { 1.0 };
@@ -795,14 +776,16 @@ mod tests {
                     let _ = show_photo_viewport(
                         ui,
                         &mut vp_state,
-                        "photo",
-                        1,
-                        Some(Arc::clone(&img)),
+                        PhotoViewportInput {
+                            photo_key: "photo",
+                            generation: 1,
+                            image: Some(Arc::clone(&img)),
+                            crop_mode: true,
+                            straighten_dragging: false,
+                            is_decoding: false,
+                            decode_error: None,
+                        },
                         &mut edit,
-                        true,
-                        false,
-                        false,
-                        None,
                     );
                 });
             });
@@ -823,14 +806,16 @@ mod tests {
                     let _ = show_photo_viewport(
                         ui,
                         &mut vp_state,
-                        "photo",
-                        1,
-                        Some(Arc::clone(&img)),
+                        PhotoViewportInput {
+                            photo_key: "photo",
+                            generation: 1,
+                            image: Some(Arc::clone(&img)),
+                            crop_mode: true,
+                            straighten_dragging: false,
+                            is_decoding: false,
+                            decode_error: None,
+                        },
                         &mut edit,
-                        true,
-                        false,
-                        false,
-                        None,
                     );
                 });
             });
@@ -859,14 +844,16 @@ mod tests {
                         let _ = show_photo_viewport(
                             ui,
                             state,
-                            "photo",
-                            1,
-                            Some(Arc::clone(&img)),
+                            PhotoViewportInput {
+                                photo_key: "photo",
+                                generation: 1,
+                                image: Some(Arc::clone(&img)),
+                                crop_mode: false,
+                                straighten_dragging: false,
+                                is_decoding: false,
+                                decode_error: None,
+                            },
                             &mut edit,
-                            false,
-                            false,
-                            false,
-                            None,
                         );
                     });
                 },
@@ -890,5 +877,46 @@ mod tests {
             "expected negative pan.y, got {:?}",
             vp_state.pan
         );
+    }
+
+    #[test]
+    fn apply_viewport_pan_delta_guards_zero_rect_zero_delta_and_clamps_rotated_crop() {
+        // CR-0002 EDGE-11
+        let mut st = ViewportState {
+            pan: [0.25, -0.25],
+            ..Default::default()
+        };
+        let empty_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(0.0, 100.0));
+        apply_viewport_pan_delta(&mut st, [1.0, 1.0], empty_rect, vec2(50.0, 50.0));
+        assert_eq!(st.pan, [0.25, -0.25]);
+
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        apply_viewport_pan_delta(&mut st, [1.0, 1.0], rect, Vec2::ZERO);
+        assert_eq!(st.pan, [0.25, -0.25]);
+
+        let edit = EditParams {
+            rotate_90: 1,
+            straighten_deg: 5.0,
+            crop: CropRect {
+                cx: 0.5,
+                cy: 0.5,
+                w: 0.6,
+                h: 0.6,
+            },
+            ..Default::default()
+        };
+        let tf = NormalizedTransform::from_edit(3000, 2000, &edit);
+        let vp_scale = PhotoUniforms::from_transform(
+            &tf,
+            0.0,
+            [800.0, 600.0],
+            [3000.0, 2000.0],
+            2.0,
+            [0.0, 0.0],
+            false,
+        )
+        .vp_scale;
+        apply_viewport_pan_delta(&mut st, vp_scale, rect, vec2(10_000.0, -10_000.0));
+        assert_eq!(st.pan, [0.5, -0.5]);
     }
 }

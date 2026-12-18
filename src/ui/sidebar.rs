@@ -2,6 +2,10 @@ use std::path::{Path, PathBuf};
 
 use egui::{Color32, Panel, RichText, ScrollArea, Sense, Stroke, vec2};
 
+use super::theme::{
+    AMBER_DEEP, COMMAND_GREEN, FOCUS_BLUE, PILL_ACTIVE_BG, SKY_ACCENT, SLATE_MUTED, TEXT_LIGHT_205,
+    TEXT_MUTED_115, TEXT_MUTED_130, TEXT_MUTED_135,
+};
 use crate::shoot::ShootCounts;
 use crate::shoot::library::{DriveStatus, LibraryDriveState};
 
@@ -65,18 +69,28 @@ pub fn format_shoot_counts_label(counts: &ShootCounts) -> String {
     format!("{} / {}", counts.unhandled, counts.kept)
 }
 
+/// Borrowed view state passed to [`show_library_sidebar`].
+pub struct LibrarySidebarInput<'a> {
+    pub drives: &'a [LibraryDriveState],
+    pub active_shoot_root: Option<&'a Path>,
+    pub selected_shoot_path: Option<&'a Path>,
+    pub sidebar_focused: bool,
+    pub scroll_to_selected: bool,
+    pub config_path: &'a Path,
+    pub library_scanning: bool,
+}
+
 /// Renders the collapsible library sidebar listing configured drives and shoot summaries.
-#[allow(clippy::too_many_arguments)]
-pub fn show_library_sidebar(
-    ui: &mut egui::Ui,
-    drives: &[LibraryDriveState],
-    active_shoot_root: Option<&Path>,
-    selected_shoot_path: Option<&Path>,
-    sidebar_focused: bool,
-    scroll_to_selected: bool,
-    config_path: &Path,
-    library_scanning: bool,
-) -> SidebarAction {
+pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) -> SidebarAction {
+    let LibrarySidebarInput {
+        drives,
+        active_shoot_root,
+        selected_shoot_path,
+        sidebar_focused,
+        scroll_to_selected,
+        config_path,
+        library_scanning,
+    } = *input;
     let mut action = SidebarAction::None;
 
     Panel::left("library_sidebar")
@@ -89,9 +103,9 @@ pub fn show_library_sidebar(
                 ui,
                 |ui| {
                     let header_color = if sidebar_focused {
-                        Color32::from_rgb(56, 189, 248)
+                        FOCUS_BLUE
                     } else {
-                        Color32::from_rgb(148, 163, 184)
+                        SLATE_MUTED
                     };
                     ui.label(
                         RichText::new("LIBRARY")
@@ -104,7 +118,7 @@ pub fn show_library_sidebar(
                             RichText::new("[j/k · Enter]")
                                 .monospace()
                                 .size(10.0)
-                                .color(Color32::from_rgb(125, 211, 252)),
+                                .color(SKY_ACCENT),
                         );
                     }
                     if library_scanning {
@@ -140,19 +154,19 @@ pub fn show_library_sidebar(
                 ui.label(
                     RichText::new("Add drives or year folders to:")
                         .size(11.5)
-                        .color(Color32::from_gray(135)),
+                        .color(TEXT_MUTED_135),
                 );
                 ui.label(
                     RichText::new(config_path.display().to_string())
                         .monospace()
                         .size(11.0)
-                        .color(Color32::from_rgb(125, 211, 252)),
+                        .color(SKY_ACCENT),
                 );
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("Or open directly with :open <path>")
                         .size(11.5)
-                        .color(Color32::from_gray(135)),
+                        .color(TEXT_MUTED_135),
                 );
                 return;
             }
@@ -170,15 +184,11 @@ pub fn show_library_sidebar(
                         RichText::new("DIRECT SHOOT")
                             .size(10.5)
                             .strong()
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .color(SLATE_MUTED),
                     );
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(label)
-                                .monospace()
-                                .color(Color32::from_rgb(125, 211, 252)),
-                        )
-                        .truncate(),
+                        egui::Label::new(RichText::new(label).monospace().color(SKY_ACCENT))
+                            .truncate(),
                     )
                     .on_hover_text(active.display().to_string());
                     ui.separator();
@@ -213,13 +223,13 @@ pub fn show_library_sidebar(
                                         RichText::new("[offline]")
                                             .monospace()
                                             .size(11.0)
-                                            .color(Color32::from_rgb(217, 119, 6)),
+                                            .color(AMBER_DEEP),
                                     );
                                 } else {
                                     ui.label(
                                         RichText::new(format!("({})", drive.shoots.len()))
                                             .size(11.0)
-                                            .color(Color32::from_gray(130)),
+                                            .color(TEXT_MUTED_130),
                                     );
                                 }
                             },
@@ -234,7 +244,7 @@ pub fn show_library_sidebar(
                             ui.label(
                                 RichText::new(empty_msg)
                                     .size(11.5)
-                                    .color(Color32::from_gray(115)),
+                                    .color(TEXT_MUTED_115),
                             );
                             continue;
                         }
@@ -265,11 +275,7 @@ pub fn show_library_sidebar(
                             }
 
                             if is_active {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    4.0,
-                                    Color32::from_rgb(30, 58, 95),
-                                );
+                                ui.painter().rect_filled(rect, 4.0, PILL_ACTIVE_BG);
                             } else if is_selected {
                                 ui.painter().rect_filled(
                                     rect,
@@ -287,7 +293,7 @@ pub fn show_library_sidebar(
                                 ui.painter().rect_stroke(
                                     rect,
                                     4.0,
-                                    Stroke::new(1.5, Color32::from_rgb(56, 189, 248)),
+                                    Stroke::new(1.5, FOCUS_BLUE),
                                     egui::StrokeKind::Inside,
                                 );
                             }
@@ -297,15 +303,15 @@ pub fn show_library_sidebar(
                             } else if is_active {
                                 Color32::WHITE
                             } else {
-                                Color32::from_gray(205)
+                                TEXT_LIGHT_205
                             };
 
                             let count_color = if is_offline {
                                 Color32::from_gray(95)
                             } else if shoot.counts.unhandled > 0 {
-                                Color32::from_rgb(125, 211, 252)
+                                SKY_ACCENT
                             } else {
-                                Color32::from_rgb(134, 239, 172)
+                                COMMAND_GREEN
                             };
 
                             let count_font = egui::FontId::monospace(11.0);
@@ -427,13 +433,15 @@ mod tests {
                     .x;
                 let _ = show_library_sidebar(
                     ui,
-                    &drives,
-                    None,
-                    None,
-                    false,
-                    false,
-                    Path::new("config.toml"),
-                    false,
+                    &LibrarySidebarInput {
+                        drives: &drives,
+                        active_shoot_root: None,
+                        selected_shoot_path: None,
+                        sidebar_focused: false,
+                        scroll_to_selected: false,
+                        config_path: Path::new("config.toml"),
+                        library_scanning: false,
+                    },
                 );
             },
         );

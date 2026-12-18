@@ -3,9 +3,13 @@ use std::path::PathBuf;
 
 use egui::{Align, Align2, Color32, CornerRadius, Rect, Sense, Stroke, TextureHandle, pos2, vec2};
 
+use super::theme::{
+    AMBER_ACCENT, CANVAS_BG, ERROR_RED, FOCUS_BLUE, SLATE_MUTED, TEXT_LIGHT_200, TEXT_PLACEHOLDER,
+    mark_dot_color,
+};
 use crate::decode::DecodedImage;
 use crate::decode::cache::DecodeCache;
-use crate::model::{Mark, rotated_dims};
+use crate::model::rotated_dims;
 use crate::shoot::PhotoItem;
 
 const TARGET_CELL_WIDTH: f32 = 220.0;
@@ -77,15 +81,6 @@ pub fn decoded_to_color_image(img: &DecodedImage, rotate_90: u8) -> egui::ColorI
     egui::ColorImage::from_rgba_unmultiplied([ow, oh], &rotated)
 }
 
-fn mark_dot_color(mark: Mark) -> Option<Color32> {
-    match mark {
-        Mark::Keep => Some(Color32::from_rgb(34, 197, 94)),
-        Mark::Reject => Some(Color32::from_rgb(249, 115, 22)),
-        Mark::Trash => Some(Color32::from_rgb(220, 38, 38)),
-        Mark::Unmarked => None,
-    }
-}
-
 /// Renders the responsive thumbnail grid for `filtered_indices` inside `photos`.
 pub fn show_grid_view(
     ui: &mut egui::Ui,
@@ -97,8 +92,7 @@ pub fn show_grid_view(
     scroll_to_active: bool,
 ) -> GridRenderOutput {
     let available = ui.available_rect_before_wrap();
-    ui.painter()
-        .rect_filled(available, 0.0, Color32::from_rgb(16, 18, 22));
+    ui.painter().rect_filled(available, 0.0, CANVAS_BG);
 
     let pad = 14.0;
     let inner_w = (available.width() - pad * 2.0).max(120.0);
@@ -118,7 +112,7 @@ pub fn show_grid_view(
             Align2::CENTER_CENTER,
             "No photos match the current filter",
             egui::FontId::proportional(15.0),
-            Color32::from_gray(150),
+            TEXT_PLACEHOLDER,
         );
         return out;
     }
@@ -177,7 +171,7 @@ pub fn show_grid_view(
                                 Color32::from_rgb(22, 25, 31)
                             };
                             let border = if is_active {
-                                Stroke::new(2.5, Color32::from_rgb(56, 189, 248))
+                                Stroke::new(2.5, FOCUS_BLUE)
                             } else if let Some(dot) = mark_dot_color(photo.mark) {
                                 Stroke::new(1.5, dot.linear_multiply(0.7))
                             } else {
@@ -247,11 +241,7 @@ pub fn show_grid_view(
                                         Color32::from_rgb(30, 34, 42),
                                     );
                                     let (label, font_size, color) = if thumb_failed {
-                                        (
-                                            "Preview unavailable",
-                                            12.0,
-                                            Color32::from_rgb(248, 113, 113),
-                                        )
+                                        ("Preview unavailable", 12.0, ERROR_RED)
                                     } else {
                                         ("…", 14.0, Color32::from_gray(120))
                                     };
@@ -287,7 +277,7 @@ pub fn show_grid_view(
                                 if is_active {
                                     Color32::WHITE
                                 } else {
-                                    Color32::from_gray(200)
+                                    TEXT_LIGHT_200
                                 },
                             );
 
@@ -298,7 +288,7 @@ pub fn show_grid_view(
                                     Align2::RIGHT_CENTER,
                                     "*",
                                     egui::FontId::monospace(11.5),
-                                    Color32::from_rgb(251, 191, 36),
+                                    AMBER_ACCENT,
                                 );
                                 right_x -= 11.0;
                                 let summary = photo.edit.format_summary();
@@ -317,7 +307,7 @@ pub fn show_grid_view(
                                     Align2::RIGHT_CENTER,
                                     raw_badge,
                                     egui::FontId::monospace(10.5),
-                                    Color32::from_rgb(148, 163, 184),
+                                    SLATE_MUTED,
                                 );
                             }
                         }
