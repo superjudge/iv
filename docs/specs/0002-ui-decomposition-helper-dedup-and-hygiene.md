@@ -1,6 +1,6 @@
 # 0002 — UI Decomposition, Helper Deduplication, and Post-v0.3.0 Hygiene
 
-Status: approved <!-- draft | approved | implemented | superseded by NNNN -->
+Status: implemented <!-- draft | approved | implemented | superseded by NNNN -->
 Date: 2026-12-18
 Author: Johan Liseborn
 
