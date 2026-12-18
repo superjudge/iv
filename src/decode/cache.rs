@@ -4,10 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use fast_image_resize::images::{Image, ImageRef};
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-
-use crate::decode::{DecodedImage, decode_photo_file};
+use crate::decode::{
+    DecodedImage, checked_rgba_len, decode_photo_file, fit_dimensions_to_max, resize_rgba_bilinear,
+};
 
 const FULL_CACHE_CAPACITY: usize = 10;
 const FULL_CACHE_MAX_BYTES: usize = 768 * 1024 * 1024;
@@ -748,66 +747,41 @@ fn process_thumb_job(shared: &DecodeShared, job: ThumbJob, job_epoch: u64) {
 }
 
 fn downscale_thumbnail(src: &DecodedImage, max_edge: u32) -> DecodedImage {
-    let expected_len = src.width as usize * src.height as usize * 4;
-    if max_edge == 0 || src.width == 0 || src.height == 0 || src.rgba.len() < expected_len {
+    let Some(expected_len) = checked_rgba_len(src.width, src.height) else {
         return src.clone();
-    }
-
-    let long_edge = src.width.max(src.height);
-    if long_edge <= max_edge {
-        return src.clone();
-    }
-
-    let (dst_w, dst_h) = if src.width >= src.height {
-        let h = ((f64::from(src.height) * f64::from(max_edge)) / f64::from(src.width))
-            .round()
-            .max(1.0) as u32;
-        (max_edge, h)
-    } else {
-        let w = ((f64::from(src.width) * f64::from(max_edge)) / f64::from(src.height))
-            .round()
-            .max(1.0) as u32;
-        (w, max_edge)
     };
+    if src.rgba.len() < expected_len {
+        return src.clone();
+    }
+    let Some((dst_w, dst_h)) = fit_dimensions_to_max(src.width, src.height, max_edge) else {
+        return src.clone();
+    };
+    if (dst_w, dst_h) == (src.width, src.height) {
+        return src.clone();
+    }
 
-    if let Ok(src_view) = ImageRef::new(
+    match resize_rgba_bilinear(
+        &src.rgba[..expected_len],
         src.width,
         src.height,
-        &src.rgba[..expected_len],
-        PixelType::U8x4,
+        dst_w,
+        dst_h,
     ) {
-        let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
-        let mut resizer = Resizer::new();
-        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
-        if resizer.resize(&src_view, &mut dst_view, &options).is_ok() {
-            return DecodedImage {
-                width: dst_w,
-                height: dst_h,
-                rgba: dst_view.into_vec(),
-            };
-        }
+        Ok(rgba) => DecodedImage {
+            width: dst_w,
+            height: dst_h,
+            rgba,
+        },
+        Err(_) => src.clone(),
     }
-
-    src.clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jpeg_encoder::{ColorType, Encoder};
+    use crate::test_fixtures::write_solid_jpeg;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
-
-    fn write_solid_jpeg(path: &Path, w: u16, h: u16, rgb: [u8; 3]) {
-        let mut pixels = Vec::with_capacity(usize::from(w) * usize::from(h) * 3);
-        for _ in 0..(usize::from(w) * usize::from(h)) {
-            pixels.extend_from_slice(&rgb);
-        }
-        let mut out = Vec::new();
-        let encoder = Encoder::new(&mut out, 90);
-        encoder.encode(&pixels, w, h, ColorType::Rgb).unwrap();
-        std::fs::write(path, out).unwrap();
-    }
 
     #[test]
     fn prefetches_active_and_neighbor_window_and_generates_thumbnails() {
@@ -1235,5 +1209,23 @@ mod tests {
         assert!(cache.get_thumbnail(&old_path).is_none());
         assert_eq!(repaints.load(Ordering::Relaxed), 0);
         assert!(!cache.has_pending_work());
+    }
+
+    #[test]
+    fn downscale_thumbnail_handles_overflow_and_short_buffer_without_panicking() {
+        // CR-0002 INV-3 / EDGE-8
+        let overflow_img = DecodedImage {
+            width: u32::MAX,
+            height: u32::MAX,
+            rgba: vec![1, 2, 3, 4],
+        };
+        assert_eq!(downscale_thumbnail(&overflow_img, 256), overflow_img);
+
+        let short_img = DecodedImage {
+            width: 32,
+            height: 32,
+            rgba: vec![9; 16],
+        };
+        assert_eq!(downscale_thumbnail(&short_img, 16), short_img);
     }
 }

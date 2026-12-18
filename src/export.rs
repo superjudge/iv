@@ -1,7 +1,4 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use exif::{Field, In, Rational, Tag, Value};
@@ -20,8 +17,6 @@ use crate::config::{
 };
 use crate::decode::{DecodedImage, ExifGps, ExifHeader, decode_photo_file, read_exif_header};
 use crate::model::{EditParams, NormalizedTransform, apply_tone_srgb};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned while rendering, encoding, or writing exported images.
 #[derive(Debug, Error)]
@@ -241,10 +236,7 @@ fn checked_rgba_len(w: u32, h: u32) -> Result<usize, ExportError> {
             "{w}x{h} outside 1..={MAX_EXPORT_DIMENSION}"
         )));
     }
-    usize::try_from(w)
-        .ok()
-        .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
-        .and_then(|px| px.checked_mul(4))
+    crate::decode::checked_rgba_len(w, h)
         .ok_or_else(|| ExportError::InvalidDimensions(format!("{w}x{h} RGBA size overflow")))
 }
 
@@ -315,21 +307,10 @@ fn resize_rgba_lanczos(
 }
 
 fn scaled_dimensions_for_long_edge(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
-    let long_edge = w.max(h);
-    if max_long_edge > 0 && long_edge > max_long_edge {
-        if w >= h {
-            let dst_h = ((f64::from(h) * f64::from(max_long_edge)) / f64::from(w))
-                .round()
-                .max(1.0) as u32;
-            (max_long_edge, dst_h)
-        } else {
-            let dst_w = ((f64::from(w) * f64::from(max_long_edge)) / f64::from(h))
-                .round()
-                .max(1.0) as u32;
-            (dst_w, max_long_edge)
-        }
-    } else {
+    if max_long_edge == 0 || w == 0 || h == 0 {
         (w, h)
+    } else {
+        crate::decode::fit_dimensions_to_max(w, h, max_long_edge).unwrap_or((w, h))
     }
 }
 
@@ -688,47 +669,6 @@ pub fn build_clean_standard_exif(
     Ok(cursor.into_inner())
 }
 
-fn write_bytes_atomic(out_dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(out_dir)?;
-    let target = out_dir.join(filename);
-    let pid = std::process::id();
-
-    for attempt in 0..32u32 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = out_dir.join(format!(".{filename}.{pid}.{seq}.{attempt}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                if let Err(err) = std::fs::rename(&tmp_path, &target) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary export path",
-    ))
-}
-
 /// Renders and atomically writes a preset export for `src_jpeg` into `out_dir`, returning filename.
 pub fn export_photo_atomic(
     src_jpeg: &Path,
@@ -800,7 +740,7 @@ pub fn export_photo_atomic(
     };
 
     let filename = export_filename(stem, preset.format);
-    write_bytes_atomic(out_dir, &filename, &encoded)?;
+    crate::fs_atomic::write_bytes_atomic(&out_dir.join(&filename), &encoded, true)?;
     Ok(filename)
 }
 
@@ -810,11 +750,11 @@ mod tests {
     use crate::config::ExportFormat;
     use crate::decode::{decode_photo_file, read_exif_header};
     use crate::model::{CropRect, ExifSummary, apply_exposure_srgb};
+    use crate::test_fixtures::{encode_luma_jpeg, encode_rgb_jpeg_with_exif};
     use chrono::NaiveDate;
     use exif::{Field, In, Rational, Reader, Tag, Value};
     use img_parts::ImageEXIF;
     use img_parts::jpeg::Jpeg;
-    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
     use tempfile::TempDir;
 
     fn make_rgb_jpeg_with_exif(
@@ -823,35 +763,14 @@ mod tests {
         rgb: &[u8],
         exif_fields: Vec<Field>,
     ) -> Vec<u8> {
-        let mut jpeg_bytes = Vec::new();
-        let mut encoder = Encoder::new(&mut jpeg_bytes, 95);
-        encoder.set_sampling_factor(SamplingFactor::F_1_1);
-        encoder.encode(rgb, width, height, ColorType::Rgb).unwrap();
-
-        let mut writer = exif::experimental::Writer::new();
-        for f in &exif_fields {
-            writer.push_field(f);
-        }
-        let mut exif_cur = std::io::Cursor::new(Vec::new());
-        writer.write(&mut exif_cur, true).unwrap();
-
-        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-        jpeg.set_exif(Some(exif_cur.into_inner().into()));
-        let mut out = Vec::new();
-        jpeg.encoder().write_to(&mut out).unwrap();
-        out
+        encode_rgb_jpeg_with_exif(width, height, rgb, &exif_fields)
     }
 
     fn make_luma_jpeg(width: u16, height: u16) -> Vec<u8> {
         let luma: Vec<u8> = (0..usize::from(width) * usize::from(height))
             .map(|i| ((i * 5) % 256) as u8)
             .collect();
-        let mut out = Vec::new();
-        let encoder = Encoder::new(&mut out, 90);
-        encoder
-            .encode(&luma, width, height, ColorType::Luma)
-            .unwrap();
-        out
+        encode_luma_jpeg(width, height, &luma, 90)
     }
 
     #[test]
@@ -1824,5 +1743,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!((rendered.width, rendered.height), (4420, 111));
+
+        // CR-0002 EDGE-9: zero max_long_edge or zero dims preserve input dimensions; positive delegates cleanly
+        assert_eq!(scaled_dimensions_for_long_edge(1200, 800, 0), (1200, 800));
+        assert_eq!(scaled_dimensions_for_long_edge(0, 800, 400), (0, 800));
+        assert_eq!(scaled_dimensions_for_long_edge(800, 0, 400), (800, 0));
+        assert_eq!(scaled_dimensions_for_long_edge(1200, 800, 600), (600, 400));
     }
 }

@@ -81,6 +81,19 @@ impl AspectPreset {
             AspectPreset::Ratio16x9 => Some(if portrait { 9.0 / 16.0 } else { 16.0 / 9.0 }),
         }
     }
+
+    /// Advances to the next preset in the standard UI/keymap cycle.
+    pub const fn next(self) -> Self {
+        match self {
+            AspectPreset::Free => AspectPreset::Original,
+            AspectPreset::Original => AspectPreset::Ratio4x5,
+            AspectPreset::Ratio4x5 => AspectPreset::Ratio1x1,
+            AspectPreset::Ratio1x1 => AspectPreset::Ratio4x3,
+            AspectPreset::Ratio4x3 => AspectPreset::Ratio3x2,
+            AspectPreset::Ratio3x2 => AspectPreset::Ratio16x9,
+            AspectPreset::Ratio16x9 => AspectPreset::Free,
+        }
+    }
 }
 
 /// Normalized crop rectangle `(cx, cy, w, h)` in upright post-90°-rotate image coordinates `[0, 1]`.
@@ -343,8 +356,15 @@ impl ExifSummary {
 
 const MIN_CROP_EXTENT: f32 = 1e-4;
 
-fn rotated_dims(w: u32, h: u32, rotate_90: u8) -> (u32, u32) {
+/// Returns upright dimensions `(w, h)` swapped when `rotate_90` is an odd quarter turn.
+pub const fn rotated_dims(w: u32, h: u32, rotate_90: u8) -> (u32, u32) {
     if rotate_90 % 2 == 1 { (h, w) } else { (w, h) }
+}
+
+/// Computes `width / height` after applying `rotate_90`, clamping zero denominators safely.
+pub fn rotated_aspect(upright_dims: (u32, u32), rotate_90: u8) -> f32 {
+    let (w, h) = rotated_dims(upright_dims.0, upright_dims.1, rotate_90);
+    (w.max(1) as f32) / (h.max(1) as f32)
 }
 
 /// Applies the inverse of `rotate_90` (0..4 clockwise 90° steps) to centered UV delta `(du, dv)`.
@@ -440,25 +460,6 @@ impl NormalizedTransform {
             self.origin[0] + self.col_u[0] * ou + self.col_v[0] * ov,
             self.origin[1] + self.col_u[1] * ou + self.col_v[1] * ov,
         ]
-    }
-}
-
-/// Computes the largest centered crop preserving `img_aspect` inscribed inside the tilted image.
-pub fn inscribed_crop_for_angle(img_aspect: f32, angle_deg: f32) -> CropRect {
-    let a = img_aspect.max(1e-6);
-    let theta = angle_deg.to_radians();
-    let c = theta.cos().abs();
-    let s = theta.sin().abs();
-
-    let scale_x = 1.0 / (c + (1.0 / a) * s);
-    let scale_y = 1.0 / (a * s + c);
-    let scale = scale_x.min(scale_y).clamp(MIN_CROP_EXTENT, 1.0);
-
-    CropRect {
-        cx: 0.5,
-        cy: 0.5,
-        w: scale,
-        h: scale,
     }
 }
 
@@ -626,50 +627,6 @@ pub fn apply_exif_orientation_dims(w: u32, h: u32, exif_orientation: u16) -> (u3
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn inscribed_crop_at_15_degrees_keeps_all_corners_inside_unit_square() {
-        let img_aspect = 3.0 / 2.0;
-        let crop = inscribed_crop_for_angle(img_aspect, 15.0);
-        let edit = EditParams {
-            straighten_deg: 15.0,
-            crop,
-            ..Default::default()
-        };
-        let tf = NormalizedTransform::from_edit(3000, 2000, &edit);
-        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let [su, sv] = tf.output_uv_to_source_uv(u, v);
-            assert!((-1e-4..=1.0 + 1e-4).contains(&su), "su out of bounds: {su}");
-            assert!((-1e-4..=1.0 + 1e-4).contains(&sv), "sv out of bounds: {sv}");
-        }
-    }
-
-    #[test]
-    fn custom_4x5_crop_on_tilted_3x2_uses_rotated_bounds_without_double_clipping() {
-        let img_aspect = 3.0 / 2.0;
-        let angle = 5.0;
-        let inscribed = inscribed_crop_for_angle(img_aspect, angle);
-        let custom = apply_aspect_preset(
-            CropRect::full(),
-            AspectPreset::Ratio4x5,
-            true,
-            img_aspect,
-            angle,
-        );
-        // 4:5 portrait crop on 3:2 landscape has taller usable height than cropping inside the inscribed 3:2 box
-        assert!(custom.h > inscribed.h * 0.99);
-        let edit = EditParams {
-            straighten_deg: angle,
-            crop: custom,
-            ..Default::default()
-        };
-        let tf = NormalizedTransform::from_edit(3000, 2000, &edit);
-        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let [su, sv] = tf.output_uv_to_source_uv(u, v);
-            assert!((-1e-4..=1.0 + 1e-4).contains(&su));
-            assert!((-1e-4..=1.0 + 1e-4).contains(&sv));
-        }
-    }
 
     #[test]
     fn portrait_exif_orientation_and_90_rotate_compose_dimensions() {
@@ -1067,5 +1024,36 @@ mod tests {
             apply_aspect_preset(custom, AspectPreset::Free, false, img_aspect, 0.0),
             custom
         );
+    }
+
+    #[test]
+    fn aspect_next_cycles_all_presets_and_rotated_aspect_guards_zero_dims() {
+        // CR-0002 INV-4 / EDGE-10
+        let mut p = AspectPreset::Free;
+        let mut visited = Vec::new();
+        for _ in 0..7 {
+            p = p.next();
+            visited.push(p);
+        }
+        assert_eq!(
+            visited,
+            vec![
+                AspectPreset::Original,
+                AspectPreset::Ratio4x5,
+                AspectPreset::Ratio1x1,
+                AspectPreset::Ratio4x3,
+                AspectPreset::Ratio3x2,
+                AspectPreset::Ratio16x9,
+                AspectPreset::Free,
+            ]
+        );
+
+        assert_eq!(rotated_dims(3000, 2000, 1), (2000, 3000));
+        for rot in 0..4 {
+            for dims in [(0, 200), (200, 0), (0, 0)] {
+                let a = rotated_aspect(dims, rot);
+                assert!(a.is_finite() && a > 0.0);
+            }
+        }
     }
 }

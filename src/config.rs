@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -347,51 +346,7 @@ enabled = true
 }
 
 fn write_file_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        std::fs::create_dir_all(dir)?;
-    }
-
-    let dir = parent.unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("config.toml");
-
-    let pid = std::process::id();
-    for attempt in 0..16u32 {
-        let tmp_path = dir.join(format!(".{file_name}.{pid}.{attempt}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                let res = (|| -> std::io::Result<()> {
-                    file.write_all(contents.as_bytes())?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(err) = res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                if let Err(err) = std::fs::rename(&tmp_path, path) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary config path",
-    ))
+    crate::fs_atomic::write_bytes_atomic(path, contents.as_bytes(), true)
 }
 
 /// Loads `config.toml` from `path`, creating the starter file if absent.

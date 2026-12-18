@@ -6,11 +6,9 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::CallbackResources;
-use fast_image_resize::images::{Image, ImageRef};
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use wgpu::util::DeviceExt as _;
 
-use crate::decode::DecodedImage;
+use crate::decode::{DecodedImage, checked_rgba_len, resize_rgba_bilinear};
 use crate::model::{EditParams, MIN_LEVELS_GAP, NormalizedTransform};
 
 const DEFAULT_CROP_DIM_FACTOR: f32 = 0.35;
@@ -31,7 +29,7 @@ pub struct PhotoUniforms {
     pub vp_offset: [f32; 2],
     /// Exposure compensation in EV stops applied in linear sRGB light.
     pub exposure_ev: f32,
-    /// Non-zero in Edit mode to show the full rotated photo dimmed outside `crop_rect`.
+    /// Non-zero in Crop mode to show the full rotated photo dimmed outside `crop_rect`.
     pub show_crop_context: u32,
     /// Active crop bounds `[center_u, center_v, half_w, half_h]` in frame UV space.
     pub crop_rect: [f32; 4],
@@ -188,23 +186,7 @@ impl PhotoUniforms {
 }
 
 pub(crate) fn fit_dimensions_to_max(width: u32, height: u32, max_dim: u32) -> Option<(u32, u32)> {
-    if width == 0 || height == 0 || max_dim == 0 {
-        return None;
-    }
-    if width.max(height) <= max_dim {
-        return Some((width, height));
-    }
-    if width >= height {
-        let dst_h = ((f64::from(height) * f64::from(max_dim)) / f64::from(width))
-            .round()
-            .clamp(1.0, f64::from(max_dim)) as u32;
-        Some((max_dim, dst_h))
-    } else {
-        let dst_w = ((f64::from(width) * f64::from(max_dim)) / f64::from(height))
-            .round()
-            .clamp(1.0, f64::from(max_dim)) as u32;
-        Some((dst_w, max_dim))
-    }
+    crate::decode::fit_dimensions_to_max(width, height, max_dim)
 }
 
 struct CachedPhotoTexture {
@@ -412,15 +394,7 @@ impl PhotoRenderResources {
         else {
             return false;
         };
-        let Some(expected_bytes) = usize::try_from(img.width)
-            .ok()
-            .and_then(|w| {
-                usize::try_from(img.height)
-                    .ok()
-                    .and_then(|h| w.checked_mul(h))
-            })
-            .and_then(|px| px.checked_mul(4))
-        else {
+        let Some(expected_bytes) = checked_rgba_len(img.width, img.height) else {
             return false;
         };
         if img.rgba.len() < expected_bytes {
@@ -431,22 +405,16 @@ impl PhotoRenderResources {
         let upload_rgba: &[u8] = if (dst_w, dst_h) == (img.width, img.height) {
             &img.rgba[..expected_bytes]
         } else {
-            let Ok(src_view) = ImageRef::new(
+            let Ok(resized) = resize_rgba_bilinear(
+                &img.rgba[..expected_bytes],
                 img.width,
                 img.height,
-                &img.rgba[..expected_bytes],
-                PixelType::U8x4,
+                dst_w,
+                dst_h,
             ) else {
                 return false;
             };
-            let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
-            let mut resizer = Resizer::new();
-            let options =
-                ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
-            if resizer.resize(&src_view, &mut dst_view, &options).is_err() {
-                return false;
-            }
-            downscaled_buf = dst_view.into_vec();
+            downscaled_buf = resized;
             &downscaled_buf
         };
 

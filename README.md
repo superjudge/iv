@@ -11,9 +11,9 @@
 Instead, `iv` separates **fast non-destructive triage** from **filesystem changes**:
 
 1. **Browse & cull in place:** Open a shoot folder (`iv <folder>`) or launch library mode (`iv`). Mark photos as **`keep`**, **`reject`**, **`trash`**, or leave them unmarked.
-2. **Light finishing only:** Optionally apply non-destructive 90° rotation, horizon straighten (`±15°`), crop (free or aspect presets), and exposure (`±6.0 EV`) to JPEGs—previewed in real time via a WGSL shader matching the CPU export pipeline.
+2. **Light finishing only:** Optionally apply non-destructive 90° rotation, horizon straighten (`±15°`), crop (free or aspect presets), exposure (`±6.0 EV`), and black/white levels (`0..255`, auto-levels, previewed with an interactive RGB+Luminance histogram) to JPEGs—all rendered in real time via a WGSL shader matching the CPU export pipeline.
 3. **Staged in a single manifest:** Marks, edits, and export fingerprints are debounced into a single hidden `.iv.json` per shoot folder (never created during read-only browsing).
-4. **Idempotent `execute` (`<leader>x` / `:w` / `:execute`):** Moves originals (plus paired RAW files) lazily into `selected/`, `rejected/`, and `trash/`, and renders resized JPEG/WebP copies into `exported/<preset>/` with clean standard EXIF (`Orientation = 1`, optional GPS stripping). Re-running `execute` later cleanly updates moves and exports.
+4. **Idempotent `execute` (`<leader>x` / `:w` / `:execute`):** Moves originals (plus paired RAW files) lazily into `selected/`, `rejected/`, and `trash/`, and renders resized JPEG/WebP copies into `exported/<preset>/` with clean standard EXIF (`Orientation = 1`, with GPS stripped by default via `strip_gps = true`; set `strip_gps = false` with `keep_exif = true` to preserve sanitized GPS tags). Re-running `execute` later cleanly updates moves and exports.
 
 ```text
 2026-12-13/
@@ -141,7 +141,14 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 | `c` | `:aspect next` | Cycle aspect preset (`Free`, `Orig`, `4:5`, `1:1`, `4:3`, `3:2`, `16:9`) |
 | `f` | `:aspect flip` | Flip aspect orientation (Landscape / Portrait) |
 | `r` / `R` | `:rotate cw` / `:rotate ccw` | Rotate 90° clockwise / counter-clockwise |
+| `+` / `-` | `:exposure +0.1` / `-0.1` | Adjust exposure compensation (`±6.0 EV`) |
+| `b` / `B` | `:black +2` / `-2` | Raise / lower black point (`0..255`) |
+| `w` / `W` | `:white -2` / `+2` | Lower / raise white point (`0..255`) |
+| `A` | `:levels auto` | Auto-set black & white points from histogram |
+| `H` | `:histogram` | Toggle interactive histogram overlay |
+| `Hold \` | — | Temporarily peek unedited original (Before/After) |
 | `:crop reset` | `:crop reset` | Reset crop, aspect preset, and straighten |
+| `:` / `?` | `:command` / `:help` | Enter Command mode or toggle cheatsheet |
 | `Enter` / `Esc` | `:normal` | Exit Crop mode back to Normal mode |
 
 ---
@@ -151,7 +158,7 @@ Press `?` inside `iv` at any time to view the live cheatsheet (reflecting any cu
 On first launch, `iv` creates a commented starter configuration file at `~/.config/iv/config.toml` (platform XDG/AppData config path):
 
 - **`[[library_roots]]`:** Named root folders or external drive mount points scanned in library mode.
-- **`[[presets]]`:** Export presets specifying `name`, `format` (`jpeg` or `webp`), `max_long_edge`, `quality`, `keep_exif`, `strip_gps`, `enabled`, plus optional canvas framing (`canvas_aspect` such as `"1:1"` or `"4:5"`, `background` hex RGB such as `"#F3F3F3"`, and `border_pct` `0..=45`).
+- **`[[presets]]`:** Export presets specifying `name`, `format` (`jpeg` or `webp`), `max_long_edge`, `quality`, `keep_exif` (default `true`), `strip_gps` (default `true`; `false` preserves sanitized GPS coordinates when `keep_exif = true`), `enabled`, plus optional canvas framing (`canvas_aspect` such as `"1:1"` or `"4:5"`, `background` hex RGB such as `"#F3F3F3"`, and `border_pct` `0..=45`).
 - **`[ux]`:** `auto_advance_on_mark`, `leader`, `localleader`, `[ux.keymap]` (Normal mode overrides), and `[ux.crop_keymap]` (Crop mode overrides; legacy `edit_keymap` accepted). Mapping any key to `"nop"` or `""` unbinds it.
 
 Reload configuration changes live at any time with `:reload` or `<leader>r`.

@@ -7,6 +7,8 @@ use std::path::Path;
 
 use chrono::{NaiveDate, NaiveDateTime};
 use exif::{Context, Exif, In, Reader, Tag, Value};
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use thiserror::Error;
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -746,6 +748,71 @@ fn apply_exif_orientation(
     }
 }
 
+/// Computes `width * height * 4` safely, returning `None` on zero dims or `usize` overflow.
+pub(crate) fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+}
+
+/// Scales `(width, height)` proportionally so `max(w, h) <= max_dim`, returning `None` if any arg is `0`.
+pub(crate) fn fit_dimensions_to_max(width: u32, height: u32, max_dim: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || max_dim == 0 {
+        return None;
+    }
+    if width.max(height) <= max_dim {
+        return Some((width, height));
+    }
+    if width >= height {
+        let dst_h = ((f64::from(height) * f64::from(max_dim)) / f64::from(width))
+            .round()
+            .clamp(1.0, f64::from(max_dim)) as u32;
+        Some((max_dim, dst_h))
+    } else {
+        let dst_w = ((f64::from(width) * f64::from(max_dim)) / f64::from(height))
+            .round()
+            .clamp(1.0, f64::from(max_dim)) as u32;
+        Some((dst_w, max_dim))
+    }
+}
+
+/// Resizes an RGBA8 buffer from `src_w x src_h` to `dst_w x dst_h` using Bilinear filtering.
+pub(crate) fn resize_rgba_bilinear(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Vec<u8>, String> {
+    let src_len = checked_rgba_len(src_w, src_h)
+        .ok_or_else(|| format!("invalid source RGBA dimensions {src_w}x{src_h}"))?;
+    let _dst_len = checked_rgba_len(dst_w, dst_h)
+        .ok_or_else(|| format!("invalid destination RGBA dimensions {dst_w}x{dst_h}"))?;
+    if rgba.len() < src_len {
+        return Err(format!(
+            "source RGBA buffer length {} smaller than expected {src_len}",
+            rgba.len()
+        ));
+    }
+    if (src_w, src_h) == (dst_w, dst_h) {
+        return Ok(rgba[..src_len].to_vec());
+    }
+
+    let src_view = ImageRef::new(src_w, src_h, &rgba[..src_len], PixelType::U8x4)
+        .map_err(|e| e.to_string())?;
+    let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    resizer
+        .resize(&src_view, &mut dst_view, &options)
+        .map_err(|e| e.to_string())?;
+    Ok(dst_view.into_vec())
+}
+
 /// Decodes a JPEG or RAW photo file (via embedded JPEG preview) into an upright RGBA8 sRGB image.
 ///
 /// Reads EXIF orientation from the photo (or embedded JPEG bytes) and applies it so the
@@ -773,44 +840,14 @@ pub fn decode_photo_file(path: &Path) -> Result<DecodedImage, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_fixtures::{encode_luma_jpeg, encode_rgb_jpeg, inject_exif_into_jpeg};
     use chrono::NaiveDate;
     use exif::{Field, In, Rational, Tag, Value};
-    use img_parts::ImageEXIF;
-    use img_parts::jpeg::Jpeg;
-    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    use jpeg_encoder::{ColorType, Encoder};
     use tempfile::TempDir;
 
-    fn encode_rgb_jpeg(w: u16, h: u16, pixels: &[u8], quality: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut encoder = Encoder::new(&mut out, quality);
-        encoder.set_sampling_factor(SamplingFactor::F_1_1);
-        encoder.encode(pixels, w, h, ColorType::Rgb).unwrap();
-        out
-    }
-
-    fn encode_luma_jpeg(w: u16, h: u16, pixels: &[u8], quality: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        let encoder = Encoder::new(&mut out, quality);
-        encoder.encode(pixels, w, h, ColorType::Luma).unwrap();
-        out
-    }
-
     fn build_exif_bytes(fields: Vec<Field>) -> Vec<u8> {
-        let mut writer = exif::experimental::Writer::new();
-        for f in &fields {
-            writer.push_field(f);
-        }
-        let mut cur = std::io::Cursor::new(Vec::new());
-        writer.write(&mut cur, true).unwrap();
-        cur.into_inner()
-    }
-
-    fn inject_exif_into_jpeg(jpeg_bytes: Vec<u8>, exif_tiff_bytes: Vec<u8>) -> Vec<u8> {
-        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-        jpeg.set_exif(Some(exif_tiff_bytes.into()));
-        let mut out = Vec::new();
-        jpeg.encoder().write_to(&mut out).unwrap();
-        out
+        crate::test_fixtures::build_exif_bytes(&fields)
     }
 
     #[test]
@@ -1656,5 +1693,25 @@ mod tests {
             })
         );
         assert_eq!(ExifGps::default().sanitized(), None);
+    }
+
+    #[test]
+    fn shared_bilinear_resize_and_bounds_helpers_handle_valid_and_extreme_inputs() {
+        // CR-0002 INV-3
+        assert_eq!(checked_rgba_len(0, 10), None);
+        assert_eq!(checked_rgba_len(10, 0), None);
+        assert_eq!(checked_rgba_len(u32::MAX, u32::MAX), None);
+        assert_eq!(checked_rgba_len(4, 3), Some(48));
+
+        assert_eq!(fit_dimensions_to_max(100, 50, 0), None);
+        assert_eq!(fit_dimensions_to_max(100, 50, 200), Some((100, 50)));
+        assert_eq!(fit_dimensions_to_max(100, 1, 10), Some((10, 1)));
+
+        let src = vec![90u8; 4 * 4 * 4];
+        assert_eq!(resize_rgba_bilinear(&src, 4, 4, 4, 4).unwrap(), src);
+        let scaled = resize_rgba_bilinear(&src, 4, 4, 2, 2).unwrap();
+        assert_eq!(scaled.len(), 2 * 2 * 4);
+        assert!(resize_rgba_bilinear(&[0u8; 4], 4, 4, 2, 2).is_err());
+        assert!(resize_rgba_bilinear(&src, 4, 4, 0, 2).is_err());
     }
 }

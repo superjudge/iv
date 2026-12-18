@@ -4,8 +4,7 @@ use crate::config::UxConfig;
 use crate::model::{AspectPreset, Mark};
 
 pub use crate::ui::command::{
-    Action, COMMANDS, CommandCategory, CommandSpec, Filter, command_requires_arg, complete_command,
-    parse_command,
+    Action, COMMANDS, CommandSpec, Filter, command_requires_arg, complete_command, parse_command,
 };
 
 /// Active modal interaction state.
@@ -187,7 +186,7 @@ impl KeyRouter {
         parse_command(cmd)
     }
 
-    /// Builds a dynamic cheatsheet reflecting active Normal/Edit bindings, overrides, and commands.
+    /// Builds a dynamic cheatsheet reflecting active Normal/Crop bindings, overrides, and commands.
     pub fn cheatsheet_entries(&self) -> Vec<CheatsheetEntry> {
         let mut out = Vec::new();
 
@@ -268,13 +267,13 @@ impl KeyRouter {
         out
     }
 
-    fn handle_table_key(&mut self, k: &str, is_edit: bool) -> Vec<Action> {
+    fn handle_table_key(&mut self, k: &str, is_crop: bool) -> Vec<Action> {
         if k == "Escape" && (self.count.is_some() || !self.chord.is_empty()) {
             self.clear_pending();
             return Vec::new();
         }
 
-        if !is_edit && self.chord.is_empty() {
+        if !is_crop && self.chord.is_empty() {
             let single = [k.to_string()];
             if !self.normal_bindings.contains_key(single.as_slice())
                 && !has_prefix(&self.normal_bindings, &single)
@@ -295,19 +294,19 @@ impl KeyRouter {
         let mut candidate = self.chord.clone();
         candidate.push(k.to_string());
 
-        let exact = if is_edit {
+        let exact = if is_crop {
             self.crop_bindings.get(&candidate).cloned()
         } else {
             self.normal_bindings.get(&candidate).cloned()
         };
 
         if let Some(action) = exact {
-            let count = if is_edit { 1 } else { self.take_count() };
+            let count = if is_crop { 1 } else { self.take_count() };
             self.clear_pending();
             return vec![self.finalize_action(action, count)];
         }
 
-        let is_prefix = if is_edit {
+        let is_prefix = if is_crop {
             has_prefix(&self.crop_bindings, &candidate)
         } else {
             has_prefix(&self.normal_bindings, &candidate)
@@ -416,7 +415,7 @@ impl KeyRouter {
                 Action::ExitToNormal
             }
             Action::CycleAspect => {
-                self.current_aspect = next_aspect_preset(self.current_aspect);
+                self.current_aspect = self.current_aspect.next();
                 Action::SetAspect(self.current_aspect)
             }
             Action::SetAspect(preset) => {
@@ -791,18 +790,6 @@ fn single_ascii_digit(k: &str) -> Option<usize> {
         }
     }
     None
-}
-
-fn next_aspect_preset(current: AspectPreset) -> AspectPreset {
-    match current {
-        AspectPreset::Free => AspectPreset::Original,
-        AspectPreset::Original => AspectPreset::Ratio4x5,
-        AspectPreset::Ratio4x5 => AspectPreset::Ratio1x1,
-        AspectPreset::Ratio1x1 => AspectPreset::Ratio4x3,
-        AspectPreset::Ratio4x3 => AspectPreset::Ratio3x2,
-        AspectPreset::Ratio3x2 => AspectPreset::Ratio16x9,
-        AspectPreset::Ratio16x9 => AspectPreset::Free,
-    }
 }
 
 #[cfg(test)]
@@ -1235,5 +1222,32 @@ mod tests {
             vec![Action::SetFilter(Filter::Kept)]
         );
         assert_eq!(r.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn legacy_edit_keymap_config_and_edit_command_aliases_remain_functional() {
+        // CR-0002 INV-6 / EDGE-12
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+[ux.edit_keymap]
+s = "aspect 1:1"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.ux.crop_keymap.get("s").map(String::as_str),
+            Some("aspect 1:1")
+        );
+
+        assert_eq!(parse_command("edit"), Ok(Action::EnterCrop));
+        assert_eq!(parse_command("enter-edit"), Ok(Action::EnterCrop));
+        assert_eq!(parse_command("enter_edit"), Ok(Action::EnterCrop));
+
+        let mut r = KeyRouter::new(&cfg.ux);
+        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
+        assert_eq!(
+            r.handle_key(key("s")),
+            vec![Action::SetAspect(AspectPreset::Ratio1x1)]
+        );
     }
 }

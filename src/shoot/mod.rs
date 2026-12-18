@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::ExportPreset;
+use crate::config::{ExportPreset, is_safe_path_component};
 use crate::decode::{ExifHeader, is_jpeg_ext, is_raw_ext, is_supported_ext, read_exif_header};
 use crate::export::{compute_export_fingerprint, export_filename};
 use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
@@ -59,6 +59,13 @@ pub struct PhotoItem {
     pub exif: ExifSummary,
     pub edit: EditParams,
     pub exports: BTreeMap<String, ExportRecord>,
+}
+
+impl PhotoItem {
+    /// Returns the preferred display/export path (`jpeg_path` falling back to `raw_path`).
+    pub fn display_path(&self) -> Option<&Path> {
+        self.jpeg_path.as_deref().or(self.raw_path.as_deref())
+    }
 }
 
 /// Per-mark breakdown counts for a shoot.
@@ -685,12 +692,22 @@ impl Shoot {
     /// Counts pending execute work: pending moves, enabled presets needing export,
     /// and stale tracked exports queued for cleanup.
     pub fn pending_change_count(&self, presets: &[ExportPreset]) -> usize {
-        let mut count = self.stale_exports_to_clean.len();
+        // CR-0002 INV-2 / EDGE-1: count only stale cleanup pairs with safe path components.
+        let mut count = self
+            .stale_exports_to_clean
+            .iter()
+            .filter(|(preset_name, filename)| {
+                is_safe_path_component(preset_name) && is_safe_path_component(filename)
+            })
+            .count();
 
         let mut seen_names = HashSet::new();
         let enabled_presets: Vec<&ExportPreset> = presets
             .iter()
-            .filter(|p| p.enabled && seen_names.insert(p.name.as_str()))
+            .filter(|p| {
+                // CR-0002 INV-2 / EDGE-2: ignore unsafe preset names so exported/ escapes are never probed.
+                p.enabled && is_safe_path_component(&p.name) && seen_names.insert(p.name.as_str())
+            })
             .collect();
 
         for photo in &self.photos {
@@ -709,6 +726,15 @@ impl Shoot {
             {
                 for &preset in &enabled_presets {
                     let expected_filename = export_filename(&photo.stem, preset.format);
+                    if !is_safe_path_component(&expected_filename) {
+                        continue;
+                    }
+                    // CR-0002 EDGE-3: skip unsafe existing tracked filename (matches run_exports refusal; never probe disk).
+                    if let Some(existing) = photo.exports.get(&preset.name)
+                        && !is_safe_path_component(&existing.filename)
+                    {
+                        continue;
+                    }
                     let out_dir = self.root.join("exported").join(&preset.name);
                     let is_up_to_date = photo.exports.get(&preset.name).is_some_and(|rec| {
                         !rec.fingerprint.is_empty()
@@ -722,7 +748,14 @@ impl Shoot {
                     }
                 }
             } else if !photo.exports.is_empty() {
-                count += photo.exports.len();
+                // CR-0002 EDGE-4: skip unsafe preset/filename keys in tracked exports.
+                count += photo
+                    .exports
+                    .iter()
+                    .filter(|(preset_name, rec)| {
+                        is_safe_path_component(preset_name) && is_safe_path_component(&rec.filename)
+                    })
+                    .count();
             }
         }
 
@@ -775,42 +808,28 @@ impl Shoot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ExportFormat;
     use crate::shoot::manifest::{
         MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, save_manifest_atomic,
     };
+    use crate::test_fixtures::{encode_rgb_jpeg_with_exif, encode_solid_rgb_jpeg, sample_presets};
     use chrono::NaiveDate;
     use exif::{Field, In, Tag, Value};
-    use img_parts::ImageEXIF;
-    use img_parts::jpeg::Jpeg;
-    use jpeg_encoder::{ColorType, Encoder};
     use tempfile::TempDir;
 
     fn make_jpeg_bytes(datetime_original: Option<&str>) -> Vec<u8> {
-        let mut jpeg_bytes = Vec::new();
-        let encoder = Encoder::new(&mut jpeg_bytes, 85);
-        encoder
-            .encode(&[128u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-            .unwrap();
-
         if let Some(dt) = datetime_original {
-            let mut writer = exif::experimental::Writer::new();
-            let field = Field {
-                tag: Tag::DateTimeOriginal,
-                ifd_num: In::PRIMARY,
-                value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
-            };
-            writer.push_field(&field);
-            let mut exif_cur = std::io::Cursor::new(Vec::new());
-            writer.write(&mut exif_cur, true).unwrap();
-
-            let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-            jpeg.set_exif(Some(exif_cur.into_inner().into()));
-            let mut out = Vec::new();
-            jpeg.encoder().write_to(&mut out).unwrap();
-            out
+            encode_rgb_jpeg_with_exif(
+                8,
+                8,
+                &[128u8; 8 * 8 * 3],
+                &[Field {
+                    tag: Tag::DateTimeOriginal,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
+                }],
+            )
         } else {
-            jpeg_bytes
+            encode_solid_rgb_jpeg(8, 8, [128, 128, 128], 85)
         }
     }
 
@@ -826,35 +845,6 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, b"DUMMY_RAW").unwrap();
-    }
-
-    fn sample_presets() -> Vec<ExportPreset> {
-        vec![
-            ExportPreset {
-                name: "social".to_string(),
-                format: ExportFormat::Jpeg,
-                max_long_edge: 2048,
-                quality: 88,
-                keep_exif: true,
-                strip_gps: true,
-                enabled: true,
-                canvas_aspect: None,
-                background: None,
-                border_pct: 0,
-            },
-            ExportPreset {
-                name: "web".to_string(),
-                format: ExportFormat::Webp,
-                max_long_edge: 2560,
-                quality: 90,
-                keep_exif: true,
-                strip_gps: true,
-                enabled: false,
-                canvas_aspect: None,
-                background: None,
-                border_pct: 0,
-            },
-        ]
     }
 
     #[test]
@@ -1355,12 +1345,6 @@ mod tests {
     #[test]
     fn exif_summary_persists_across_save_and_reopen() {
         let dir = TempDir::new().unwrap();
-        let mut jpeg_bytes = Vec::new();
-        let encoder = Encoder::new(&mut jpeg_bytes, 85);
-        encoder
-            .encode(&[128u8; 8 * 8 * 3], 8, 8, ColorType::Rgb)
-            .unwrap();
-
         let fields = vec![
             Field {
                 tag: Tag::Make,
@@ -1398,16 +1382,7 @@ mod tests {
                 value: Value::Ascii(vec![b"2026:12:13 10:00:00".to_vec()]),
             },
         ];
-        let mut writer = exif::experimental::Writer::new();
-        for f in &fields {
-            writer.push_field(f);
-        }
-        let mut exif_cur = std::io::Cursor::new(Vec::new());
-        writer.write(&mut exif_cur, true).unwrap();
-        let mut jpeg = Jpeg::from_bytes(jpeg_bytes.into()).unwrap();
-        jpeg.set_exif(Some(exif_cur.into_inner().into()));
-        let mut out = Vec::new();
-        jpeg.encoder().write_to(&mut out).unwrap();
+        let out = encode_rgb_jpeg_with_exif(8, 8, &[128u8; 8 * 8 * 3], &fields);
         std::fs::write(dir.path().join("IMG_EXIF.JPG"), out).unwrap();
 
         let mut shoot = open_shoot(dir.path()).unwrap();
@@ -1487,5 +1462,51 @@ mod tests {
         assert_eq!(shoot.photos[1].stem, "IMG_EARLY_NAME");
         assert!(!shoot.manifest_dirty);
         assert!(!dir.path().join(".iv.json").exists());
+    }
+
+    #[test]
+    fn pending_change_count_skips_unsafe_paths_matching_execute_refusals() {
+        // CR-0002 INV-2 / EDGE-1 / EDGE-2 / EDGE-3 / EDGE-4
+        let dir = TempDir::new().unwrap();
+        write_jpeg(&dir.path().join("selected/IMG_1.JPG"), None);
+        write_jpeg(&dir.path().join("rejected/IMG_2.JPG"), None);
+
+        let mut presets = sample_presets();
+        presets[0].name = "../escape".to_string(); // EDGE-2: unsafe preset name
+
+        let mut shoot = open_shoot(dir.path()).unwrap();
+        // EDGE-1: unsafe stale export entries are ignored
+        shoot.stale_exports_to_clean = vec![
+            ("../bad".to_string(), "a.jpg".to_string()),
+            ("ok".to_string(), "../b.jpg".to_string()),
+        ];
+
+        // EDGE-3: Keep photo with safe enabled preset ("web") whose tracked filename is unsafe -> skipped
+        presets[1].enabled = true;
+        shoot.photos[0].exports.insert(
+            presets[1].name.clone(),
+            ExportRecord {
+                filename: "../../victim.jpg".to_string(),
+                fingerprint: "fp".to_string(),
+            },
+        );
+
+        // EDGE-4: Non-Keep photo with unsafe tracked preset key and unsafe tracked filename -> ignored
+        shoot.photos[1].exports.insert(
+            "../bad_preset".to_string(),
+            ExportRecord {
+                filename: "ok.jpg".to_string(),
+                fingerprint: "fp".to_string(),
+            },
+        );
+        shoot.photos[1].exports.insert(
+            presets[1].name.clone(),
+            ExportRecord {
+                filename: "../bad_file.jpg".to_string(),
+                fingerprint: "fp".to_string(),
+            },
+        );
+
+        assert_eq!(shoot.pending_change_count(&presets), 0);
     }
 }

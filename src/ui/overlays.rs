@@ -7,9 +7,18 @@ use egui::{
     pos2, vec2,
 };
 
+use super::theme::{
+    AMBER_ACCENT, AMBER_DEEP, BANNER_WARN_BG, BANNER_WARN_TEXT, BANNER_WARN_TITLE, BAR_BG,
+    BAR_BORDER, COMMAND_GREEN, EDITED_CHIP_FG, ERROR_RED, ERROR_SOFT, EXECUTE_GREEN,
+    FILTER_BADGE_FG, FOCUS_BLUE, HUD_BORDER, MODE_NORMAL_BG, PILL_ACTIVE_BG, SKY_ACCENT,
+    SUCCESS_GREEN, TEXT_LIGHT_200, TEXT_LIGHT_205, TEXT_LIGHT_210, TEXT_MUTED_115, TEXT_MUTED_165,
+    TEXT_PLACEHOLDER, VIOLET_BADGE_BG, amber_muted, edited_chip_bg, hud_bg, mark_badge_style,
+    toast_bg,
+};
 use crate::histogram::{HistogramData, HistogramMode};
 use crate::model::{
-    AspectPreset, EditParams, ExifSummary, Mark, apply_aspect_preset, clamp_crop_to_rotated_bounds,
+    AspectPreset, EditParams, ExifSummary, apply_aspect_preset, clamp_crop_to_rotated_bounds,
+    rotated_aspect,
 };
 use crate::shoot::PhotoItem;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
@@ -115,7 +124,7 @@ fn draw_histogram_widget(
             let hi_on = h.is_highlight_clipped();
             let (s_rect, s_resp) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
             let shadow_color = if shadow_on {
-                Color32::from_rgb(56, 189, 248)
+                FOCUS_BLUE
             } else {
                 Color32::from_gray(70)
             };
@@ -125,7 +134,7 @@ fn draw_histogram_widget(
 
             let (h_rect, h_resp) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
             let hi_color = if hi_on {
-                Color32::from_rgb(248, 113, 113)
+                ERROR_RED
             } else {
                 Color32::from_gray(70)
             };
@@ -242,14 +251,14 @@ fn draw_histogram_widget(
             let bx = egui::lerp(plot_rect.left()..=plot_rect.right(), bp);
             painter.line_segment(
                 [pos2(bx, plot_rect.top()), pos2(bx, plot_rect.bottom())],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 191, 36, 110)),
+                Stroke::new(1.0, amber_muted()),
             );
         }
         if edit.white_level_u8() < 255 {
             let wx = egui::lerp(plot_rect.left()..=plot_rect.right(), wp);
             painter.line_segment(
                 [pos2(wx, plot_rect.top()), pos2(wx, plot_rect.bottom())],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(251, 191, 36, 110)),
+                Stroke::new(1.0, amber_muted()),
             );
         }
 
@@ -331,15 +340,15 @@ fn draw_histogram_widget(
         let black_stroke = Stroke::new(
             1.2,
             if active_handle == 1 {
-                Color32::from_rgb(251, 191, 36)
+                AMBER_ACCENT
             } else {
-                Color32::from_gray(200)
+                TEXT_LIGHT_200
             },
         );
         let white_stroke = Stroke::new(
             1.2,
             if active_handle == 2 {
-                Color32::from_rgb(251, 191, 36)
+                AMBER_ACCENT
             } else {
                 Color32::from_rgb(30, 35, 45)
             },
@@ -382,8 +391,8 @@ pub fn show_histogram_overlay(
         .order(Order::Foreground)
         .show(ctx, |ui| {
             Frame::window(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(18, 22, 28, 236))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 72, 96)))
+                .fill(hud_bg())
+                .stroke(Stroke::new(1.0, HUD_BORDER))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
@@ -416,7 +425,7 @@ pub fn show_histogram_overlay(
                                     .monospace()
                                     .size(11.5)
                                     .color(if b_val > 0 {
-                                        Color32::from_rgb(251, 191, 36)
+                                        AMBER_ACCENT
                                     } else {
                                         Color32::from_gray(190)
                                     }),
@@ -427,7 +436,7 @@ pub fn show_histogram_overlay(
                                     .monospace()
                                     .size(11.5)
                                     .color(if w_val < 255 {
-                                        Color32::from_rgb(251, 191, 36)
+                                        AMBER_ACCENT
                                     } else {
                                         Color32::from_gray(190)
                                     }),
@@ -503,7 +512,7 @@ pub fn show_config_error_banner(ui: &mut egui::Ui, error_msg: &str, config_path:
     Panel::top("config_error_banner")
         .frame(
             Frame::NONE
-                .fill(Color32::from_rgb(120, 53, 15))
+                .fill(BANNER_WARN_BG)
                 .inner_margin(Margin::symmetric(12, 6)),
         )
         .show(ui, |ui| {
@@ -513,7 +522,7 @@ pub fn show_config_error_banner(ui: &mut egui::Ui, error_msg: &str, config_path:
                     ui.label(
                         RichText::new("CONFIG WARNING:")
                             .strong()
-                            .color(Color32::from_rgb(254, 243, 199)),
+                            .color(BANNER_WARN_TITLE),
                     );
                     ui.add(
                         Label::new(
@@ -521,7 +530,7 @@ pub fn show_config_error_banner(ui: &mut egui::Ui, error_msg: &str, config_path:
                                 "{error_msg} (using defaults; config path: {})",
                                 config_path.display()
                             ))
-                            .color(Color32::from_rgb(254, 249, 195)),
+                            .color(BANNER_WARN_TEXT),
                         )
                         .wrap(),
                     );
@@ -556,8 +565,8 @@ pub fn show_execute_toast(
         .order(Order::Foreground)
         .show(ctx, |ui| {
             Frame::window(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(20, 24, 32, 240))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 72, 96)))
+                .fill(toast_bg())
+                .stroke(Stroke::new(1.0, HUD_BORDER))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
@@ -583,26 +592,22 @@ pub fn show_execute_toast(
                         }
                     } else if let Some(err) = last_error {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Execute failed")
-                                    .strong()
-                                    .color(Color32::from_rgb(248, 113, 113)),
-                            );
+                            ui.label(RichText::new("Execute failed").strong().color(ERROR_RED));
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("×").clicked() {
                                     dismiss = true;
                                 }
                             });
                         });
-                        ui.label(RichText::new(err).color(Color32::from_rgb(254, 202, 202)));
+                        ui.label(RichText::new(err).color(ERROR_SOFT));
                     } else if let Some(summary) = last_summary {
                         ui.horizontal(|ui| {
                             let has_issues =
                                 !summary.conflicts.is_empty() || !summary.errors.is_empty();
                             let title_color = if has_issues {
-                                Color32::from_rgb(251, 191, 36)
+                                AMBER_ACCENT
                             } else {
-                                Color32::from_rgb(74, 222, 128)
+                                SUCCESS_GREEN
                             };
                             ui.label(
                                 RichText::new("Execute finished")
@@ -636,7 +641,7 @@ pub fn show_execute_toast(
                                         conflict.stem, conflict.reason
                                     ))
                                     .size(11.5)
-                                    .color(Color32::from_rgb(251, 191, 36)),
+                                    .color(AMBER_ACCENT),
                                 );
                             }
                             if summary.conflicts.len() > 4 {
@@ -652,11 +657,7 @@ pub fn show_execute_toast(
                         if !summary.errors.is_empty() {
                             ui.add_space(4.0);
                             for err in summary.errors.iter().take(4) {
-                                ui.label(
-                                    RichText::new(err)
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(248, 113, 113)),
-                                );
+                                ui.label(RichText::new(err).size(11.5).color(ERROR_RED));
                             }
                             if summary.errors.len() > 4 {
                                 ui.label(
@@ -673,15 +674,6 @@ pub fn show_execute_toast(
         });
 
     dismiss
-}
-
-fn rotated_aspect(upright_dims: (u32, u32), rotate_90: u8) -> f32 {
-    let (w, h) = if rotate_90 % 2 == 1 {
-        (upright_dims.1, upright_dims.0)
-    } else {
-        upright_dims
-    };
-    (w.max(1) as f32) / (h.max(1) as f32)
 }
 
 /// Rotates `edit` by `delta_steps` (mod 4) clockwise 90° steps and clamps/re-applies `crop`
@@ -713,8 +705,8 @@ pub fn show_crop_toolbar(
         .order(Order::Foreground)
         .show(ctx, |ui| {
             Frame::window(ui.style())
-                .fill(Color32::from_rgba_unmultiplied(18, 22, 28, 236))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 72, 96)))
+                .fill(hud_bg())
+                .stroke(Stroke::new(1.0, HUD_BORDER))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -723,7 +715,7 @@ pub fn show_crop_toolbar(
                             RichText::new("CROP")
                                 .strong()
                                 .size(11.5)
-                                .color(Color32::from_rgb(251, 191, 36)),
+                                .color(AMBER_ACCENT),
                         );
                         ui.separator();
 
@@ -820,35 +812,54 @@ pub fn show_crop_toolbar(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Borrowed view state passed to [`show_status_bar`].
+pub struct StatusBarState<'a> {
+    pub mode: Mode,
+    pub command_buffer: &'a str,
+    pub pending_sequence: &'a str,
+    pub filter: Filter,
+    pub filtered_pos: Option<usize>,
+    pub filtered_total: usize,
+    pub total_photos: usize,
+    pub active_photo: Option<&'a PhotoItem>,
+    pub zoomed: bool,
+    pub grid_view: bool,
+    pub sidebar_open: bool,
+    pub histogram_open: bool,
+    pub pending_execute_count: usize,
+    pub execute_in_flight: bool,
+    pub status_message: Option<&'a str>,
+    pub peeking_original: bool,
+}
+
 /// Renders the slim bottom status bar or active `:` command prompt.
-pub fn show_status_bar(
-    ui: &mut egui::Ui,
-    mode: Mode,
-    command_buffer: &str,
-    pending_sequence: &str,
-    filter: Filter,
-    filtered_pos: Option<usize>,
-    filtered_total: usize,
-    total_photos: usize,
-    active_photo: Option<&PhotoItem>,
-    zoomed: bool,
-    grid_view: bool,
-    sidebar_open: bool,
-    histogram_open: bool,
-    pending_execute_count: usize,
-    execute_in_flight: bool,
-    status_message: Option<&str>,
-    peeking_original: bool,
-) -> StatusBarAction {
+pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusBarAction {
+    let StatusBarState {
+        mode,
+        command_buffer,
+        pending_sequence,
+        filter,
+        filtered_pos,
+        filtered_total,
+        total_photos,
+        active_photo,
+        zoomed,
+        grid_view,
+        sidebar_open,
+        histogram_open,
+        pending_execute_count,
+        execute_in_flight,
+        status_message,
+        peeking_original,
+    } = *state;
     let mut action = StatusBarAction::None;
 
     Panel::bottom("status_bar")
         .exact_size(30.0)
         .frame(
             Frame::NONE
-                .fill(Color32::from_rgb(20, 23, 29))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(38, 44, 54)))
+                .fill(BAR_BG)
+                .stroke(Stroke::new(1.0, BAR_BORDER))
                 .inner_margin(Margin::symmetric(10, 4)),
         )
         .show(ui, |ui| {
@@ -858,7 +869,7 @@ pub fn show_status_bar(
                     let mut left_action = None;
                     if mode == Mode::Command {
                         Frame::NONE
-                            .fill(Color32::from_rgb(109, 40, 217))
+                            .fill(VIOLET_BADGE_BG)
                             .corner_radius(CornerRadius::same(4))
                             .inner_margin(Margin::symmetric(6, 2))
                             .show(ui, |ui| {
@@ -884,14 +895,14 @@ pub fn show_status_bar(
 
                     let (folders_fill, folders_fg, folders_tip) = if sidebar_open {
                         (
-                            Color32::from_rgb(30, 58, 95),
+                            PILL_ACTIVE_BG,
                             Color32::WHITE,
                             "Hide folder list (s / <leader>s)",
                         )
                     } else {
                         (
-                            Color32::from_rgb(38, 44, 54),
-                            Color32::from_gray(210),
+                            BAR_BORDER,
+                            TEXT_LIGHT_210,
                             "Show folder list (s / <leader>s)",
                         )
                     };
@@ -908,9 +919,9 @@ pub fn show_status_bar(
                     }
 
                     let (mode_label, mode_bg) = match mode {
-                        Mode::Normal => ("NORMAL", Color32::from_rgb(37, 99, 235)),
-                        Mode::Crop => ("CROP", Color32::from_rgb(217, 119, 6)),
-                        Mode::Command => ("CMD", Color32::from_rgb(109, 40, 217)),
+                        Mode::Normal => ("NORMAL", MODE_NORMAL_BG),
+                        Mode::Crop => ("CROP", AMBER_DEEP),
+                        Mode::Command => ("CMD", VIOLET_BADGE_BG),
                     };
                     Frame::NONE
                         .fill(mode_bg)
@@ -936,12 +947,9 @@ pub fn show_status_bar(
                         && ui
                             .add(
                                 Button::new(
-                                    RichText::new(fl)
-                                        .strong()
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(186, 230, 253)),
+                                    RichText::new(fl).strong().size(11.0).color(FILTER_BADGE_FG),
                                 )
-                                .fill(Color32::from_rgb(30, 58, 95)),
+                                .fill(PILL_ACTIVE_BG),
                             )
                             .on_hover_text("Click to cycle filter (<leader>fa/fu/fk/fr/ft)")
                             .clicked()
@@ -960,15 +968,13 @@ pub fn show_status_bar(
                         RichText::new(pos_str)
                             .monospace()
                             .size(12.0)
-                            .color(Color32::from_gray(205)),
+                            .color(TEXT_LIGHT_205),
                     );
 
                     if let Some(photo) = active_photo {
                         ui.separator();
                         let name = photo
-                            .jpeg_path
-                            .as_deref()
-                            .or(photo.raw_path.as_deref())
+                            .display_path()
                             .and_then(|p| p.file_name())
                             .and_then(|n| n.to_str())
                             .unwrap_or(&photo.stem);
@@ -986,12 +992,7 @@ pub fn show_status_bar(
                                 .color(Color32::WHITE),
                         );
 
-                        let (mark_text, mark_bg) = match photo.mark {
-                            Mark::Keep => ("KEEP", Color32::from_rgb(22, 163, 74)),
-                            Mark::Reject => ("REJECT", Color32::from_rgb(234, 88, 12)),
-                            Mark::Trash => ("TRASH", Color32::from_rgb(185, 28, 28)),
-                            Mark::Unmarked => ("UNMARKED", Color32::from_rgb(55, 65, 81)),
-                        };
+                        let (mark_text, mark_bg) = mark_badge_style(photo.mark);
                         Frame::NONE
                             .fill(mark_bg)
                             .corner_radius(CornerRadius::same(4))
@@ -1007,7 +1008,7 @@ pub fn show_status_bar(
 
                         if peeking_original {
                             Frame::NONE
-                                .fill(Color32::from_rgb(109, 40, 217))
+                                .fill(VIOLET_BADGE_BG)
                                 .corner_radius(CornerRadius::same(4))
                                 .inner_margin(Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
@@ -1037,8 +1038,8 @@ pub fn show_status_bar(
                                 )
                             };
                             Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(120, 53, 15, 190))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(217, 119, 6)))
+                                .fill(edited_chip_bg())
+                                .stroke(Stroke::new(1.0, AMBER_DEEP))
                                 .corner_radius(CornerRadius::same(4))
                                 .inner_margin(Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
@@ -1046,7 +1047,7 @@ pub fn show_status_bar(
                                         RichText::new(&chip_text)
                                             .monospace()
                                             .size(10.5)
-                                            .color(Color32::from_rgb(253, 230, 138)),
+                                            .color(EDITED_CHIP_FG),
                                     );
                                 })
                                 .response
@@ -1058,7 +1059,7 @@ pub fn show_status_bar(
                                 RichText::new("100%")
                                     .monospace()
                                     .size(11.0)
-                                    .color(Color32::from_rgb(125, 211, 252)),
+                                    .color(SKY_ACCENT),
                             );
                         }
                         if grid_view {
@@ -1066,7 +1067,7 @@ pub fn show_status_bar(
                                 RichText::new("GRID")
                                     .monospace()
                                     .size(11.0)
-                                    .color(Color32::from_rgb(125, 211, 252)),
+                                    .color(SKY_ACCENT),
                             );
                         }
 
@@ -1075,9 +1076,7 @@ pub fn show_status_bar(
                             ui.separator();
                             ui.add(
                                 Label::new(
-                                    RichText::new(&exif_line)
-                                        .size(11.5)
-                                        .color(Color32::from_gray(165)),
+                                    RichText::new(&exif_line).size(11.5).color(TEXT_MUTED_165),
                                 )
                                 .truncate(),
                             )
@@ -1088,12 +1087,8 @@ pub fn show_status_bar(
                     if let Some(msg) = status_message {
                         ui.separator();
                         ui.add(
-                            Label::new(
-                                RichText::new(msg)
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(251, 191, 36)),
-                            )
-                            .truncate(),
+                            Label::new(RichText::new(msg).size(11.5).color(AMBER_ACCENT))
+                                .truncate(),
                         );
                     }
                     left_action
@@ -1113,7 +1108,7 @@ pub fn show_status_bar(
                         RichText::new(APP_VERSION)
                             .monospace()
                             .size(10.5)
-                            .color(Color32::from_gray(115)),
+                            .color(TEXT_MUTED_115),
                     );
 
                     if ui
@@ -1132,9 +1127,9 @@ pub fn show_status_bar(
                         "Synced".to_string()
                     };
                     let exec_fill = if pending_execute_count > 0 && !execute_in_flight {
-                        Color32::from_rgb(21, 128, 61)
+                        EXECUTE_GREEN
                     } else {
-                        Color32::from_rgb(38, 44, 54)
+                        BAR_BORDER
                     };
                     let exec_btn =
                         Button::new(RichText::new(exec_text).size(11.0).color(Color32::WHITE))
@@ -1164,9 +1159,9 @@ pub fn show_status_bar(
                     }
 
                     let (hist_fill, hist_fg) = if histogram_open {
-                        (Color32::from_rgb(30, 58, 95), Color32::WHITE)
+                        (PILL_ACTIVE_BG, Color32::WHITE)
                     } else {
-                        (Color32::from_rgb(38, 44, 54), Color32::from_gray(210))
+                        (BAR_BORDER, TEXT_LIGHT_210)
                     };
                     if ui
                         .add(
@@ -1194,7 +1189,7 @@ pub fn show_status_bar(
                                 .monospace()
                                 .strong()
                                 .size(12.0)
-                                .color(Color32::from_rgb(251, 191, 36)),
+                                .color(AMBER_ACCENT),
                         );
                     }
                     right_action
@@ -1239,33 +1234,26 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                                         RichText::new(&entry.section)
                                             .strong()
                                             .size(12.5)
-                                            .color(Color32::from_rgb(125, 211, 252)),
+                                            .color(SKY_ACCENT),
                                     );
                                     ui.label("");
                                     ui.label("");
                                     ui.end_row();
                                 }
                                 ui.label(
-                                    RichText::new(&entry.keys)
-                                        .monospace()
-                                        .color(Color32::from_rgb(251, 191, 36)),
+                                    RichText::new(&entry.keys).monospace().color(AMBER_ACCENT),
                                 );
                                 ui.label(
                                     RichText::new(&entry.command)
                                         .monospace()
-                                        .color(Color32::from_rgb(134, 239, 172)),
+                                        .color(COMMAND_GREEN),
                                 );
                                 ui.label(&entry.description);
                                 ui.end_row();
                             }
 
                             ui.end_row();
-                            ui.label(
-                                RichText::new("Mouse")
-                                    .strong()
-                                    .size(12.5)
-                                    .color(Color32::from_rgb(125, 211, 252)),
-                            );
+                            ui.label(RichText::new("Mouse").strong().size(12.5).color(SKY_ACCENT));
                             ui.label("");
                             ui.label("");
                             ui.end_row();
@@ -1273,7 +1261,7 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                             ui.label(
                                 RichText::new("Hold Click / Drag")
                                     .monospace()
-                                    .color(Color32::from_rgb(251, 191, 36)),
+                                    .color(AMBER_ACCENT),
                             );
                             ui.label("");
                             ui.label("100% loupe zoom + pan (Normal mode)");
@@ -1282,7 +1270,7 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                             ui.label(
                                 RichText::new("Drag Crop Handles")
                                     .monospace()
-                                    .color(Color32::from_rgb(251, 191, 36)),
+                                    .color(AMBER_ACCENT),
                             );
                             ui.label("");
                             ui.label("Resize or move crop frame (Crop mode)");
@@ -1291,17 +1279,13 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                             ui.label(
                                 RichText::new("Drag Histogram Triangles")
                                     .monospace()
-                                    .color(Color32::from_rgb(251, 191, 36)),
+                                    .color(AMBER_ACCENT),
                             );
                             ui.label("");
                             ui.label("Adjust black & white points (when histogram open)");
                             ui.end_row();
 
-                            ui.label(
-                                RichText::new("Hold \\")
-                                    .monospace()
-                                    .color(Color32::from_rgb(251, 191, 36)),
-                            );
+                            ui.label(RichText::new("Hold \\").monospace().color(AMBER_ACCENT));
                             ui.label("");
                             ui.label("Peek unedited original (Before/After)");
                             ui.end_row();
@@ -1313,7 +1297,7 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
                 ui.label(
                     RichText::new(format!("iv {APP_VERSION} · Press Esc or ? to close"))
                         .size(11.5)
-                        .color(Color32::from_gray(150)),
+                        .color(TEXT_PLACEHOLDER),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Close").clicked() {
@@ -1329,6 +1313,7 @@ pub fn show_help_modal(ctx: &egui::Context, key_router: &KeyRouter) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Mark;
 
     #[test]
     fn format_exif_line_renders_cleanly_with_partial_and_full_metadata() {
@@ -1492,22 +1477,24 @@ mod tests {
             out = ctx.run_ui(raw, |ui| {
                 let _ = show_status_bar(
                     ui,
-                    Mode::Normal,
-                    "",
-                    "",
-                    Filter::All,
-                    None,
-                    0,
-                    0,
-                    None,
-                    false,
-                    false,
-                    false,
-                    false,
-                    0,
-                    false,
-                    None,
-                    false,
+                    &StatusBarState {
+                        mode: Mode::Normal,
+                        command_buffer: "",
+                        pending_sequence: "",
+                        filter: Filter::All,
+                        filtered_pos: None,
+                        filtered_total: 0,
+                        total_photos: 0,
+                        active_photo: None,
+                        zoomed: false,
+                        grid_view: false,
+                        sidebar_open: false,
+                        histogram_open: false,
+                        pending_execute_count: 0,
+                        execute_in_flight: false,
+                        status_message: None,
+                        peeking_original: false,
+                    },
                 );
                 let _ = show_help_modal(ui.ctx(), &router);
             });
@@ -1565,22 +1552,24 @@ mod tests {
                 out = ctx.run_ui(raw, |ui| {
                     let _ = show_status_bar(
                         ui,
-                        Mode::Normal,
-                        "",
-                        "",
-                        Filter::All,
-                        Some(0),
-                        1,
-                        1,
-                        Some(&photo),
-                        false,
-                        false,
-                        false,
-                        false,
-                        0,
-                        false,
-                        None,
-                        peeking,
+                        &StatusBarState {
+                            mode: Mode::Normal,
+                            command_buffer: "",
+                            pending_sequence: "",
+                            filter: Filter::All,
+                            filtered_pos: Some(0),
+                            filtered_total: 1,
+                            total_photos: 1,
+                            active_photo: Some(&photo),
+                            zoomed: false,
+                            grid_view: false,
+                            sidebar_open: false,
+                            histogram_open: false,
+                            pending_execute_count: 0,
+                            execute_in_flight: false,
+                            status_message: None,
+                            peeking_original: peeking,
+                        },
                     );
                 });
                 out.textures_delta.clear();
