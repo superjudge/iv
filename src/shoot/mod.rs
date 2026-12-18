@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::ExportPreset;
+use crate::config::{ExportPreset, is_safe_path_component};
 use crate::decode::{ExifHeader, is_jpeg_ext, is_raw_ext, is_supported_ext, read_exif_header};
 use crate::export::{compute_export_fingerprint, export_filename};
 use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
@@ -59,6 +59,13 @@ pub struct PhotoItem {
     pub exif: ExifSummary,
     pub edit: EditParams,
     pub exports: BTreeMap<String, ExportRecord>,
+}
+
+impl PhotoItem {
+    /// Returns the preferred display/export path (`jpeg_path` falling back to `raw_path`).
+    pub fn display_path(&self) -> Option<&Path> {
+        self.jpeg_path.as_deref().or(self.raw_path.as_deref())
+    }
 }
 
 /// Per-mark breakdown counts for a shoot.
@@ -685,12 +692,22 @@ impl Shoot {
     /// Counts pending execute work: pending moves, enabled presets needing export,
     /// and stale tracked exports queued for cleanup.
     pub fn pending_change_count(&self, presets: &[ExportPreset]) -> usize {
-        let mut count = self.stale_exports_to_clean.len();
+        // CR-0002 INV-2 / EDGE-1: count only stale cleanup pairs with safe path components.
+        let mut count = self
+            .stale_exports_to_clean
+            .iter()
+            .filter(|(preset_name, filename)| {
+                is_safe_path_component(preset_name) && is_safe_path_component(filename)
+            })
+            .count();
 
         let mut seen_names = HashSet::new();
         let enabled_presets: Vec<&ExportPreset> = presets
             .iter()
-            .filter(|p| p.enabled && seen_names.insert(p.name.as_str()))
+            .filter(|p| {
+                // CR-0002 INV-2 / EDGE-2: ignore unsafe preset names so exported/ escapes are never probed.
+                p.enabled && is_safe_path_component(&p.name) && seen_names.insert(p.name.as_str())
+            })
             .collect();
 
         for photo in &self.photos {
@@ -709,6 +726,15 @@ impl Shoot {
             {
                 for &preset in &enabled_presets {
                     let expected_filename = export_filename(&photo.stem, preset.format);
+                    if !is_safe_path_component(&expected_filename) {
+                        continue;
+                    }
+                    // CR-0002 EDGE-3: skip unsafe existing tracked filename (matches run_exports refusal; never probe disk).
+                    if let Some(existing) = photo.exports.get(&preset.name)
+                        && !is_safe_path_component(&existing.filename)
+                    {
+                        continue;
+                    }
                     let out_dir = self.root.join("exported").join(&preset.name);
                     let is_up_to_date = photo.exports.get(&preset.name).is_some_and(|rec| {
                         !rec.fingerprint.is_empty()
@@ -722,7 +748,14 @@ impl Shoot {
                     }
                 }
             } else if !photo.exports.is_empty() {
-                count += photo.exports.len();
+                // CR-0002 EDGE-4: skip unsafe preset/filename keys in tracked exports.
+                count += photo
+                    .exports
+                    .iter()
+                    .filter(|(preset_name, rec)| {
+                        is_safe_path_component(preset_name) && is_safe_path_component(&rec.filename)
+                    })
+                    .count();
             }
         }
 
@@ -1487,5 +1520,51 @@ mod tests {
         assert_eq!(shoot.photos[1].stem, "IMG_EARLY_NAME");
         assert!(!shoot.manifest_dirty);
         assert!(!dir.path().join(".iv.json").exists());
+    }
+
+    #[test]
+    fn pending_change_count_skips_unsafe_paths_matching_execute_refusals() {
+        // CR-0002 INV-2 / EDGE-1 / EDGE-2 / EDGE-3 / EDGE-4
+        let dir = TempDir::new().unwrap();
+        write_jpeg(&dir.path().join("selected/IMG_1.JPG"), None);
+        write_jpeg(&dir.path().join("rejected/IMG_2.JPG"), None);
+
+        let mut presets = sample_presets();
+        presets[0].name = "../escape".to_string(); // EDGE-2: unsafe preset name
+
+        let mut shoot = open_shoot(dir.path()).unwrap();
+        // EDGE-1: unsafe stale export entries are ignored
+        shoot.stale_exports_to_clean = vec![
+            ("../bad".to_string(), "a.jpg".to_string()),
+            ("ok".to_string(), "../b.jpg".to_string()),
+        ];
+
+        // EDGE-3: Keep photo with safe enabled preset ("web") whose tracked filename is unsafe -> skipped
+        presets[1].enabled = true;
+        shoot.photos[0].exports.insert(
+            presets[1].name.clone(),
+            ExportRecord {
+                filename: "../../victim.jpg".to_string(),
+                fingerprint: "fp".to_string(),
+            },
+        );
+
+        // EDGE-4: Non-Keep photo with unsafe tracked preset key and unsafe tracked filename -> ignored
+        shoot.photos[1].exports.insert(
+            "../bad_preset".to_string(),
+            ExportRecord {
+                filename: "ok.jpg".to_string(),
+                fingerprint: "fp".to_string(),
+            },
+        );
+        shoot.photos[1].exports.insert(
+            presets[1].name.clone(),
+            ExportRecord {
+                filename: "../bad_file.jpg".to_string(),
+                fingerprint: "fp".to_string(),
+            },
+        );
+
+        assert_eq!(shoot.pending_change_count(&presets), 0);
     }
 }

@@ -1,6 +1,4 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -110,55 +108,9 @@ fn load_library_cache(cache_path: &Path) -> LibraryCacheFile {
 }
 
 fn save_library_cache_atomic(cache_path: &Path, cache: &LibraryCacheFile) -> std::io::Result<()> {
-    if let Some(parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let dir = cache_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = cache_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("library_cache.json");
-
-    let json = serde_json::to_string_pretty(cache).map_err(std::io::Error::other)?;
-    let pid = std::process::id();
-
-    for attempt in 0..16u32 {
-        let tmp_path = dir.join(format!(".{file_name}.{pid}.{attempt}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(json.as_bytes())?;
-                    file.write_all(b"\n")?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                if let Err(err) = std::fs::rename(&tmp_path, cache_path) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary library cache path",
-    ))
+    let mut bytes = serde_json::to_vec_pretty(cache).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    crate::fs_atomic::write_bytes_atomic(cache_path, &bytes, true)
 }
 
 fn format_rel_path(root: &Path, dir: &Path) -> String {

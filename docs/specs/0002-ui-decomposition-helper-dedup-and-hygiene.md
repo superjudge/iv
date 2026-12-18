@@ -240,21 +240,21 @@ None.
 
 | ID      | Enforced at (type/guard/code) | Verified by (test/check) | Status  |
 | ------- | ----------------------------- | ------------------------ | ------- |
-| INV-1   |                               |                          | pending |
-| INV-2   |                               |                          | pending |
+| INV-1   | `src/fs_atomic.rs` (`write_bytes_atomic`), callers in `config.rs`, `shoot/manifest.rs`, `shoot/library.rs`, `export.rs` | `fs_atomic::tests::{write_bytes_atomic_respects_create_parents_false_and_cleans_up_temp_files, write_bytes_atomic_supports_concurrent_writers_to_same_target}` | verified |
+| INV-2   | `src/shoot/mod.rs` (`Shoot::pending_change_count`, `is_safe_path_component` guards) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
 | INV-3   |                               |                          | pending |
 | INV-4   |                               |                          | pending |
 | INV-5   |                               |                          | pending |
 | INV-6   |                               |                          | pending |
 | INV-7   |                               |                          | pending |
 | INV-8   |                               |                          | pending |
-| EDGE-1  |                               |                          | pending |
-| EDGE-2  |                               |                          | pending |
-| EDGE-3  |                               |                          | pending |
-| EDGE-4  |                               |                          | pending |
-| EDGE-5  |                               |                          | pending |
-| EDGE-6  |                               |                          | pending |
-| EDGE-7  |                               |                          | pending |
+| EDGE-1  | `src/shoot/mod.rs` (`pending_change_count` stale filter) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
+| EDGE-2  | `src/shoot/mod.rs` (`pending_change_count` preset/filename filter) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
+| EDGE-3  | `src/shoot/mod.rs` (`pending_change_count` unsafe existing `rec.filename` guard) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
+| EDGE-4  | `src/shoot/mod.rs` (`pending_change_count` non-Keep/RAW export filter) | `shoot::tests::pending_change_count_skips_unsafe_paths_matching_execute_refusals` | verified |
+| EDGE-5  | `src/fs_atomic.rs` (`create_parents == false` branch) | `fs_atomic::tests::write_bytes_atomic_respects_create_parents_false_and_cleans_up_temp_files` | verified |
+| EDGE-6  | `src/fs_atomic.rs` (`resolve_target` `""` / `"/"` / `""` filename) | `fs_atomic::tests::write_bytes_atomic_handles_bare_filenames_and_rejects_paths_without_filename` | verified |
+| EDGE-7  | `src/fs_atomic.rs` (`TEMP_SEQ: AtomicU64` + 32 `create_new` attempts) | `fs_atomic::tests::write_bytes_atomic_supports_concurrent_writers_to_same_target` | verified |
 | EDGE-8  |                               |                          | pending |
 | EDGE-9  |                               |                          | pending |
 | EDGE-10 |                               |                          | pending |

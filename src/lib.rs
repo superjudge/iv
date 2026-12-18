@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod decode;
 pub mod export;
+pub(crate) mod fs_atomic;
 pub mod gpu;
 pub mod histogram;
 pub mod model;

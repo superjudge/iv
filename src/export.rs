@@ -1,7 +1,4 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use exif::{Field, In, Rational, Tag, Value};
@@ -20,8 +17,6 @@ use crate::config::{
 };
 use crate::decode::{DecodedImage, ExifGps, ExifHeader, decode_photo_file, read_exif_header};
 use crate::model::{EditParams, NormalizedTransform, apply_tone_srgb};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned while rendering, encoding, or writing exported images.
 #[derive(Debug, Error)]
@@ -688,47 +683,6 @@ pub fn build_clean_standard_exif(
     Ok(cursor.into_inner())
 }
 
-fn write_bytes_atomic(out_dir: &Path, filename: &str, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(out_dir)?;
-    let target = out_dir.join(filename);
-    let pid = std::process::id();
-
-    for attempt in 0..32u32 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = out_dir.join(format!(".{filename}.{pid}.{seq}.{attempt}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                if let Err(err) = std::fs::rename(&tmp_path, &target) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary export path",
-    ))
-}
-
 /// Renders and atomically writes a preset export for `src_jpeg` into `out_dir`, returning filename.
 pub fn export_photo_atomic(
     src_jpeg: &Path,
@@ -800,7 +754,7 @@ pub fn export_photo_atomic(
     };
 
     let filename = export_filename(stem, preset.format);
-    write_bytes_atomic(out_dir, &filename, &encoded)?;
+    crate::fs_atomic::write_bytes_atomic(&out_dir.join(&filename), &encoded, true)?;
     Ok(filename)
 }
 

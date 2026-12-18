@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 
 use chrono::NaiveDateTime;
@@ -88,50 +86,11 @@ pub fn load_manifest(shoot_root: &Path) -> Result<Option<Manifest>, ShootError> 
 
 /// Atomically writes `manifest` as pretty JSON to `<shoot_root>/.iv.json`.
 pub fn save_manifest_atomic(shoot_root: &Path, manifest: &Manifest) -> Result<(), ShootError> {
-    let json = serde_json::to_string_pretty(manifest)?;
+    let mut bytes = serde_json::to_vec_pretty(manifest)?;
+    bytes.push(b'\n');
     let target = shoot_root.join(MANIFEST_FILENAME);
-    let pid = std::process::id();
-
-    for attempt in 0..16u32 {
-        let tmp_name = if attempt == 0 {
-            format!("{MANIFEST_FILENAME}.tmp.{pid}")
-        } else {
-            format!("{MANIFEST_FILENAME}.tmp.{pid}.{attempt}")
-        };
-        let tmp_path = shoot_root.join(tmp_name);
-
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(json.as_bytes())?;
-                    file.write_all(b"\n")?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(ShootError::Io(err));
-                }
-                if let Err(err) = std::fs::rename(&tmp_path, &target) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(ShootError::Io(err));
-                }
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(ShootError::Io(err)),
-        }
-    }
-
-    Err(ShootError::Io(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary manifest path",
-    )))
+    crate::fs_atomic::write_bytes_atomic(&target, &bytes, false)?;
+    Ok(())
 }
 
 #[cfg(test)]
