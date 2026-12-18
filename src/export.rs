@@ -18,7 +18,7 @@ use crate::config::{
     DEFAULT_CANVAS_BACKGROUND_RGB, ExportFormat, ExportPreset, MAX_BORDER_PCT, parse_canvas_aspect,
     parse_hex_rgb,
 };
-use crate::decode::{DecodedImage, ExifHeader, decode_photo_file, read_exif_header};
+use crate::decode::{DecodedImage, ExifGps, ExifHeader, decode_photo_file, read_exif_header};
 use crate::model::{EditParams, NormalizedTransform, apply_tone_srgb};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -232,31 +232,86 @@ fn render_transformed_rgba(src: &DecodedImage, edit: &EditParams) -> DecodedImag
     }
 }
 
-fn resize_rgba_lanczos(img: &DecodedImage, dst_w: u32, dst_h: u32) -> DecodedImage {
+/// Maximum width or height supported for exported raster buffers (matches JPEG's `u16::MAX` limit).
+pub const MAX_EXPORT_DIMENSION: u32 = 65_535;
+
+fn checked_rgba_len(w: u32, h: u32) -> Result<usize, ExportError> {
+    if w == 0 || h == 0 || w > MAX_EXPORT_DIMENSION || h > MAX_EXPORT_DIMENSION {
+        return Err(ExportError::InvalidDimensions(format!(
+            "{w}x{h} outside 1..={MAX_EXPORT_DIMENSION}"
+        )));
+    }
+    usize::try_from(w)
+        .ok()
+        .and_then(|wu| usize::try_from(h).ok().and_then(|hu| wu.checked_mul(hu)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| ExportError::InvalidDimensions(format!("{w}x{h} RGBA size overflow")))
+}
+
+fn validate_crop_for_export(src: &DecodedImage, edit: &EditParams) -> Result<(), ExportError> {
+    let src_len = checked_rgba_len(src.width, src.height)?;
+    if src.rgba.len() < src_len {
+        return Err(ExportError::InvalidDimensions(format!(
+            "source buffer too short for {}x{}",
+            src.width, src.height
+        )));
+    }
+    if !edit.crop.cx.is_finite()
+        || !edit.crop.cy.is_finite()
+        || !edit.crop.w.is_finite()
+        || !edit.crop.h.is_finite()
+        || edit.crop.w <= 0.0
+        || edit.crop.h <= 0.0
+        || !edit.straighten_deg.is_finite()
+    {
+        return Err(ExportError::InvalidDimensions(
+            "non-finite or non-positive crop/straighten edit".to_string(),
+        ));
+    }
+    let tf = NormalizedTransform::from_edit(src.width, src.height, edit);
+    let (crop_w, crop_h) = tf.output_size(src.width, src.height);
+    let _ = checked_rgba_len(crop_w, crop_h)?;
+    Ok(())
+}
+
+fn resize_rgba_lanczos(
+    img: &DecodedImage,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<DecodedImage, ExportError> {
+    let expected_src = checked_rgba_len(img.width, img.height)?;
+    if img.rgba.len() < expected_src {
+        return Err(ExportError::InvalidDimensions(format!(
+            "source buffer shorter than {}x{} RGBA",
+            img.width, img.height
+        )));
+    }
+    let _ = checked_rgba_len(dst_w, dst_h)?;
     if img.width == dst_w && img.height == dst_h {
-        return DecodedImage {
+        return Ok(DecodedImage {
             width: img.width,
             height: img.height,
-            rgba: img.rgba.clone(),
-        };
+            rgba: img.rgba[..expected_src].to_vec(),
+        });
     }
-    if let Ok(src_view) = ImageRef::new(img.width, img.height, &img.rgba, PixelType::U8x4) {
-        let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
-        let mut resizer = Resizer::new();
-        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-        if resizer.resize(&src_view, &mut dst_view, &options).is_ok() {
-            return DecodedImage {
-                width: dst_w,
-                height: dst_h,
-                rgba: dst_view.into_vec(),
-            };
-        }
-    }
-    DecodedImage {
-        width: img.width,
-        height: img.height,
-        rgba: img.rgba.clone(),
-    }
+    let src_view = ImageRef::new(
+        img.width,
+        img.height,
+        &img.rgba[..expected_src],
+        PixelType::U8x4,
+    )
+    .map_err(|e| ExportError::InvalidDimensions(e.to_string()))?;
+    let mut dst_view = Image::new(dst_w, dst_h, PixelType::U8x4);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    resizer
+        .resize(&src_view, &mut dst_view, &options)
+        .map_err(|e| ExportError::InvalidDimensions(e.to_string()))?;
+    Ok(DecodedImage {
+        width: dst_w,
+        height: dst_h,
+        rgba: dst_view.into_vec(),
+    })
 }
 
 fn scaled_dimensions_for_long_edge(w: u32, h: u32, max_long_edge: u32) -> (u32, u32) {
@@ -286,7 +341,7 @@ pub fn render_to_rgba(src: &DecodedImage, edit: &EditParams, max_long_edge: u32)
     }
     let (dst_w, dst_h) =
         scaled_dimensions_for_long_edge(transformed.width, transformed.height, max_long_edge);
-    resize_rgba_lanczos(&transformed, dst_w, dst_h)
+    resize_rgba_lanczos(&transformed, dst_w, dst_h).unwrap_or(transformed)
 }
 
 fn canvas_dimensions_for_aspect(aw: u32, ah: u32, long_edge: u32) -> (u32, u32) {
@@ -337,16 +392,15 @@ pub fn render_for_preset(
         )));
     }
 
-    if canvas_aspect.is_none() && preset.border_pct == 0 {
-        return Ok(render_to_rgba(src, edit, preset.max_long_edge));
-    }
-
+    validate_crop_for_export(src, edit)?;
     let cropped = render_transformed_rgba(src, edit);
-    if cropped.width == 0 || cropped.height == 0 {
-        return Err(ExportError::InvalidDimensions(format!(
-            "{}x{}",
-            cropped.width, cropped.height
-        )));
+    let _ = checked_rgba_len(cropped.width, cropped.height)?;
+
+    if canvas_aspect.is_none() && preset.border_pct == 0 {
+        let (dst_w, dst_h) =
+            scaled_dimensions_for_long_edge(cropped.width, cropped.height, preset.max_long_edge);
+        let _ = checked_rgba_len(dst_w, dst_h)?;
+        return resize_rgba_lanczos(&cropped, dst_w, dst_h);
     }
 
     let (canvas_w, canvas_h) = match canvas_aspect {
@@ -365,17 +419,35 @@ pub fn render_for_preset(
                 let r = f64::from(preset.border_pct) / 100.0;
                 let inner_w_factor = w_scale - 2.0 * r * short_scale;
                 let inner_h_factor = h_scale - 2.0 * r * short_scale;
-                let mut candidate = (f64::from(cropped.width) / inner_w_factor)
+                if inner_w_factor <= 0.0 || inner_h_factor <= 0.0 {
+                    return Err(ExportError::InvalidDimensions(
+                        "canvas inner factors must be positive".to_string(),
+                    ));
+                }
+                let required = (f64::from(cropped.width) / inner_w_factor)
                     .max(f64::from(cropped.height) / inner_h_factor)
                     .ceil()
-                    .max(1.0) as u32;
+                    .max(1.0);
+                if !required.is_finite() || required > f64::from(MAX_EXPORT_DIMENSION) {
+                    return Err(ExportError::InvalidDimensions(format!(
+                        "required canvas long edge {required} exceeds {MAX_EXPORT_DIMENSION}"
+                    )));
+                }
+                let mut candidate = required as u32;
                 loop {
                     let (cw, ch) = canvas_dimensions_for_aspect(aw, ah, candidate);
                     let m = compute_canvas_margin(cw, ch, preset.border_pct);
-                    if cw - 2 * m >= cropped.width && ch - 2 * m >= cropped.height {
+                    if cw.saturating_sub(2 * m) >= cropped.width
+                        && ch.saturating_sub(2 * m) >= cropped.height
+                    {
                         break candidate;
                     }
-                    candidate = candidate.saturating_add(1);
+                    if candidate >= MAX_EXPORT_DIMENSION {
+                        return Err(ExportError::InvalidDimensions(format!(
+                            "required canvas long edge exceeds {MAX_EXPORT_DIMENSION}"
+                        )));
+                    }
+                    candidate += 1;
                 }
             };
             canvas_dimensions_for_aspect(aw, ah, target_long)
@@ -385,9 +457,15 @@ pub fn render_for_preset(
         }
     };
 
+    let canvas_rgba_len = checked_rgba_len(canvas_w, canvas_h)?;
     let margin = compute_canvas_margin(canvas_w, canvas_h, preset.border_pct);
-    let inner_w = canvas_w - 2 * margin;
-    let inner_h = canvas_h - 2 * margin;
+    let inner_w = canvas_w.saturating_sub(2 * margin);
+    let inner_h = canvas_h.saturating_sub(2 * margin);
+    if inner_w == 0 || inner_h == 0 {
+        return Err(ExportError::InvalidDimensions(format!(
+            "canvas inner region {inner_w}x{inner_h} is empty"
+        )));
+    }
 
     let scale = (f64::from(inner_w) / f64::from(cropped.width))
         .min(f64::from(inner_h) / f64::from(cropped.height));
@@ -398,9 +476,24 @@ pub fn render_for_preset(
         .round()
         .clamp(1.0, f64::from(inner_h)) as u32;
 
-    let fitted = resize_rgba_lanczos(&cropped, dst_w, dst_h);
+    let fitted = resize_rgba_lanczos(&cropped, dst_w, dst_h)?;
 
-    let mut rgba = vec![0u8; canvas_w as usize * canvas_h as usize * 4];
+    let offset_x = canvas_w.checked_sub(fitted.width).ok_or_else(|| {
+        ExportError::InvalidDimensions(format!(
+            "fitted width {} exceeds canvas width {canvas_w}",
+            fitted.width
+        ))
+    })? as usize
+        / 2;
+    let offset_y = canvas_h.checked_sub(fitted.height).ok_or_else(|| {
+        ExportError::InvalidDimensions(format!(
+            "fitted height {} exceeds canvas height {canvas_h}",
+            fitted.height
+        ))
+    })? as usize
+        / 2;
+
+    let mut rgba = vec![0u8; canvas_rgba_len];
     for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = bg_rgb[0];
         px[1] = bg_rgb[1];
@@ -408,8 +501,6 @@ pub fn render_for_preset(
         px[3] = 255;
     }
 
-    let offset_x = ((canvas_w - fitted.width) / 2) as usize;
-    let offset_y = ((canvas_h - fitted.height) / 2) as usize;
     let canvas_stride = canvas_w as usize * 4;
     let row_bytes = fitted.width as usize * 4;
     for y in 0..fitted.height as usize {
@@ -461,15 +552,13 @@ fn push_trimmed_ascii(fields: &mut Vec<Field>, tag: Tag, value: &Option<String>)
     }
 }
 
-/// Builds a clean little-endian TIFF/EXIF payload with `Orientation = 1`, no thumbnail, and no GPS.
+/// Builds a clean little-endian TIFF/EXIF payload with `Orientation = 1`, no thumbnail,
+/// and optional GPS preservation (`strip_gps == false`).
 pub fn build_clean_standard_exif(
     header: &ExifHeader,
     strip_gps: bool,
 ) -> Result<Vec<u8>, ExportError> {
-    // ExifHeader intentionally carries no GPS coordinates; clean rebuilt EXIF never emits GPS tags.
-    let _ = strip_gps;
-
-    let mut fields = Vec::with_capacity(10);
+    let mut fields = Vec::with_capacity(16);
     fields.push(Field {
         tag: Tag::Orientation,
         ifd_num: In::PRIMARY,
@@ -539,6 +628,53 @@ pub fn build_clean_standard_exif(
             ifd_num: In::PRIMARY,
             value: Value::Rational(vec![rational_from_f32(focal)]),
         });
+    }
+
+    if !strip_gps && let Some(gps) = header.gps.as_ref().and_then(ExifGps::sanitized) {
+        if let (Some(lat_ref), Some(lat)) = (&gps.latitude_ref, gps.latitude) {
+            fields.push(Field {
+                tag: Tag::GPSLatitudeRef,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![lat_ref.as_bytes().to_vec()]),
+            });
+            fields.push(Field {
+                tag: Tag::GPSLatitude,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(
+                    lat.iter()
+                        .map(|&(num, denom)| Rational::from((num, denom)))
+                        .collect(),
+                ),
+            });
+        }
+        if let (Some(lon_ref), Some(lon)) = (&gps.longitude_ref, gps.longitude) {
+            fields.push(Field {
+                tag: Tag::GPSLongitudeRef,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![lon_ref.as_bytes().to_vec()]),
+            });
+            fields.push(Field {
+                tag: Tag::GPSLongitude,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(
+                    lon.iter()
+                        .map(|&(num, denom)| Rational::from((num, denom)))
+                        .collect(),
+                ),
+            });
+        }
+        if let (Some(alt_ref), Some(alt)) = (gps.altitude_ref, gps.altitude) {
+            fields.push(Field {
+                tag: Tag::GPSAltitudeRef,
+                ifd_num: In::PRIMARY,
+                value: Value::Byte(vec![alt_ref]),
+            });
+            fields.push(Field {
+                tag: Tag::GPSAltitude,
+                ifd_num: In::PRIMARY,
+                value: Value::Rational(vec![Rational::from(alt)]),
+            });
+        }
     }
 
     let mut writer = exif::experimental::Writer::new();
@@ -1063,6 +1199,7 @@ mod tests {
                 iso: Some(102_400),
                 copyright: Some("Studio".to_string()),
             },
+            gps: None,
         };
         let raw = build_clean_standard_exif(&full, false).unwrap();
         let parsed = Reader::new().read_raw(raw).unwrap();
@@ -1092,6 +1229,7 @@ mod tests {
                 lens: Some("XF\0 35mm".to_string()),
                 ..Default::default()
             },
+            gps: None,
         };
         let raw = build_clean_standard_exif(&header, true).unwrap();
         let parsed = Reader::new().read_raw(raw).unwrap();
@@ -1419,5 +1557,272 @@ mod tests {
         let header = read_exif_header(&out_path);
         assert_eq!(header.orientation, 1);
         assert_eq!(header.summary.make.as_deref(), Some("RICOH"));
+    }
+
+    // CR-0001 INV-4, EDGE-1, EDGE-2, EDGE-3, EDGE-4
+    #[test]
+    fn strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif() {
+        let dir = TempDir::new().unwrap();
+        let out_dir = dir.path().join("out");
+        let src_gps_path = dir.path().join("with_gps.JPG");
+        let src_no_gps_path = dir.path().join("without_gps.JPG");
+        let rgb = vec![120u8; 24 * 16 * 3];
+
+        let with_gps_bytes = make_rgb_jpeg_with_exif(
+            24,
+            16,
+            &rgb,
+            vec![
+                Field {
+                    tag: Tag::Orientation,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Short(vec![6]),
+                },
+                Field {
+                    tag: Tag::Make,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"FUJIFILM".to_vec()]),
+                },
+                Field {
+                    tag: Tag::GPSLatitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"N".to_vec()]),
+                },
+                Field {
+                    tag: Tag::GPSLatitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![
+                        Rational::from((59, 1)),
+                        Rational::from((20, 1)),
+                        Rational::from((15, 1)),
+                    ]),
+                },
+                Field {
+                    tag: Tag::GPSLongitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Ascii(vec![b"E".to_vec()]),
+                },
+                Field {
+                    tag: Tag::GPSLongitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![
+                        Rational::from((18, 1)),
+                        Rational::from((4, 1)),
+                        Rational::from((10, 1)),
+                    ]),
+                },
+                Field {
+                    tag: Tag::GPSAltitudeRef,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Byte(vec![0]),
+                },
+                Field {
+                    tag: Tag::GPSAltitude,
+                    ifd_num: In::PRIMARY,
+                    value: Value::Rational(vec![Rational::from((42, 1))]),
+                },
+            ],
+        );
+        std::fs::write(&src_gps_path, &with_gps_bytes).unwrap();
+
+        let no_gps_bytes = make_rgb_jpeg_with_exif(
+            24,
+            16,
+            &rgb,
+            vec![Field {
+                tag: Tag::Make,
+                ifd_num: In::PRIMARY,
+                value: Value::Ascii(vec![b"RICOH".to_vec()]),
+            }],
+        );
+        std::fs::write(&src_no_gps_path, &no_gps_bytes).unwrap();
+
+        // EDGE-1: keep_exif = true, strip_gps = false with valid GPS
+        let mut keep_gps_preset = framed_preset(None, None, 0, 200);
+        keep_gps_preset.strip_gps = false;
+        let f1 = export_photo_atomic(
+            &src_gps_path,
+            &EditParams::default(),
+            &keep_gps_preset,
+            &out_dir,
+            "edge1",
+        )
+        .unwrap();
+        let h1 = read_exif_header(&out_dir.join(f1));
+        assert_eq!(h1.orientation, 1);
+        assert_eq!(h1.summary.make.as_deref(), Some("FUJIFILM"));
+        assert_eq!(
+            h1.gps,
+            Some(ExifGps {
+                latitude_ref: Some("N".to_string()),
+                latitude: Some([(59, 1), (20, 1), (15, 1)]),
+                longitude_ref: Some("E".to_string()),
+                longitude: Some([(18, 1), (4, 1), (10, 1)]),
+                altitude_ref: Some(0),
+                altitude: Some((42, 1)),
+            })
+        );
+
+        // strip_gps = true omits all GPS tags
+        let mut strip_preset = keep_gps_preset.clone();
+        strip_preset.strip_gps = true;
+        let f_strip = export_photo_atomic(
+            &src_gps_path,
+            &EditParams::default(),
+            &strip_preset,
+            &out_dir,
+            "stripped",
+        )
+        .unwrap();
+        let h_strip = read_exif_header(&out_dir.join(f_strip));
+        assert_eq!(h_strip.gps, None);
+
+        // EDGE-2: keep_exif = true, strip_gps = false with no GPS or default ExifGps emits no GPS IFD
+        let f2 = export_photo_atomic(
+            &src_no_gps_path,
+            &EditParams::default(),
+            &keep_gps_preset,
+            &out_dir,
+            "edge2",
+        )
+        .unwrap();
+        let h2 = read_exif_header(&out_dir.join(f2));
+        assert_eq!(h2.gps, None);
+        let raw_empty_gps = build_clean_standard_exif(
+            &ExifHeader {
+                gps: Some(ExifGps::default()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let parsed_empty = Reader::new().read_raw(raw_empty_gps).unwrap();
+        assert!(
+            parsed_empty
+                .get_field(Tag::GPSInfoIFDPointer, In::PRIMARY)
+                .is_none()
+        );
+
+        // EDGE-3: partial/invalid GPS pairs dropped individually while valid pair survives
+        let partial_raw = build_clean_standard_exif(
+            &ExifHeader {
+                gps: Some(ExifGps {
+                    latitude_ref: Some("s\0 ".to_string()),
+                    latitude: Some([(10, 1), (20, 1), (30, 1)]),
+                    longitude_ref: Some("Q".to_string()),
+                    longitude: Some([(1, 1), (2, 1), (3, 0)]),
+                    altitude_ref: Some(99),
+                    altitude: Some((5, 1)),
+                }),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let parsed_partial = Reader::new().read_raw(partial_raw).unwrap();
+        assert!(
+            parsed_partial
+                .get_field(Tag::GPSLatitude, In::PRIMARY)
+                .is_some()
+        );
+        assert!(
+            parsed_partial
+                .get_field(Tag::GPSLongitude, In::PRIMARY)
+                .is_none()
+        );
+        assert!(
+            parsed_partial
+                .get_field(Tag::GPSAltitude, In::PRIMARY)
+                .is_none()
+        );
+
+        // EDGE-4: keep_exif = false, strip_gps = false omits EXIF completely
+        let mut no_exif_preset = keep_gps_preset;
+        no_exif_preset.keep_exif = false;
+        let f4 = export_photo_atomic(
+            &src_gps_path,
+            &EditParams::default(),
+            &no_exif_preset,
+            &out_dir,
+            "edge4",
+        )
+        .unwrap();
+        let bytes4 = std::fs::read(out_dir.join(f4)).unwrap();
+        let jpg4 = Jpeg::from_bytes(bytes4.into()).unwrap();
+        assert!(jpg4.exif().is_none());
+    }
+
+    // CR-0001 INV-3, EDGE-13
+    #[test]
+    fn render_for_preset_bounds_extreme_dimensions_and_preserves_40_to_1_framing() {
+        let img = DecodedImage {
+            width: 100,
+            height: 100,
+            rgba: vec![128; 100 * 100 * 4],
+        };
+
+        // EDGE-13(a): max_long_edge = 0 with extreme 100_000_000:1 aspect terminates immediately with Err
+        let err_extreme = render_for_preset(
+            &img,
+            &EditParams::default(),
+            &framed_preset(Some("100000000:1"), None, 0, 0),
+        );
+        assert!(matches!(
+            err_extreme,
+            Err(ExportError::InvalidDimensions(_))
+        ));
+
+        // EDGE-13(b): max_long_edge = u32::MAX with 1:1 canvas terminates with Err (no overflow/OOM)
+        let err_u32_max = render_for_preset(
+            &img,
+            &EditParams::default(),
+            &framed_preset(Some("1:1"), None, 0, u32::MAX),
+        );
+        assert!(matches!(
+            err_u32_max,
+            Err(ExportError::InvalidDimensions(_))
+        ));
+
+        // EDGE-13(c): infinite and huge CropRect rejected before allocation
+        let inf_edit = EditParams {
+            crop: crate::model::CropRect {
+                cx: 0.5,
+                cy: 0.5,
+                w: f32::INFINITY,
+                h: f32::INFINITY,
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            render_for_preset(&img, &inf_edit, &framed_preset(None, None, 0, 0)),
+            Err(ExportError::InvalidDimensions(_))
+        ));
+        let huge_edit = EditParams {
+            crop: crate::model::CropRect {
+                cx: 0.5,
+                cy: 0.5,
+                w: 1e9,
+                h: 1e9,
+            },
+            ..Default::default()
+        };
+        assert!(matches!(
+            render_for_preset(&img, &huge_edit, &framed_preset(None, None, 0, 0)),
+            Err(ExportError::InvalidDimensions(_))
+        ));
+
+        // EDGE-13(d): 10x11 with 40:1, border_pct = 45, max_long_edge = 0 still succeeds at 4420x111
+        let small = DecodedImage {
+            width: 10,
+            height: 11,
+            rgba: vec![200; 10 * 11 * 4],
+        };
+        let rendered = render_for_preset(
+            &small,
+            &EditParams::default(),
+            &framed_preset(Some("40:1"), None, 45, 0),
+        )
+        .unwrap();
+        assert_eq!((rendered.width, rendered.height), (4420, 111));
     }
 }

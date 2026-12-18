@@ -253,8 +253,8 @@ None.
 | ------- | ----------------------------- | ------------------------ | ------- |
 | INV-1   | `src/config.rs` (`parse_hex_rgb` ASCII hex guard)                          | `config::tests::parse_hex_rgb_rejects_non_ascii_and_signs_without_panicking`                 | verified |
 | INV-2   | `src/config.rs` (`is_safe_path_component`), `src/shoot/execute.rs`          | `execute::tests::execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files`, `config::tests::unsafe_preset_name_triggers_validation_warning_without_dropping_valid_presets` | verified |
-| INV-3   |                               |                          | pending |
-| INV-4   |                               |                          | pending |
+| INV-3   | `src/export.rs` (`MAX_EXPORT_DIMENSION`, `checked_rgba_len`, `validate_crop_for_export`, `render_for_preset`) | `export::tests::render_for_preset_bounds_extreme_dimensions_and_preserves_40_to_1_framing` | verified |
+| INV-4   | `src/decode/mod.rs` (`ExifGps::sanitized`), `src/export.rs` (`build_clean_standard_exif`) | `decode::tests::reads_and_sanitizes_gps_exif_pairs_and_drops_invalid_or_unpaired_tags`, `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` | verified |
 | INV-5   | `src/shoot/manifest.rs` (`Manifest.stale_exports`), `src/shoot/mod.rs`, `src/shoot/execute.rs` | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore` | verified |
 | INV-6   |                               |                          | pending |
 | INV-7   |                               |                          | pending |
@@ -268,10 +268,10 @@ None.
 | TR-5    |                               |                          | pending |
 | TR-6    | `src/shoot/manifest.rs`, `src/shoot/mod.rs` (`to_manifest`/`seed_stale_exports`), `src/shoot/execute.rs` (`run_cleanup` before `run_exports`) | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore` | verified |
 | TR-7    | `src/shoot/execute.rs` (`run_exports`, `clean_one_tracked_export`)          | `execute::tests::execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files` | verified |
-| EDGE-1  |                               |                          | pending |
-| EDGE-2  |                               |                          | pending |
-| EDGE-3  |                               |                          | pending |
-| EDGE-4  |                               |                          | pending |
+| EDGE-1  | `src/decode/mod.rs` (`ExifGps`), `src/export.rs` (`build_clean_standard_exif`) | `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` (`edge1`) | verified |
+| EDGE-2  | `src/decode/mod.rs` (`ExifGps::sanitized`), `src/export.rs` (`build_clean_standard_exif`) | `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` (`edge2` + empty `ExifGps::default()`) | verified |
+| EDGE-3  | `src/decode/mod.rs` (`ExifGps::sanitized`), `src/export.rs` (`build_clean_standard_exif`) | `decode::tests::reads_and_sanitizes_gps_exif_pairs_and_drops_invalid_or_unpaired_tags`, `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` | verified |
+| EDGE-4  | `src/export.rs` (`export_photo_atomic` `keep_exif` gate)                    | `export::tests::strip_gps_false_preserves_sanitized_gps_and_respects_keep_exif` (`edge4`) | verified |
 | EDGE-5  |                               |                          | pending |
 | EDGE-6  |                               |                          | pending |
 | EDGE-7  |                               |                          | pending |
@@ -280,7 +280,7 @@ None.
 | EDGE-10 |                               |                          | pending |
 | EDGE-11 | `src/config.rs` (`parse_hex_rgb`)                                           | `config::tests::parse_hex_rgb_rejects_non_ascii_and_signs_without_panicking`                 | verified |
 | EDGE-12 | `src/config.rs` (`is_safe_path_component`), `src/shoot/execute.rs`          | `execute::tests::execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files` | verified |
-| EDGE-13 |                               |                          | pending |
+| EDGE-13 | `src/export.rs` (`render_for_preset`, `validate_crop_for_export`, `checked_rgba_len`) | `export::tests::render_for_preset_bounds_extreme_dimensions_and_preserves_40_to_1_framing` | verified |
 | EDGE-14 | `src/shoot/manifest.rs`, `src/shoot/mod.rs`, `src/shoot/execute.rs`         | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore`, `manifest::tests::save_manifest_atomic_writes_pretty_json_and_roundtrips_without_leftover_temps`, `manifest::tests::partial_manifest_json_uses_safe_defaults` | verified |
 | EDGE-15 |                               |                          | pending |
 | EDGE-16 |                               |                          | pending |
