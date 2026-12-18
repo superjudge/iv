@@ -251,11 +251,11 @@ None.
 
 | ID      | Enforced at (type/guard/code) | Verified by (test/check) | Status  |
 | ------- | ----------------------------- | ------------------------ | ------- |
-| INV-1   |                               |                          | pending |
-| INV-2   |                               |                          | pending |
+| INV-1   | `src/config.rs` (`parse_hex_rgb` ASCII hex guard)                          | `config::tests::parse_hex_rgb_rejects_non_ascii_and_signs_without_panicking`                 | verified |
+| INV-2   | `src/config.rs` (`is_safe_path_component`), `src/shoot/execute.rs`          | `execute::tests::execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files`, `config::tests::unsafe_preset_name_triggers_validation_warning_without_dropping_valid_presets` | verified |
 | INV-3   |                               |                          | pending |
 | INV-4   |                               |                          | pending |
-| INV-5   |                               |                          | pending |
+| INV-5   | `src/shoot/manifest.rs` (`Manifest.stale_exports`), `src/shoot/mod.rs`, `src/shoot/execute.rs` | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore` | verified |
 | INV-6   |                               |                          | pending |
 | INV-7   |                               |                          | pending |
 | INV-8   |                               |                          | pending |
@@ -266,8 +266,8 @@ None.
 | TR-3    |                               |                          | pending |
 | TR-4    |                               |                          | pending |
 | TR-5    |                               |                          | pending |
-| TR-6    |                               |                          | pending |
-| TR-7    |                               |                          | pending |
+| TR-6    | `src/shoot/manifest.rs`, `src/shoot/mod.rs` (`to_manifest`/`seed_stale_exports`), `src/shoot/execute.rs` (`run_cleanup` before `run_exports`) | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore` | verified |
+| TR-7    | `src/shoot/execute.rs` (`run_exports`, `clean_one_tracked_export`)          | `execute::tests::execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files` | verified |
 | EDGE-1  |                               |                          | pending |
 | EDGE-2  |                               |                          | pending |
 | EDGE-3  |                               |                          | pending |
@@ -278,10 +278,10 @@ None.
 | EDGE-8  |                               |                          | pending |
 | EDGE-9  |                               |                          | pending |
 | EDGE-10 |                               |                          | pending |
-| EDGE-11 |                               |                          | pending |
-| EDGE-12 |                               |                          | pending |
+| EDGE-11 | `src/config.rs` (`parse_hex_rgb`)                                           | `config::tests::parse_hex_rgb_rejects_non_ascii_and_signs_without_panicking`                 | verified |
+| EDGE-12 | `src/config.rs` (`is_safe_path_component`), `src/shoot/execute.rs`          | `execute::tests::execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files` | verified |
 | EDGE-13 |                               |                          | pending |
-| EDGE-14 |                               |                          | pending |
+| EDGE-14 | `src/shoot/manifest.rs`, `src/shoot/mod.rs`, `src/shoot/execute.rs`         | `execute::tests::stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore`, `manifest::tests::save_manifest_atomic_writes_pretty_json_and_roundtrips_without_leftover_temps`, `manifest::tests::partial_manifest_json_uses_safe_defaults` | verified |
 | EDGE-15 |                               |                          | pending |
 | EDGE-16 |                               |                          | pending |
 | EDGE-17 |                               |                          | pending |

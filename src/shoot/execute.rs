@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::config::ExportPreset;
+use crate::config::{ExportPreset, is_safe_path_component};
 use crate::export::{compute_export_fingerprint, export_filename, export_photo_atomic};
 use crate::model::{EditParams, FolderSlot, Mark};
 use crate::shoot::manifest::ExportRecord;
@@ -323,10 +323,20 @@ fn run_exports(
     progress: &Option<crossbeam_channel::Sender<ExecuteProgress>>,
 ) {
     let mut seen_names = HashSet::new();
-    let enabled_presets: Vec<&ExportPreset> = presets
-        .iter()
-        .filter(|p| p.enabled && seen_names.insert(p.name.as_str()))
-        .collect();
+    let mut enabled_presets = Vec::new();
+    for preset in presets {
+        if !preset.enabled || !seen_names.insert(preset.name.as_str()) {
+            continue;
+        }
+        if !is_safe_path_component(&preset.name) {
+            summary.errors.push(format!(
+                "refusing unsafe export preset name {:?}",
+                preset.name
+            ));
+            continue;
+        }
+        enabled_presets.push(preset);
+    }
 
     if enabled_presets.is_empty() {
         return;
@@ -343,6 +353,28 @@ fn run_exports(
         };
 
         for &preset in &enabled_presets {
+            let expected_filename = export_filename(&photo.stem, preset.format);
+            if !is_safe_path_component(&expected_filename) {
+                summary.errors.push(format!(
+                    "refusing unsafe export filename {:?} for '{}' ({})",
+                    expected_filename, photo.stem, preset.name
+                ));
+                continue;
+            }
+            let old_filename = photo
+                .exports
+                .get(&preset.name)
+                .and_then(|rec| (rec.filename != expected_filename).then(|| rec.filename.clone()));
+            if let Some(ref old_name) = old_filename
+                && !is_safe_path_component(old_name)
+            {
+                summary.errors.push(format!(
+                    "refusing unsafe stale export filename {:?} for '{}' ({})",
+                    old_name, photo.stem, preset.name
+                ));
+                continue;
+            }
+
             let fingerprint = match compute_export_fingerprint(src_jpeg, &photo.edit, preset) {
                 Ok(fp) => fp,
                 Err(err) => {
@@ -354,7 +386,6 @@ fn run_exports(
                 }
             };
 
-            let expected_filename = export_filename(&photo.stem, preset.format);
             let out_dir = shoot.root.join("exported").join(&preset.name);
             let is_up_to_date = photo.exports.get(&preset.name).is_some_and(|rec| {
                 !rec.fingerprint.is_empty()
@@ -367,11 +398,6 @@ fn run_exports(
                 summary.skipped += 1;
                 continue;
             }
-
-            let old_filename = photo
-                .exports
-                .get(&preset.name)
-                .and_then(|rec| (rec.filename != expected_filename).then(|| rec.filename.clone()));
 
             jobs.push(ExportJob {
                 photo_idx,
@@ -451,6 +477,12 @@ fn clean_one_tracked_export(
     summary: &mut ExecuteSummary,
     manifest_dirty: &mut bool,
 ) -> bool {
+    if !is_safe_path_component(preset_name) || !is_safe_path_component(filename) {
+        summary.errors.push(format!(
+            "refusing unsafe stale export path ({preset_name:?}, {filename:?})"
+        ));
+        return false;
+    }
     let path = root.join("exported").join(preset_name).join(filename);
     match std::fs::remove_file(&path) {
         Ok(()) => {
@@ -538,8 +570,8 @@ pub fn execute_shoot(
 
     let mut summary = ExecuteSummary::default();
     run_moves(shoot, &mut summary, &progress);
-    run_exports(shoot, presets, &mut summary, &progress);
     run_cleanup(shoot, &mut summary, &progress);
+    run_exports(shoot, presets, &mut summary, &progress);
 
     shoot.save_if_dirty()?;
     Ok(summary)
@@ -551,7 +583,8 @@ mod tests {
     use crate::config::{ExportFormat, ExportPreset};
     use crate::model::{EditParams, FolderSlot, Mark};
     use crate::shoot::manifest::{
-        MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, save_manifest_atomic,
+        MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, StaleExportRecord,
+        load_manifest, save_manifest_atomic,
     };
     use crate::shoot::open_shoot;
     use jpeg_encoder::{ColorType, Encoder};
@@ -715,6 +748,7 @@ mod tests {
             &Manifest {
                 version: MANIFEST_VERSION,
                 photos,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -831,5 +865,169 @@ mod tests {
         let s2 = execute_shoot(&mut shoot, &presets, None).unwrap();
         assert_eq!(s2.exported, 1);
         assert_eq!(s2.skipped, 1);
+    }
+
+    // CR-0001 INV-2, TR-7, EDGE-12
+    #[test]
+    fn execute_refuses_unsafe_export_preset_and_manifest_paths_without_mutating_outside_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_test_jpeg(&root.join("selected/A.JPG"), 110);
+        let victim = root.join("victim.txt");
+        std::fs::write(&victim, b"do not delete").unwrap();
+        let victim_sibling = root.join("selected/sibling.txt");
+        std::fs::write(&victim_sibling, b"keep sibling").unwrap();
+
+        let mut a_exports = BTreeMap::new();
+        a_exports.insert(
+            "social".to_string(),
+            ExportRecord {
+                filename: "../../victim.txt".to_string(),
+                fingerprint: "old".to_string(),
+            },
+        );
+        a_exports.insert(
+            "../selected".to_string(),
+            ExportRecord {
+                filename: "sibling.txt".to_string(),
+                fingerprint: "old".to_string(),
+            },
+        );
+        let mut photos = BTreeMap::new();
+        photos.insert(
+            "a".to_string(),
+            PhotoRecord {
+                stem: "A".to_string(),
+                mark: Mark::Keep,
+                last_executed_folder: Some(FolderSlot::Selected),
+                exports: a_exports.clone(),
+                ..Default::default()
+            },
+        );
+        save_manifest_atomic(
+            root,
+            &Manifest {
+                version: MANIFEST_VERSION,
+                photos,
+                stale_exports: vec![
+                    StaleExportRecord {
+                        preset: "social".to_string(),
+                        filename: "../../victim.txt".to_string(),
+                    },
+                    StaleExportRecord {
+                        preset: "social".to_string(),
+                        filename: victim.to_string_lossy().into_owned(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        let presets = vec![
+            ExportPreset {
+                name: "../selected".to_string(),
+                format: ExportFormat::Jpeg,
+                max_long_edge: 64,
+                quality: 85,
+                keep_exif: false,
+                strip_gps: true,
+                enabled: true,
+                canvas_aspect: None,
+                background: None,
+                border_pct: 0,
+            },
+            ExportPreset {
+                name: "social".to_string(),
+                format: ExportFormat::Jpeg,
+                max_long_edge: 64,
+                quality: 85,
+                keep_exif: false,
+                strip_gps: true,
+                enabled: true,
+                canvas_aspect: None,
+                background: None,
+                border_pct: 0,
+            },
+        ];
+
+        let summary = execute_shoot(&mut shoot, &presets, None).unwrap();
+        assert!(
+            summary.errors.len() >= 4,
+            "expected errors for unsafe preset/old_filename/stale_exports, got {:?}",
+            summary.errors
+        );
+        assert_eq!(summary.exported, 0);
+        assert_eq!(summary.removed_exports, 0);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"do not delete");
+        assert_eq!(std::fs::read(&victim_sibling).unwrap(), b"keep sibling");
+        assert!(!root.join("selected/A.jpg").exists());
+        assert!(!root.join("exported/social/A.jpg").exists());
+        assert!(!shoot.manifest_dirty);
+        assert_eq!(shoot.photos[0].exports, a_exports);
+    }
+
+    // CR-0001 INV-5, TR-6, EDGE-14
+    #[test]
+    fn stale_exports_survive_autosave_and_cleanup_runs_before_reexport_on_restore() {
+        // Case A: delete OLD.JPG -> auto-save via NEW.JPG mark -> reopen -> execute cleans OLD.jpg
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_test_jpeg(&root.join("selected/OLD.JPG"), 90);
+        write_test_jpeg(&root.join("NEW.JPG"), 120);
+        let presets = test_presets();
+
+        let mut shoot = open_shoot(root).unwrap();
+        execute_shoot(&mut shoot, &presets, None).unwrap();
+        assert!(root.join("exported/social/OLD.jpg").is_file());
+
+        std::fs::remove_file(root.join("selected/OLD.JPG")).unwrap();
+        let mut shoot2 = open_shoot(root).unwrap();
+        let idx_new = shoot2.photos.iter().position(|p| p.stem == "NEW").unwrap();
+        shoot2.set_mark(idx_new, Mark::Keep);
+        shoot2.save_if_dirty().unwrap();
+
+        let manifest_mid = load_manifest(root).unwrap().unwrap();
+        assert_eq!(
+            manifest_mid.stale_exports,
+            vec![StaleExportRecord {
+                preset: "social".to_string(),
+                filename: "OLD.jpg".to_string(),
+            }]
+        );
+
+        let mut shoot3 = open_shoot(root).unwrap();
+        let s3 = execute_shoot(&mut shoot3, &presets, None).unwrap();
+        assert_eq!(s3.removed_exports, 1);
+        assert!(!root.join("exported/social/OLD.jpg").exists());
+        assert!(shoot3.stale_exports_to_clean.is_empty());
+        let manifest_end = load_manifest(root).unwrap().unwrap();
+        assert!(manifest_end.stale_exports.is_empty());
+
+        // Case B: delete OLD.JPG -> auto-save -> restore OLD.JPG before execute -> fresh export survives
+        let dir_b = TempDir::new().unwrap();
+        let root_b = dir_b.path();
+        write_test_jpeg(&root_b.join("selected/OLD.JPG"), 90);
+        write_test_jpeg(&root_b.join("NEW.JPG"), 120);
+
+        let mut b1 = open_shoot(root_b).unwrap();
+        execute_shoot(&mut b1, &presets, None).unwrap();
+        let old_bytes = std::fs::read(root_b.join("selected/OLD.JPG")).unwrap();
+        std::fs::remove_file(root_b.join("selected/OLD.JPG")).unwrap();
+
+        let mut b2 = open_shoot(root_b).unwrap();
+        let idx_b_new = b2.photos.iter().position(|p| p.stem == "NEW").unwrap();
+        b2.set_mark(idx_b_new, Mark::Keep);
+        b2.save_if_dirty().unwrap();
+
+        // Restore OLD.JPG before execute
+        std::fs::write(root_b.join("selected/OLD.JPG"), old_bytes).unwrap();
+        let mut b3 = open_shoot(root_b).unwrap();
+        let sb3 = execute_shoot(&mut b3, &presets, None).unwrap();
+        assert_eq!(sb3.removed_exports, 1);
+        assert_eq!(sb3.exported, 2);
+        assert!(root_b.join("exported/social/OLD.jpg").is_file());
+        let old_photo = b3.photos.iter().find(|p| p.stem == "OLD").unwrap();
+        assert!(old_photo.exports.contains_key("social"));
     }
 }

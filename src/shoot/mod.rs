@@ -17,8 +17,8 @@ use crate::export::{compute_export_fingerprint, export_filename};
 use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
 
 use self::manifest::{
-    ExportRecord, MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, load_manifest,
-    save_manifest_atomic,
+    ExportRecord, MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, StaleExportRecord,
+    load_manifest, save_manifest_atomic,
 };
 
 const ALL_FOLDER_SLOTS: [FolderSlot; 4] = [
@@ -527,6 +527,17 @@ pub(crate) fn count_shoot_fast(root: &Path) -> Result<ShootCounts, ShootError> {
     Ok(counts)
 }
 
+fn seed_stale_exports(manifest: &Manifest) -> Vec<(String, String)> {
+    let mut stale = Vec::new();
+    for rec in &manifest.stale_exports {
+        let pair = (rec.preset.clone(), rec.filename.clone());
+        if !stale.contains(&pair) {
+            stale.push(pair);
+        }
+    }
+    stale
+}
+
 /// Opens `root`, pairs RAW+JPEG stems, reconciles with `.iv.json`, and sorts chronologically.
 ///
 /// Never creates or modifies `.iv.json` on disk.
@@ -534,9 +545,12 @@ pub fn open_shoot(root: &Path) -> Result<Shoot, ShootError> {
     let discovered = scan_disk_photos(root)?;
     let manifest_opt = load_manifest(root)?;
     let had_manifest_on_disk = manifest_opt.is_some();
+    let mut stale_exports_to_clean = manifest_opt
+        .as_ref()
+        .map(seed_stale_exports)
+        .unwrap_or_default();
     let tracked = manifest_opt.map(tracked_from_manifest).unwrap_or_default();
 
-    let mut stale_exports_to_clean = Vec::new();
     let photos = reconcile_tracked(tracked, discovered, &mut stale_exports_to_clean, None);
 
     Ok(Shoot {
@@ -555,9 +569,12 @@ pub fn open_shoot_fast(root: &Path) -> Result<(Shoot, Vec<(String, PathBuf)>), S
     let discovered = scan_disk_photos(root)?;
     let manifest_opt = load_manifest(root)?;
     let had_manifest_on_disk = manifest_opt.is_some();
+    let mut stale_exports_to_clean = manifest_opt
+        .as_ref()
+        .map(seed_stale_exports)
+        .unwrap_or_default();
     let tracked = manifest_opt.map(tracked_from_manifest).unwrap_or_default();
 
-    let mut stale_exports_to_clean = Vec::new();
     let mut pending_exif = Vec::new();
     let photos = reconcile_tracked(
         tracked,
@@ -633,9 +650,18 @@ impl Shoot {
                 },
             );
         }
+        let stale_exports = self
+            .stale_exports_to_clean
+            .iter()
+            .map(|(preset, filename)| StaleExportRecord {
+                preset: preset.clone(),
+                filename: filename.clone(),
+            })
+            .collect();
         Manifest {
             version: MANIFEST_VERSION,
             photos,
+            stale_exports,
         }
     }
 
@@ -919,6 +945,7 @@ mod tests {
             &Manifest {
                 version: MANIFEST_VERSION,
                 photos: photos_a,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -952,6 +979,7 @@ mod tests {
             &Manifest {
                 version: MANIFEST_VERSION,
                 photos: photos_b,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -993,6 +1021,7 @@ mod tests {
             &Manifest {
                 version: MANIFEST_VERSION,
                 photos,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1047,6 +1076,7 @@ mod tests {
             &Manifest {
                 version: MANIFEST_VERSION,
                 photos,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1089,6 +1119,7 @@ mod tests {
             &Manifest {
                 version: MANIFEST_VERSION,
                 photos,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1185,6 +1216,7 @@ mod tests {
             &Manifest {
                 version: MANIFEST_VERSION,
                 photos: init_photos,
+                ..Default::default()
             },
         )
         .unwrap();

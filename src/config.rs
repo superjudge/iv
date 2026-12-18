@@ -99,6 +99,36 @@ pub fn parse_canvas_aspect(spec: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
+/// Returns `true` when `value` is a single normal path component safe to join under a directory.
+pub fn is_safe_path_component(value: &str) -> bool {
+    if value.is_empty()
+        || value.contains('\0')
+        || value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+    {
+        return false;
+    }
+    let mut comps = Path::new(value).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// Validates that `preset.name` is a single safe path component under `exported/`.
+pub fn validate_preset_name(preset: &ExportPreset) -> Result<(), String> {
+    if is_safe_path_component(&preset.name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid preset name {:?}: must be a single path component without separators or '..'",
+            preset.name
+        ))
+    }
+}
+
 /// Parses a `#RRGGBB` or `#RGB` hex color string into RGB bytes.
 pub fn parse_hex_rgb(spec: &str) -> Result<[u8; 3], String> {
     let trimmed = spec.trim();
@@ -107,6 +137,9 @@ pub fn parse_hex_rgb(spec: &str) -> Result<[u8; 3], String> {
             "invalid background {spec:?}: expected hex RGB like \"#F3F3F3\""
         ));
     };
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid background {spec:?}: non-hex digits"));
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16)
@@ -394,6 +427,9 @@ pub fn load_or_init_config(path: &Path) -> (Config, Option<String>) {
         Ok(cfg) => {
             let mut errors = Vec::new();
             for preset in &cfg.presets {
+                if let Err(msg) = validate_preset_name(preset) {
+                    errors.push(format!("preset {:?}: {msg}", preset.name));
+                }
                 if let Err(msg) = validate_preset_canvas(preset) {
                     errors.push(format!("preset {:?}: {msg}", preset.name));
                 }
@@ -568,5 +604,77 @@ enabled = true
             path.file_name().and_then(|n| n.to_str()),
             Some("config.toml")
         );
+    }
+
+    // CR-0001 INV-1, EDGE-11
+    #[test]
+    fn parse_hex_rgb_rejects_non_ascii_and_signs_without_panicking() {
+        assert_eq!(parse_hex_rgb("#F3F3F3"), Ok([0xF3, 0xF3, 0xF3]));
+        assert_eq!(parse_hex_rgb(" #0aF "), Ok([0x00, 0xAA, 0xFF]));
+
+        for bad in [
+            "#aéaé", "#a😀a", "#+a+b+c", "#-1-2-3", "#+12", "#12", "#1234", "#1234567", "F3F3F3",
+            "#gggggg", "#äöü",
+        ] {
+            assert!(
+                parse_hex_rgb(bad).is_err(),
+                "expected parse_hex_rgb({bad:?}) to error"
+            );
+        }
+
+        // Property check: arbitrary 1..=8-char non-ASCII / punctuation combinations never panic.
+        let samples = ["é", "😀", "+", "-", " ", "#", "a", "f", "0", "z"];
+        for a in samples {
+            for b in samples {
+                let candidate = format!("#{a}{b}{a}{b}");
+                let _ = parse_hex_rgb(&candidate);
+            }
+        }
+    }
+
+    // CR-0001 INV-2, EDGE-12
+    #[test]
+    fn unsafe_preset_name_triggers_validation_warning_without_dropping_valid_presets() {
+        assert!(is_safe_path_component("social"));
+        assert!(is_safe_path_component("DSCF0001.jpg"));
+        for unsafe_val in [
+            "",
+            ".",
+            "..",
+            "../selected",
+            "a/b",
+            "a\\b",
+            "/abs",
+            "bad\0name",
+        ] {
+            assert!(
+                !is_safe_path_component(unsafe_val),
+                "expected {unsafe_val:?} to be rejected"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r##"
+[[presets]]
+name = "social"
+max_long_edge = 1080
+quality = 85
+
+[[presets]]
+name = "../selected"
+max_long_edge = 1080
+quality = 85
+"##,
+        )
+        .unwrap();
+
+        let (cfg, warn) = load_or_init_config(&path);
+        let msg = warn.expect("expected warning for unsafe preset name");
+        assert!(msg.contains("../selected"));
+        assert_eq!(cfg.presets.len(), 2);
+        assert_eq!(cfg.presets[0].name, "social");
     }
 }
