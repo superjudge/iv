@@ -1,3 +1,4 @@
 # `iv` Backlog
 
 - **Command palette & runtime `:map` (follow-up):** Optional interactive fuzzy command palette and runtime `:map` / `:unmap` commands on top of the unified command registry.
+- **CR-0002 — UI decomposition, helper deduplication & post-v0.3.0 hygiene (Track B + D):** Extract `src/ui/input.rs`, group `IvApp` fields into cohesive sub-structs (`ExecuteState`, `SidebarState`, `HistogramState`), introduce `StatusBarState<'a>` and `src/ui/theme.rs`, unify duplicate atomic-write/aspect/rotation/display-path helpers and shared `#[cfg(test)]` fixtures, clean up leftover `edit_mode`/`is_edit` naming and dead metadata (`CommandCategory::label`, `takes_count`, unused `Align::Center`, `inscribed_crop_for_angle`), and sync `README.md` (`strip_gps`, levels summary, Crop-mode active bindings).
