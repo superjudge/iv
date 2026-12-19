@@ -1,6 +1,6 @@
 # 0003 — Original-Image Safety and Crash Resilience
 
-Status: approved <!-- draft | approved | implemented | superseded by NNNN -->
+Status: implemented <!-- draft | approved | implemented | superseded by NNNN -->
 Date: 2026-12-19
 Author: mjl / Antigravity
 
