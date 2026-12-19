@@ -282,26 +282,26 @@ None.
 
 | ID      | Enforced at (type/guard/code) | Verified by (test/check) | Status  |
 | ------- | ----------------------------- | ------------------------ | ------- |
-| INV-1   |                               |                          | pending |
-| INV-2   |                               |                          | pending |
-| INV-3   |                               |                          | pending |
-| INV-4   |                               |                          | pending |
-| INV-5   |                               |                          | pending |
+| INV-1   | `src/decode/mod.rs`, `src/decode/raw_preview.rs`, `src/export.rs` (read-only opens) | `execute::tests::read_only_originals_remain_intact_across_decode_and_export` | verified |
+| INV-2   | `src/shoot/execute.rs` (`rename_noreplace`, `place_file_no_overwrite_same_fs_with`) | `execute::tests::move_file_blocks_file_and_dangling_symlink_collisions_and_cleans_mvtmp` | verified |
+| INV-3   | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::move_and_copy_never_delete_dst_when_remove_file_src_fails` | verified |
+| INV-4   | `src/shoot/execute.rs` (`copy_atomic_then_remove_with`, `sha256_file`) | `execute::tests::copy_atomic_then_remove_verifies_sha256_preserves_metadata_and_cleans_corrupt_tmp` | verified |
+| INV-5   | `src/fs_atomic.rs` (`sync_dir`, `write_bytes_atomic`), `src/shoot/execute.rs` (`sync_move_dirs_with`) | `execute::tests::sync_dir_runs_before_src_unlink_and_tr3_reconciles_safely` | verified |
 | INV-6   |                               |                          | pending |
 | INV-7   |                               |                          | pending |
 | INV-8   |                               |                          | pending |
 | INV-9   |                               |                          | pending |
-| TR-1    |                               |                          | pending |
-| TR-2    |                               |                          | pending |
-| TR-3    |                               |                          | pending |
-| TR-4    |                               |                          | pending |
-| TR-5    |                               |                          | pending |
+| TR-1    | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::move_and_copy_never_delete_dst_when_remove_file_src_fails` | verified |
+| TR-2    | `src/shoot/execute.rs` (`rename_noreplace`, `place_file_no_overwrite_same_fs_with`) | `execute::tests::move_file_blocks_file_and_dangling_symlink_collisions_and_cleans_mvtmp` | verified |
+| TR-3    | `src/shoot/execute.rs` (`move_file_no_overwrite`), `src/shoot/mod.rs` (`reconcile_shoot_in_place`) | `execute::tests::sync_dir_runs_before_src_unlink_and_tr3_reconciles_safely` | verified |
+| TR-4    | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::move_and_copy_never_delete_dst_when_remove_file_src_fails` | verified |
+| TR-5    | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::sync_dir_runs_before_src_unlink_and_tr3_reconciles_safely` | verified |
 | TR-6    |                               |                          | pending |
 | TR-7    |                               |                          | pending |
-| EDGE-1  |                               |                          | pending |
-| EDGE-2  |                               |                          | pending |
-| EDGE-3  |                               |                          | pending |
-| EDGE-4  |                               |                          | pending |
+| EDGE-1  | `src/shoot/execute.rs` (`path_exists_no_follow`, `move_file_no_overwrite`, `copy_atomic_then_remove_with`) | `execute::tests::move_file_blocks_file_and_dangling_symlink_collisions_and_cleans_mvtmp` | verified |
+| EDGE-2  | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::move_and_copy_never_delete_dst_when_remove_file_src_fails` | verified |
+| EDGE-3  | `src/shoot/execute.rs` (`copy_atomic_then_remove_with`, `sha256_file`) | `execute::tests::copy_atomic_then_remove_verifies_sha256_preserves_metadata_and_cleans_corrupt_tmp` | verified |
+| EDGE-4  | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`) | `execute::tests::move_file_blocks_file_and_dangling_symlink_collisions_and_cleans_mvtmp` | verified |
 | EDGE-5  |                               |                          | pending |
 | EDGE-6  |                               |                          | pending |
 | EDGE-7  |                               |                          | pending |

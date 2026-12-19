@@ -1,17 +1,20 @@
 use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 
 use crate::config::{ExportPreset, is_safe_path_component};
 use crate::export::{compute_export_fingerprint, export_filename, export_photo_atomic};
+use crate::fs_atomic::sync_dir;
 use crate::model::{EditParams, FolderSlot, Mark};
 use crate::shoot::manifest::ExportRecord;
 use crate::shoot::{Shoot, ShootError, path_folder_slot, reconcile_shoot_in_place, slot_dir};
 
 static MOVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const COPY_BUF_BYTES: usize = 64 * 1024;
 
 /// Progress event emitted during `execute_shoot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,29 +57,218 @@ fn emit_progress(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MoveOutcome {
     Moved,
     Collision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenameNoReplace {
+    Moved,
+    Collision,
+    Unsupported,
+}
+
+fn normalized_parent(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() {
+        Some(Path::new("."))
+    } else {
+        Some(parent)
+    }
+}
+
+fn sync_move_dirs_with<S>(src: &Path, dst: &Path, sync_fn: &S) -> std::io::Result<()>
+where
+    S: Fn(&Path) -> std::io::Result<()>,
+{
+    let dst_dir = normalized_parent(dst);
+    let src_dir = normalized_parent(src);
+    if let Some(dir) = dst_dir {
+        sync_fn(dir)?;
+    }
+    if let Some(dir) = src_dir
+        && Some(dir) != dst_dir
+    {
+        sync_fn(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn path_to_cstring(path: &Path) -> std::io::Result<std::ffi::CString> {
+    std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("path contains interior NUL byte: {}", path.display()),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<RenameNoReplace> {
+    let c_src = path_to_cstring(src)?;
+    let c_dst = path_to_cstring(dst)?;
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths for the duration of the syscall.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(RenameNoReplace::Moved);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) => Ok(RenameNoReplace::Collision),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => Ok(RenameNoReplace::Unsupported),
+        _ => Err(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<RenameNoReplace> {
+    let c_src = path_to_cstring(src)?;
+    let c_dst = path_to_cstring(dst)?;
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths for the duration of the call.
+    let rc = unsafe { libc::renamex_np(c_src.as_ptr(), c_dst.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        return Ok(RenameNoReplace::Moved);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) => Ok(RenameNoReplace::Collision),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => {
+            Ok(RenameNoReplace::Unsupported)
+        }
+        _ => Err(err),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<RenameNoReplace> {
+    Ok(RenameNoReplace::Unsupported)
 }
 
 fn path_exists_no_follow(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-fn copy_atomic_then_remove(src: &Path, dst: &Path) -> Result<MoveOutcome, std::io::Error> {
+fn place_file_no_overwrite_same_fs_with<R, S>(
+    src: &Path,
+    dst: &Path,
+    allow_noreplace: bool,
+    remove_src: R,
+    sync_fn: &S,
+) -> std::io::Result<MoveOutcome>
+where
+    R: FnOnce(&Path) -> std::io::Result<()>,
+    S: Fn(&Path) -> std::io::Result<()>,
+{
     if path_exists_no_follow(dst) {
         return Ok(MoveOutcome::Collision);
     }
-    let Some(dst_dir) = dst.parent() else {
+
+    if allow_noreplace {
+        match rename_noreplace(src, dst)? {
+            RenameNoReplace::Moved => {
+                sync_move_dirs_with(src, dst, sync_fn)?;
+                return Ok(MoveOutcome::Moved);
+            }
+            RenameNoReplace::Collision => return Ok(MoveOutcome::Collision),
+            RenameNoReplace::Unsupported => {}
+        }
+    }
+
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            // CR-0003 INV-5 / TR-5: sync destination directory BEFORE unlinking `src`.
+            if let Some(dst_dir) = normalized_parent(dst) {
+                sync_fn(dst_dir)?;
+            }
+            // CR-0003 INV-3 / TR-4: NEVER delete `dst` if `remove_file(src)` fails.
+            remove_src(src)?;
+            if let Some(src_dir) = normalized_parent(src)
+                && Some(src_dir) != normalized_parent(dst)
+            {
+                sync_fn(src_dir)?;
+            }
+            Ok(MoveOutcome::Moved)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(MoveOutcome::Collision),
+        Err(err) if err.kind() == ErrorKind::CrossesDevices => Err(err),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::Unsupported | ErrorKind::PermissionDenied
+            ) =>
+        {
+            if path_exists_no_follow(dst) {
+                return Ok(MoveOutcome::Collision);
+            }
+            std::fs::rename(src, dst)?;
+            sync_move_dirs_with(src, dst, sync_fn)?;
+            Ok(MoveOutcome::Moved)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; COPY_BUF_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((total, digest))
+}
+
+fn copy_atomic_then_remove_with<B, R, S>(
+    src: &Path,
+    dst: &Path,
+    before_verify: B,
+    remove_src: R,
+    sync_fn: &S,
+) -> std::io::Result<MoveOutcome>
+where
+    B: FnOnce(&Path) -> std::io::Result<()>,
+    R: FnOnce(&Path) -> std::io::Result<()>,
+    S: Fn(&Path) -> std::io::Result<()>,
+{
+    if path_exists_no_follow(dst) {
+        return Ok(MoveOutcome::Collision);
+    }
+    let Some(dst_dir) = normalized_parent(dst) else {
         return Err(std::io::Error::new(
             ErrorKind::InvalidInput,
             "destination has no parent directory",
         ));
     };
+
+    let src_meta = std::fs::metadata(src)?;
+    let src_len = src_meta.len();
+    let src_mtime = src_meta.modified().ok();
+    let src_perms = src_meta.permissions();
+
     let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("photo");
     let pid = std::process::id();
 
     let mut tmp_path = None;
+    let mut src_hash = [0u8; 32];
     for attempt in 0..32u32 {
         let seq = MOVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = dst_dir.join(format!(".{file_name}.{pid}.{seq}.{attempt}.mvtmp"));
@@ -86,19 +278,46 @@ fn copy_atomic_then_remove(src: &Path, dst: &Path) -> Result<MoveOutcome, std::i
             .open(&candidate)
         {
             Ok(mut dst_file) => {
-                let copy_res = (|| -> std::io::Result<()> {
+                let copy_res = (|| -> std::io::Result<[u8; 32]> {
                     let mut src_file = std::fs::File::open(src)?;
-                    std::io::copy(&mut src_file, &mut dst_file)?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = [0u8; COPY_BUF_BYTES];
+                    let mut written = 0u64;
+                    loop {
+                        let n = src_file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        dst_file.write_all(&buf[..n])?;
+                        hasher.update(&buf[..n]);
+                        written += n as u64;
+                    }
+                    if written != src_len {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "source file size changed during copy (expected {src_len} bytes, copied {written})"
+                            ),
+                        ));
+                    }
+                    if let Some(mtime) = src_mtime {
+                        let _ = dst_file.set_times(std::fs::FileTimes::new().set_modified(mtime));
+                    }
                     dst_file.sync_all()?;
-                    Ok(())
+                    Ok(hasher.finalize().into())
                 })();
                 drop(dst_file);
-                if let Err(err) = copy_res {
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(err);
+                match copy_res {
+                    Ok(digest) => {
+                        src_hash = digest;
+                        tmp_path = Some(candidate);
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(err);
+                    }
                 }
-                tmp_path = Some(candidate);
-                break;
             }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -112,53 +331,80 @@ fn copy_atomic_then_remove(src: &Path, dst: &Path) -> Result<MoveOutcome, std::i
         ));
     };
 
-    if path_exists_no_follow(dst) {
+    if let Err(err) = before_verify(&tmp) {
         let _ = std::fs::remove_file(&tmp);
-        return Ok(MoveOutcome::Collision);
+        return Err(err);
     }
 
-    if let Err(err) = std::fs::rename(&tmp, dst) {
+    // CR-0003 INV-4 / EDGE-3: re-read temp file and verify length + SHA-256 before placing at `dst`.
+    let (verify_len, verify_hash) = match sha256_file(&tmp) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if verify_len != src_len || verify_hash != src_hash {
         let _ = std::fs::remove_file(&tmp);
-        return Err(err);
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "copied temp file failed verification for {} (expected {src_len} bytes, got {verify_len})",
+                src.display()
+            ),
+        ));
     }
-    if let Err(err) = std::fs::remove_file(src) {
-        let _ = std::fs::remove_file(dst);
-        return Err(err);
+
+    match place_file_no_overwrite_same_fs_with(
+        &tmp,
+        dst,
+        true,
+        |p| std::fs::remove_file(p),
+        sync_fn,
+    ) {
+        Ok(MoveOutcome::Moved) => {}
+        Ok(MoveOutcome::Collision) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(MoveOutcome::Collision);
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+
+    // Preserve exact source permissions on `dst` AFTER placement (avoids Windows READONLY unlink trap on `.mvtmp`),
+    // then sync `dst_dir` before removing `src`.
+    let _ = std::fs::set_permissions(dst, src_perms);
+    sync_fn(dst_dir)?;
+
+    // CR-0003 INV-3 / TR-4: NEVER delete `dst` if `remove_file(src)` fails.
+    remove_src(src)?;
+    if let Some(src_dir) = normalized_parent(src)
+        && src_dir != dst_dir
+    {
+        sync_fn(src_dir)?;
     }
     Ok(MoveOutcome::Moved)
 }
 
-fn move_file_no_overwrite(src: &Path, dst: &Path) -> Result<MoveOutcome, std::io::Error> {
-    if path_exists_no_follow(dst) {
-        return Ok(MoveOutcome::Collision);
-    }
+fn copy_atomic_then_remove(src: &Path, dst: &Path) -> std::io::Result<MoveOutcome> {
+    copy_atomic_then_remove_with(src, dst, |_| Ok(()), |p| std::fs::remove_file(p), &sync_dir)
+}
 
-    match std::fs::hard_link(src, dst) {
-        Ok(()) => {
-            if let Err(err) = std::fs::remove_file(src) {
-                let _ = std::fs::remove_file(dst);
-                return Err(err);
-            }
-            Ok(MoveOutcome::Moved)
-        }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(MoveOutcome::Collision),
-        Err(err)
-            if matches!(
-                err.kind(),
-                ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::PermissionDenied
-            ) =>
-        {
-            if path_exists_no_follow(dst) {
-                return Ok(MoveOutcome::Collision);
-            }
-            match std::fs::rename(src, dst) {
-                Ok(()) => Ok(MoveOutcome::Moved),
-                Err(rename_err) if rename_err.kind() == ErrorKind::CrossesDevices => {
-                    copy_atomic_then_remove(src, dst)
-                }
-                Err(rename_err) => Err(rename_err),
-            }
-        }
+fn move_file_no_overwrite(src: &Path, dst: &Path) -> std::io::Result<MoveOutcome> {
+    if src == dst {
+        return Ok(MoveOutcome::Moved);
+    }
+    match place_file_no_overwrite_same_fs_with(
+        src,
+        dst,
+        true,
+        |p| std::fs::remove_file(p),
+        &sync_dir,
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if err.kind() == ErrorKind::CrossesDevices => copy_atomic_then_remove(src, dst),
         Err(err) => Err(err),
     }
 }
@@ -992,5 +1238,282 @@ mod tests {
         assert!(root_b.join("exported/social/OLD.jpg").is_file());
         let old_photo = b3.photos.iter().find(|p| p.stem == "OLD").unwrap();
         assert!(old_photo.exports.contains_key("social"));
+    }
+
+    #[test]
+    fn read_only_originals_remain_intact_across_decode_and_export() {
+        // CR-0003 INV-1
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let jpg_path = root.join("RO.JPG");
+        let raw_path = root.join("RO.RAF");
+        write_test_jpeg(&jpg_path, 140);
+        std::fs::write(&raw_path, b"RAW-ORIGINAL-BYTES").unwrap();
+
+        let jpg_before = sha256_file(&jpg_path).unwrap();
+        let raw_before = sha256_file(&raw_path).unwrap();
+
+        let mut jpg_perms = std::fs::metadata(&jpg_path).unwrap().permissions();
+        jpg_perms.set_readonly(true);
+        std::fs::set_permissions(&jpg_path, jpg_perms).unwrap();
+        let mut raw_perms = std::fs::metadata(&raw_path).unwrap().permissions();
+        raw_perms.set_readonly(true);
+        std::fs::set_permissions(&raw_path, raw_perms).unwrap();
+
+        let presets = test_presets();
+        let _ = crate::decode::read_exif_header(&jpg_path);
+        let _ = crate::decode::decode_photo_file(&jpg_path).unwrap();
+        let _ = compute_export_fingerprint(&jpg_path, &EditParams::default(), &presets[0]).unwrap();
+        let _ = export_photo_atomic(
+            &jpg_path,
+            &EditParams::default(),
+            &presets[0],
+            &root.join("exported/social"),
+            "RO",
+        )
+        .unwrap();
+        let shoot = open_shoot(root).unwrap();
+        assert_eq!(shoot.photos.len(), 1);
+
+        assert_eq!(sha256_file(&jpg_path).unwrap(), jpg_before);
+        assert_eq!(sha256_file(&raw_path).unwrap(), raw_before);
+        assert!(
+            std::fs::metadata(&jpg_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        assert!(
+            std::fs::metadata(&raw_path)
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+    }
+
+    #[test]
+    fn move_file_blocks_file_and_dangling_symlink_collisions_and_cleans_mvtmp() {
+        // CR-0003 INV-2 / TR-2 / EDGE-1 / EDGE-4
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src = src_dir.join("A.JPG");
+        let dst = dst_dir.join("A.JPG");
+        std::fs::write(&src, b"SOURCE-A").unwrap();
+        std::fs::write(&dst, b"EXISTING-DST").unwrap();
+        assert_eq!(
+            move_file_no_overwrite(&src, &dst).unwrap(),
+            MoveOutcome::Collision
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), b"SOURCE-A");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"EXISTING-DST");
+
+        // Same-path no-op returns Moved without altering file.
+        assert_eq!(
+            move_file_no_overwrite(&src, &src).unwrap(),
+            MoveOutcome::Moved
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), b"SOURCE-A");
+
+        #[cfg(unix)]
+        {
+            let dangling_dst = dst_dir.join("DANGLING.JPG");
+            std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling_dst).unwrap();
+            assert_eq!(
+                move_file_no_overwrite(&src, &dangling_dst).unwrap(),
+                MoveOutcome::Collision
+            );
+            assert!(
+                std::fs::symlink_metadata(&dangling_dst)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                copy_atomic_then_remove(&src, &dangling_dst).unwrap(),
+                MoveOutcome::Collision
+            );
+            let leftover_mvtmps: Vec<_> = std::fs::read_dir(&dst_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".mvtmp"))
+                .collect();
+            assert!(leftover_mvtmps.is_empty());
+        }
+
+        // Normal move succeeds cleanly and leaves no `.mvtmp`.
+        let clean_dst = dst_dir.join("CLEAN.JPG");
+        assert_eq!(
+            move_file_no_overwrite(&src, &clean_dst).unwrap(),
+            MoveOutcome::Moved
+        );
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&clean_dst).unwrap(), b"SOURCE-A");
+    }
+
+    #[test]
+    fn move_and_copy_never_delete_dst_when_remove_file_src_fails() {
+        // CR-0003 INV-3 / TR-1 / TR-4 / EDGE-2
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // Case A: hard_link path with remove_file(src) returning NotFound
+        let src_a = src_dir.join("A.JPG");
+        let dst_a = dst_dir.join("A.JPG");
+        std::fs::write(&src_a, b"ORIGINAL-A").unwrap();
+        let err_a = place_file_no_overwrite_same_fs_with(
+            &src_a,
+            &dst_a,
+            false,
+            |_| Err(std::io::Error::from(ErrorKind::NotFound)),
+            &sync_dir,
+        )
+        .unwrap_err();
+        assert_eq!(err_a.kind(), ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&dst_a).unwrap(), b"ORIGINAL-A");
+        assert!(src_a.exists());
+
+        // Case B: copy_atomic_then_remove with remove_file(src) returning PermissionDenied
+        let src_b = src_dir.join("B.JPG");
+        let dst_b = dst_dir.join("B.JPG");
+        std::fs::write(&src_b, b"ORIGINAL-B").unwrap();
+        let err_b = copy_atomic_then_remove_with(
+            &src_b,
+            &dst_b,
+            |_| Ok(()),
+            |_| Err(std::io::Error::from(ErrorKind::PermissionDenied)),
+            &sync_dir,
+        )
+        .unwrap_err();
+        assert_eq!(err_b.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&dst_b).unwrap(), b"ORIGINAL-B");
+        assert_eq!(std::fs::read(&src_b).unwrap(), b"ORIGINAL-B");
+    }
+
+    #[test]
+    fn copy_atomic_then_remove_verifies_sha256_preserves_metadata_and_cleans_corrupt_tmp() {
+        // CR-0003 INV-4 / EDGE-3
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src = src_dir.join("VERIFY.JPG");
+        let dst = dst_dir.join("VERIFY.JPG");
+        let payload = vec![0x5Au8; 150_000];
+        std::fs::write(&src, &payload).unwrap();
+        let fixed_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        {
+            let f = std::fs::File::options().write(true).open(&src).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(fixed_mtime))
+                .unwrap();
+        }
+
+        // Corrupt `.mvtmp` before SHA-256 verification -> aborts, removes `.mvtmp`, leaves `src` intact and `dst` absent.
+        let err = copy_atomic_then_remove_with(
+            &src,
+            &dst,
+            |tmp| {
+                let mut f = std::fs::File::options().write(true).open(tmp)?;
+                f.write_all(b"FLIP")?;
+                Ok(())
+            },
+            |p| std::fs::remove_file(p),
+            &sync_dir,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), payload);
+        let leftover_mvtmps: Vec<_> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".mvtmp"))
+            .collect();
+        assert!(leftover_mvtmps.is_empty());
+
+        // Valid cross-device copy preserves content and mtime.
+        assert_eq!(
+            copy_atomic_then_remove(&src, &dst).unwrap(),
+            MoveOutcome::Moved
+        );
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().modified().unwrap(),
+            fixed_mtime
+        );
+    }
+
+    #[test]
+    fn sync_dir_runs_before_src_unlink_and_tr3_reconciles_safely() {
+        // CR-0003 INV-5 / TR-3 / TR-5
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src = src_dir.join("ORDER.JPG");
+        let dst = dst_dir.join("ORDER.JPG");
+        std::fs::write(&src, b"ORDER-DATA").unwrap();
+
+        let events = std::sync::Mutex::new(Vec::<String>::new());
+        let outcome = copy_atomic_then_remove_with(
+            &src,
+            &dst,
+            |_| Ok(()),
+            |p| {
+                events.lock().unwrap().push("unlink_src".into());
+                std::fs::remove_file(p)
+            },
+            &|d| {
+                let tag = if d == dst_dir {
+                    "sync_dst_dir"
+                } else {
+                    "sync_src_dir"
+                };
+                events.lock().unwrap().push(tag.into());
+                sync_dir(d)
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, MoveOutcome::Moved);
+        let log = events.into_inner().unwrap();
+        let unlink_pos = log.iter().position(|e| e == "unlink_src").unwrap();
+        let first_dst_sync = log.iter().position(|e| e == "sync_dst_dir").unwrap();
+        let src_sync_pos = log.iter().position(|e| e == "sync_src_dir").unwrap();
+        assert!(first_dst_sync < unlink_pos);
+        assert!(unlink_pos < src_sync_pos);
+
+        // TR-3: BothVerified retry hits safe Collision; once leftover `src` is removed, reconcile resolves to `dst`.
+        let shoot_dir = TempDir::new().unwrap();
+        let root = shoot_dir.path();
+        write_test_jpeg(&root.join("TR3.JPG"), 100);
+        write_test_jpeg(&root.join("selected/TR3.JPG"), 100);
+        let mut shoot = open_shoot(root).unwrap();
+        shoot.photos[0].physical_folder = FolderSlot::Root;
+        shoot.photos[0].last_executed_folder = Some(FolderSlot::Root);
+        shoot.photos[0].jpeg_path = Some(root.join("TR3.JPG"));
+        shoot.set_mark(0, Mark::Keep);
+        let retry = execute_shoot(&mut shoot, &[], None).unwrap();
+        assert_eq!(retry.conflicts.len(), 1);
+        assert!(root.join("TR3.JPG").exists());
+        assert!(root.join("selected/TR3.JPG").exists());
+
+        std::fs::remove_file(root.join("TR3.JPG")).unwrap();
+        reconcile_shoot_in_place(&mut shoot).unwrap();
+        assert_eq!(shoot.photos[0].physical_folder, FolderSlot::Selected);
+        assert_eq!(
+            shoot.photos[0].jpeg_path.as_deref(),
+            Some(root.join("selected/TR3.JPG").as_path())
+        );
     }
 }
