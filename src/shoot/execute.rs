@@ -214,15 +214,26 @@ where
                 ErrorKind::Unsupported | ErrorKind::PermissionDenied
             ) =>
         {
-            if path_exists_no_follow(dst) {
-                return Ok(MoveOutcome::Collision);
-            }
-            std::fs::rename(src, dst)?;
-            sync_move_dirs_with(src, dst, sync_fn)?;
-            Ok(MoveOutcome::Moved)
+            fallback_rename_no_overwrite(src, dst, sync_fn)
         }
         Err(err) => Err(err),
     }
+}
+
+fn fallback_rename_no_overwrite<S>(
+    src: &Path,
+    dst: &Path,
+    sync_fn: &S,
+) -> std::io::Result<MoveOutcome>
+where
+    S: Fn(&Path) -> std::io::Result<()>,
+{
+    if path_exists_no_follow(dst) {
+        return Ok(MoveOutcome::Collision);
+    }
+    std::fs::rename(src, dst)?;
+    sync_move_dirs_with(src, dst, sync_fn)?;
+    Ok(MoveOutcome::Moved)
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<(u64, [u8; 32])> {
@@ -719,16 +730,24 @@ where
     }
 
     if rollback_failed {
-        // Align `physical_folder` with `pair_candidates` precedence (JPEG slot if present, else RAW slot).
-        let preferred_path = photo.jpeg_path.as_deref().or(photo.raw_path.as_deref());
-        if let Some(slot) = preferred_path.and_then(|p| path_folder_slot(root, p)) {
-            photo.physical_folder = slot;
-        }
-        photo.mark_dirty = true;
-        *manifest_dirty = true;
+        align_partial_pair_state(root, photo, manifest_dirty);
     }
 
     fatal_err
+}
+
+fn align_partial_pair_state(
+    root: &Path,
+    photo: &mut crate::shoot::PhotoItem,
+    manifest_dirty: &mut bool,
+) {
+    // Align `physical_folder` with `pair_candidates` precedence (JPEG slot if present, else RAW slot).
+    let preferred_path = photo.jpeg_path.as_deref().or(photo.raw_path.as_deref());
+    if let Some(slot) = preferred_path.and_then(|p| path_folder_slot(root, p)) {
+        photo.physical_folder = slot;
+    }
+    photo.mark_dirty = true;
+    *manifest_dirty = true;
 }
 
 fn record_partial_moved_pairs(
@@ -747,12 +766,7 @@ fn record_partial_moved_pairs(
             photo.raw_path = Some(moved_dst);
         }
     }
-    let preferred_path = photo.jpeg_path.as_deref().or(photo.raw_path.as_deref());
-    if let Some(slot) = preferred_path.and_then(|p| path_folder_slot(root, p)) {
-        photo.physical_folder = slot;
-    }
-    photo.mark_dirty = true;
-    *manifest_dirty = true;
+    align_partial_pair_state(root, photo, manifest_dirty);
 }
 
 fn run_moves(
@@ -844,7 +858,8 @@ fn run_moves(
         let target_dir = slot_dir(&root, target);
         if target != FolderSlot::Root
             && let Err(err) = std::fs::create_dir(&target_dir)
-            && !(err.kind() == ErrorKind::AlreadyExists && target_dir.is_dir())
+            && !(err.kind() == ErrorKind::AlreadyExists
+                && std::fs::symlink_metadata(&target_dir).is_ok_and(|m| m.is_dir()))
         {
             if is_fatal_storage_error(&root, &err) {
                 return Some(err);
@@ -1012,12 +1027,16 @@ where
                 ));
                 continue;
             }
-            // CR-0003 INV-6 / TR-7 / EDGE-7: reject symlinks for both expected output and superseded old export.
+            // CR-0003 INV-6 / TR-7 / EDGE-7 / INV-9: reject symlinks for both expected output and superseded old export,
+            // and abort fast on fatal storage errors.
             if let Err(err) = ensure_no_symlink_components(
                 &shoot.root,
                 &["exported", &preset.name, &expected_filename],
                 TargetLeafKind::RegularFile,
             ) {
+                if is_fatal_storage_error(&shoot.root, &err) {
+                    return Some(err);
+                }
                 summary.errors.push(format!(
                     "refusing symlink export target for '{}' ({}): {err}",
                     photo.stem, preset.name
@@ -1031,6 +1050,9 @@ where
                     TargetLeafKind::RegularFile,
                 )
             {
+                if is_fatal_storage_error(&shoot.root, &err) {
+                    return Some(err);
+                }
                 summary.errors.push(format!(
                     "refusing symlink stale export target {:?} for '{}' ({}): {err}",
                     old_name, photo.stem, preset.name
@@ -1825,6 +1847,18 @@ mod tests {
         assert_eq!(std::fs::read(&src).unwrap(), b"SOURCE-A");
         assert_eq!(std::fs::read(&dst).unwrap(), b"EXISTING-DST");
 
+        // Directly verify kernel-level `rename_noreplace` refuses to overwrite existing file
+        // (kills mutations replacing `RENAME_NOREPLACE` with `0`).
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(
+                rename_noreplace(&src, &dst).unwrap(),
+                RenameNoReplace::Collision
+            );
+            assert_eq!(std::fs::read(&src).unwrap(), b"SOURCE-A");
+            assert_eq!(std::fs::read(&dst).unwrap(), b"EXISTING-DST");
+        }
+
         // Same-path no-op returns Moved without altering file.
         assert_eq!(
             move_file_no_overwrite(&src, &src).unwrap(),
@@ -1839,6 +1873,11 @@ mod tests {
             assert_eq!(
                 move_file_no_overwrite(&src, &dangling_dst).unwrap(),
                 MoveOutcome::Collision
+            );
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert_eq!(
+                rename_noreplace(&src, &dangling_dst).unwrap(),
+                RenameNoReplace::Collision
             );
             assert!(
                 std::fs::symlink_metadata(&dangling_dst)
@@ -1858,14 +1897,48 @@ mod tests {
             assert!(leftover_mvtmps.is_empty());
         }
 
-        // Normal move succeeds cleanly and leaves no `.mvtmp`.
+        // Normal `rename_noreplace` move (TR-2) succeeds, syncs both dirs, and leaves no `.mvtmp`.
         let clean_dst = dst_dir.join("CLEAN.JPG");
+        let tr2_syncs = std::sync::Mutex::new(Vec::<PathBuf>::new());
         assert_eq!(
-            move_file_no_overwrite(&src, &clean_dst).unwrap(),
+            place_file_no_overwrite_same_fs_with(
+                &src,
+                &clean_dst,
+                true,
+                |p| std::fs::remove_file(p),
+                &|d| {
+                    tr2_syncs.lock().unwrap().push(d.to_path_buf());
+                    sync_dir(d)
+                },
+            )
+            .unwrap(),
             MoveOutcome::Moved
         );
         assert!(!src.exists());
         assert_eq!(std::fs::read(&clean_dst).unwrap(), b"SOURCE-A");
+        let synced_tr2 = tr2_syncs.into_inner().unwrap();
+        assert!(synced_tr2.contains(&dst_dir));
+        assert!(synced_tr2.contains(&src_dir));
+
+        // EDGE-4: verify pre-checked `fallback_rename_no_overwrite` blocks collisions and syncs dirs.
+        assert_eq!(
+            fallback_rename_no_overwrite(&clean_dst, &dst, &sync_dir).unwrap(),
+            MoveOutcome::Collision
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"EXISTING-DST");
+        let fallback_dst = dst_dir.join("FALLBACK.JPG");
+        let fb_syncs = std::sync::Mutex::new(Vec::<PathBuf>::new());
+        assert_eq!(
+            fallback_rename_no_overwrite(&clean_dst, &fallback_dst, &|d| {
+                fb_syncs.lock().unwrap().push(d.to_path_buf());
+                sync_dir(d)
+            })
+            .unwrap(),
+            MoveOutcome::Moved
+        );
+        assert!(!clean_dst.exists());
+        assert_eq!(std::fs::read(&fallback_dst).unwrap(), b"SOURCE-A");
+        assert!(fb_syncs.into_inner().unwrap().contains(&dst_dir));
     }
 
     #[test]
@@ -2006,6 +2079,38 @@ mod tests {
         let src_sync_pos = log.iter().position(|e| e == "sync_src_dir").unwrap();
         assert!(first_dst_sync < unlink_pos);
         assert!(unlink_pos < src_sync_pos);
+
+        // Also assert `sync_dst_dir < unlink_src < sync_src_dir` on the `hard_link` branch (TR-5 / INV-5).
+        let hl_src = src_dir.join("HL_ORDER.JPG");
+        let hl_dst = dst_dir.join("HL_ORDER.JPG");
+        std::fs::write(&hl_src, b"HL-DATA").unwrap();
+        let hl_events = std::sync::Mutex::new(Vec::<String>::new());
+        let hl_outcome = place_file_no_overwrite_same_fs_with(
+            &hl_src,
+            &hl_dst,
+            false,
+            |p| {
+                hl_events.lock().unwrap().push("unlink_src".into());
+                std::fs::remove_file(p)
+            },
+            &|d| {
+                let tag = if d == dst_dir {
+                    "sync_dst_dir"
+                } else {
+                    "sync_src_dir"
+                };
+                hl_events.lock().unwrap().push(tag.into());
+                sync_dir(d)
+            },
+        )
+        .unwrap();
+        assert_eq!(hl_outcome, MoveOutcome::Moved);
+        let hl_log = hl_events.into_inner().unwrap();
+        let hl_unlink = hl_log.iter().position(|e| e == "unlink_src").unwrap();
+        let hl_dst_sync = hl_log.iter().position(|e| e == "sync_dst_dir").unwrap();
+        let hl_src_sync = hl_log.iter().position(|e| e == "sync_src_dir").unwrap();
+        assert!(hl_dst_sync < hl_unlink);
+        assert!(hl_unlink < hl_src_sync);
 
         // TR-3: BothVerified retry hits safe Collision; once leftover `src` is removed, reconcile resolves to `dst`.
         let shoot_dir = TempDir::new().unwrap();

@@ -1694,7 +1694,6 @@ fn poll_background_adopts_progressed_shoot_on_accessible_err_and_ignores_panic_s
     progressed.photos[0].last_executed_folder = Some(crate::model::FolderSlot::Selected);
     progressed.photos[0].mark_dirty = false;
     progressed.manifest_dirty = false;
-    progressed.save_if_dirty().unwrap();
     crate::shoot::manifest::save_manifest_atomic(&shoot_dir, &progressed.to_manifest()).unwrap();
 
     let (tx2, rx2) = crossbeam_channel::bounded(1);

@@ -95,7 +95,7 @@ pub(crate) fn ensure_no_symlink_components(
             match leaf_kind {
                 TargetLeafKind::Dir if !ft.is_dir() => {
                     return Err(std::io::Error::new(
-                        std::io::ErrorKind::NotADirectory,
+                        std::io::ErrorKind::InvalidInput,
                         format!("expected directory: {}", cursor.display()),
                     ));
                 }
