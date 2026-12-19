@@ -305,9 +305,9 @@ None.
 | EDGE-5  |                               |                          | pending |
 | EDGE-6  |                               |                          | pending |
 | EDGE-7  |                               |                          | pending |
-| EDGE-8  |                               |                          | pending |
+| EDGE-8  | `src/fs_atomic.rs` (`sync_dir`, `handle_sync_dir_result`) | `fs_atomic::tests::sync_dir_validates_dirs_and_discriminates_errno_kinds` | verified |
 | EDGE-9  |                               |                          | pending |
 | EDGE-10 |                               |                          | pending |
 | EDGE-11 |                               |                          | pending |
 | EDGE-12 |                               |                          | pending |
-| EDGE-13 |                               |                          | pending |
+| EDGE-13 | `src/fs_atomic.rs` (`write_bytes_atomic_with_sync`, `write_bytes_atomic`) | `fs_atomic::tests::write_bytes_atomic_preserves_target_if_sync_dir_fails_and_allows_symlink_target` | verified |
