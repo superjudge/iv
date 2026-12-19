@@ -1,13 +1,15 @@
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::config::{ExportPreset, is_safe_path_component};
-use crate::export::{compute_export_fingerprint, export_filename, export_photo_atomic};
+use crate::export::{
+    ExportError, compute_export_fingerprint, export_filename, export_photo_atomic,
+};
 use crate::fs_atomic::sync_dir;
 use crate::model::{EditParams, FolderSlot, Mark};
 use crate::shoot::manifest::ExportRecord;
@@ -635,11 +637,129 @@ pub(crate) fn acquire_execute_lock(root: &Path) -> Result<ShootExecuteLock, Shoo
     acquire_execute_lock_with_fallback(&default_lock_dir(), &fallback_temp_lock_dir(), root)
 }
 
+fn is_fatal_storage_error(root: &Path, err: &std::io::Error) -> bool {
+    if !root.is_dir() {
+        return true;
+    }
+    if matches!(
+        err.kind(),
+        ErrorKind::ReadOnlyFilesystem | ErrorKind::StorageFull | ErrorKind::BrokenPipe
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if matches!(
+            err.raw_os_error(),
+            Some(
+                libc::EIO | libc::ENODEV | libc::ENXIO | libc::EROFS | libc::ENOSPC | libc::ESTALE
+            )
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_pair_rollback<F>(
+    root: &Path,
+    photo: &mut crate::shoot::PhotoItem,
+    moved_pairs: Vec<(bool, PathBuf, PathBuf)>,
+    summary: &mut ExecuteSummary,
+    manifest_dirty: &mut bool,
+    mut rollback_fn: F,
+) -> Option<std::io::Error>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<MoveOutcome>,
+{
+    let mut fatal_err = None;
+    let mut rollback_failed = false;
+
+    for (is_jpeg, orig_src, moved_dst) in moved_pairs.into_iter().rev() {
+        match rollback_fn(&moved_dst, &orig_src) {
+            Ok(MoveOutcome::Moved) => {
+                if is_jpeg {
+                    photo.jpeg_path = Some(orig_src);
+                } else {
+                    photo.raw_path = Some(orig_src);
+                }
+            }
+            Ok(MoveOutcome::Collision) => {
+                rollback_failed = true;
+                if is_jpeg {
+                    photo.jpeg_path = Some(moved_dst.clone());
+                } else {
+                    photo.raw_path = Some(moved_dst.clone());
+                }
+                summary.errors.push(format!(
+                    "failed to roll back {} -> {} for '{}': destination already exists",
+                    moved_dst.display(),
+                    orig_src.display(),
+                    photo.stem
+                ));
+            }
+            Err(err) => {
+                rollback_failed = true;
+                if is_jpeg {
+                    photo.jpeg_path = Some(moved_dst.clone());
+                } else {
+                    photo.raw_path = Some(moved_dst.clone());
+                }
+                summary.errors.push(format!(
+                    "failed to roll back {} -> {} for '{}': {err}",
+                    moved_dst.display(),
+                    orig_src.display(),
+                    photo.stem
+                ));
+                if fatal_err.is_none() && is_fatal_storage_error(root, &err) {
+                    fatal_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if rollback_failed {
+        // Align `physical_folder` with `pair_candidates` precedence (JPEG slot if present, else RAW slot).
+        let preferred_path = photo.jpeg_path.as_deref().or(photo.raw_path.as_deref());
+        if let Some(slot) = preferred_path.and_then(|p| path_folder_slot(root, p)) {
+            photo.physical_folder = slot;
+        }
+        photo.mark_dirty = true;
+        *manifest_dirty = true;
+    }
+
+    fatal_err
+}
+
+fn record_partial_moved_pairs(
+    root: &Path,
+    photo: &mut crate::shoot::PhotoItem,
+    moved_pairs: Vec<(bool, PathBuf, PathBuf)>,
+    manifest_dirty: &mut bool,
+) {
+    if moved_pairs.is_empty() {
+        return;
+    }
+    for (is_jpeg, _, moved_dst) in moved_pairs {
+        if is_jpeg {
+            photo.jpeg_path = Some(moved_dst);
+        } else {
+            photo.raw_path = Some(moved_dst);
+        }
+    }
+    let preferred_path = photo.jpeg_path.as_deref().or(photo.raw_path.as_deref());
+    if let Some(slot) = preferred_path.and_then(|p| path_folder_slot(root, p)) {
+        photo.physical_folder = slot;
+    }
+    photo.mark_dirty = true;
+    *manifest_dirty = true;
+}
+
 fn run_moves(
     shoot: &mut Shoot,
     summary: &mut ExecuteSummary,
     progress: &Option<crossbeam_channel::Sender<ExecuteProgress>>,
-) {
+) -> Option<std::io::Error> {
     let total_moves = shoot
         .photos
         .iter()
@@ -651,6 +771,15 @@ fn run_moves(
     }
 
     let root = shoot.root.clone();
+    if !root.is_dir() {
+        return Some(std::io::Error::new(
+            ErrorKind::NotFound,
+            format!(
+                "shoot root directory is no longer accessible: {}",
+                root.display()
+            ),
+        ));
+    }
     for photo in &mut shoot.photos {
         let target = photo.mark.target_folder();
         let pending = collect_pending_moves(&root, photo);
@@ -681,6 +810,9 @@ fn run_moves(
             }
         }
         if let Some(err) = symlink_err {
+            if is_fatal_storage_error(&root, &err) {
+                return Some(err);
+            }
             summary.errors.push(format!(
                 "refusing symlinked slot folder for '{}': {err}",
                 photo.stem
@@ -700,10 +832,23 @@ fn run_moves(
             continue;
         }
 
+        if !root.is_dir() {
+            return Some(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!(
+                    "shoot root directory is no longer accessible: {}",
+                    root.display()
+                ),
+            ));
+        }
         let target_dir = slot_dir(&root, target);
         if target != FolderSlot::Root
-            && let Err(err) = std::fs::create_dir_all(&target_dir)
+            && let Err(err) = std::fs::create_dir(&target_dir)
+            && !(err.kind() == ErrorKind::AlreadyExists && target_dir.is_dir())
         {
+            if is_fatal_storage_error(&root, &err) {
+                return Some(err);
+            }
             summary.errors.push(format!(
                 "failed to create target folder {}: {err}",
                 target_dir.display()
@@ -722,25 +867,50 @@ fn run_moves(
                     moved_pairs.push((item.is_jpeg, item.src, item.dst));
                 }
                 Ok(MoveOutcome::Collision) => {
-                    for (_, orig_src, moved_dst) in moved_pairs.drain(..).rev() {
-                        let _ = move_file_no_overwrite(&moved_dst, &orig_src);
-                    }
+                    let rb_fatal = apply_pair_rollback(
+                        &root,
+                        photo,
+                        std::mem::take(&mut moved_pairs),
+                        summary,
+                        &mut shoot.manifest_dirty,
+                        move_file_no_overwrite,
+                    );
                     summary.conflicts.push(ExecuteConflict {
                         stem: photo.stem.clone(),
                         reason: format!("destination already exists: {}", item.dst.display()),
                     });
+                    if let Some(fatal) = rb_fatal {
+                        return Some(fatal);
+                    }
                     aborted = true;
                     break;
                 }
                 Err(err) => {
-                    for (_, orig_src, moved_dst) in moved_pairs.drain(..).rev() {
-                        let _ = move_file_no_overwrite(&moved_dst, &orig_src);
-                    }
                     summary.errors.push(format!(
                         "failed to move {} -> {}: {err}",
                         item.src.display(),
                         item.dst.display()
                     ));
+                    if is_fatal_storage_error(&root, &err) {
+                        record_partial_moved_pairs(
+                            &root,
+                            photo,
+                            std::mem::take(&mut moved_pairs),
+                            &mut shoot.manifest_dirty,
+                        );
+                        return Some(err);
+                    }
+                    let rb_fatal = apply_pair_rollback(
+                        &root,
+                        photo,
+                        std::mem::take(&mut moved_pairs),
+                        summary,
+                        &mut shoot.manifest_dirty,
+                        move_file_no_overwrite,
+                    );
+                    if let Some(fatal) = rb_fatal {
+                        return Some(fatal);
+                    }
                     aborted = true;
                     break;
                 }
@@ -765,6 +935,8 @@ fn run_moves(
         completed += 1;
         emit_progress(progress, "moving", completed, total_moves);
     }
+
+    None
 }
 
 struct ExportJob {
@@ -778,12 +950,16 @@ struct ExportJob {
     old_filename: Option<String>,
 }
 
-fn run_exports(
+fn run_exports_with<F>(
     shoot: &mut Shoot,
     presets: &[ExportPreset],
     summary: &mut ExecuteSummary,
     progress: &Option<crossbeam_channel::Sender<ExecuteProgress>>,
-) {
+    export_fn: &F,
+) -> Option<std::io::Error>
+where
+    F: Fn(&Path, &EditParams, &ExportPreset, &Path, &str) -> Result<String, ExportError> + Sync,
+{
     let mut seen_names = HashSet::new();
     let mut enabled_presets = Vec::new();
     for preset in presets {
@@ -801,7 +977,7 @@ fn run_exports(
     }
 
     if enabled_presets.is_empty() {
-        return;
+        return None;
     }
 
     let mut jobs = Vec::new();
@@ -864,6 +1040,9 @@ fn run_exports(
 
             let fingerprint = match compute_export_fingerprint(src_jpeg, &photo.edit, preset) {
                 Ok(fp) => fp,
+                Err(err) if is_fatal_storage_error(&shoot.root, &err) => {
+                    return Some(err);
+                }
                 Err(err) => {
                     summary.errors.push(format!(
                         "failed to fingerprint '{}' ({}): {err}",
@@ -900,41 +1079,63 @@ fn run_exports(
     }
 
     if jobs.is_empty() {
-        return;
+        return None;
     }
 
     let total = jobs.len();
     let completed = AtomicUsize::new(0);
+    let abort_flag = AtomicBool::new(false);
+    let shoot_root = shoot.root.clone();
     emit_progress(progress, "exporting", 0, total);
 
     let results: Vec<_> = jobs
         .par_iter()
         .map(|job| {
-            let res = export_photo_atomic(
+            // CR-0003 INV-9 / TR-6 / EDGE-10: halt remaining queued Rayon jobs once fatal storage error occurs.
+            if abort_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            let res = export_fn(
                 &job.src_jpeg,
                 &job.edit,
                 &job.preset,
                 &job.out_dir,
                 &job.stem,
             );
+            if let Err(ExportError::Io(ref io_err)) = res
+                && is_fatal_storage_error(&shoot_root, io_err)
+            {
+                abort_flag.store(true, Ordering::Release);
+            }
             let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
             emit_progress(progress, "exporting", done, total);
-            res
+            Some(res)
         })
         .collect();
 
-    for (job, res) in jobs.into_iter().zip(results) {
+    let mut fatal_err: Option<std::io::Error> = None;
+    for (job, res_opt) in jobs.into_iter().zip(results) {
+        let Some(res) = res_opt else {
+            continue;
+        };
         match res {
             Ok(filename) => {
-                if let Some(old_name) = job.old_filename {
+                if fatal_err.is_none()
+                    && let Some(old_name) = job.old_filename
+                {
                     let old_path = job.out_dir.join(&old_name);
                     match std::fs::remove_file(&old_path) {
                         Ok(()) => summary.removed_exports += 1,
                         Err(err) if err.kind() == ErrorKind::NotFound => {}
-                        Err(err) => summary.errors.push(format!(
-                            "failed to remove superseded export {}: {err}",
-                            old_path.display()
-                        )),
+                        Err(err) => {
+                            summary.errors.push(format!(
+                                "failed to remove superseded export {}: {err}",
+                                old_path.display()
+                            ));
+                            if is_fatal_storage_error(&shoot_root, &err) {
+                                fatal_err = Some(err);
+                            }
+                        }
                     }
                 }
                 shoot.photos[job.photo_idx].exports.insert(
@@ -947,6 +1148,16 @@ fn run_exports(
                 summary.exported += 1;
                 shoot.manifest_dirty = true;
             }
+            Err(ExportError::Io(io_err)) => {
+                let is_fatal = is_fatal_storage_error(&shoot_root, &io_err);
+                summary.errors.push(format!(
+                    "failed to export '{}' ({}): {io_err}",
+                    job.stem, job.preset.name
+                ));
+                if is_fatal && fatal_err.is_none() {
+                    fatal_err = Some(io_err);
+                }
+            }
             Err(err) => {
                 summary.errors.push(format!(
                     "failed to export '{}' ({}): {err}",
@@ -955,6 +1166,8 @@ fn run_exports(
             }
         }
     }
+
+    fatal_err
 }
 
 fn clean_one_tracked_export(
@@ -963,12 +1176,12 @@ fn clean_one_tracked_export(
     filename: &str,
     summary: &mut ExecuteSummary,
     manifest_dirty: &mut bool,
-) -> bool {
+) -> (bool, Option<std::io::Error>) {
     if !is_safe_path_component(preset_name) || !is_safe_path_component(filename) {
         summary.errors.push(format!(
             "refusing unsafe stale export path ({preset_name:?}, {filename:?})"
         ));
-        return false;
+        return (false, None);
     }
     // CR-0003 INV-6 / TR-7 / EDGE-7: never unlink through a symlink inside `exported/`.
     if let Err(err) = ensure_no_symlink_components(
@@ -976,28 +1189,32 @@ fn clean_one_tracked_export(
         &["exported", preset_name, filename],
         TargetLeafKind::RegularFile,
     ) {
+        if is_fatal_storage_error(root, &err) {
+            return (false, Some(err));
+        }
         summary.errors.push(format!(
             "refusing symlink stale export path ({preset_name:?}, {filename:?}): {err}"
         ));
-        return false;
+        return (false, None);
     }
     let path = root.join("exported").join(preset_name).join(filename);
     match std::fs::remove_file(&path) {
         Ok(()) => {
             summary.removed_exports += 1;
             *manifest_dirty = true;
-            true
+            (true, None)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             *manifest_dirty = true;
-            true
+            (true, None)
         }
         Err(err) => {
             summary.errors.push(format!(
                 "failed to remove stale export {}: {err}",
                 path.display()
             ));
-            false
+            let fatal = is_fatal_storage_error(root, &err).then_some(err);
+            (false, fatal)
         }
     }
 }
@@ -1006,7 +1223,7 @@ fn run_cleanup(
     shoot: &mut Shoot,
     summary: &mut ExecuteSummary,
     progress: &Option<crossbeam_channel::Sender<ExecuteProgress>>,
-) {
+) -> Option<std::io::Error> {
     let pending_orphan_count = shoot.stale_exports_to_clean.len();
     let pending_non_keep_count: usize = shoot
         .photos
@@ -1016,46 +1233,97 @@ fn run_cleanup(
         .sum();
     let total = pending_orphan_count + pending_non_keep_count;
     if total == 0 {
-        return;
+        return None;
     }
 
     let mut completed = 0usize;
     emit_progress(progress, "cleaning", 0, total);
 
-    let orphan_pairs = std::mem::take(&mut shoot.stale_exports_to_clean);
-    for (preset_name, filename) in orphan_pairs {
-        if !clean_one_tracked_export(
+    let mut orphan_iter = std::mem::take(&mut shoot.stale_exports_to_clean).into_iter();
+    while let Some((preset_name, filename)) = orphan_iter.next() {
+        let (removed, fatal) = clean_one_tracked_export(
             &shoot.root,
             &preset_name,
             &filename,
             summary,
             &mut shoot.manifest_dirty,
-        ) {
+        );
+        if !removed {
             shoot.stale_exports_to_clean.push((preset_name, filename));
         }
         completed += 1;
         emit_progress(progress, "cleaning", completed, total);
+        if let Some(err) = fatal {
+            shoot.stale_exports_to_clean.extend(orphan_iter);
+            return Some(err);
+        }
     }
 
     for photo in &mut shoot.photos {
         if (photo.mark == Mark::Keep && photo.jpeg_path.is_some()) || photo.exports.is_empty() {
             continue;
         }
-        let exports = std::mem::take(&mut photo.exports);
-        for (preset_name, rec) in exports {
-            if !clean_one_tracked_export(
+        let mut exports_iter = std::mem::take(&mut photo.exports).into_iter();
+        while let Some((preset_name, rec)) = exports_iter.next() {
+            let (removed, fatal) = clean_one_tracked_export(
                 &shoot.root,
                 &preset_name,
                 &rec.filename,
                 summary,
                 &mut shoot.manifest_dirty,
-            ) {
+            );
+            if !removed {
                 photo.exports.insert(preset_name, rec);
             }
             completed += 1;
             emit_progress(progress, "cleaning", completed, total);
+            if let Some(err) = fatal {
+                photo.exports.extend(exports_iter);
+                return Some(err);
+            }
         }
     }
+
+    None
+}
+
+fn execute_phases_with<F>(
+    shoot: &mut Shoot,
+    presets: &[ExportPreset],
+    progress: Option<crossbeam_channel::Sender<ExecuteProgress>>,
+    export_fn: F,
+) -> Result<ExecuteSummary, ShootError>
+where
+    F: Fn(&Path, &EditParams, &ExportPreset, &Path, &str) -> Result<String, ExportError> + Sync,
+{
+    let mut summary = ExecuteSummary::default();
+
+    // CR-0003 INV-9 / TR-6: checkpoint `.iv.json` after each phase and skip downstream phases on fatal error.
+    if let Some(fatal_err) = run_moves(shoot, &mut summary, &progress) {
+        if shoot.root.is_dir() {
+            let _ = shoot.save_if_dirty();
+        }
+        return Err(ShootError::Io(fatal_err));
+    }
+    shoot.save_if_dirty()?;
+
+    if let Some(fatal_err) = run_cleanup(shoot, &mut summary, &progress) {
+        if shoot.root.is_dir() {
+            let _ = shoot.save_if_dirty();
+        }
+        return Err(ShootError::Io(fatal_err));
+    }
+    shoot.save_if_dirty()?;
+
+    if let Some(fatal_err) = run_exports_with(shoot, presets, &mut summary, &progress, &export_fn) {
+        if shoot.root.is_dir() {
+            let _ = shoot.save_if_dirty();
+        }
+        return Err(ShootError::Io(fatal_err));
+    }
+
+    shoot.save_if_dirty()?;
+    Ok(summary)
 }
 
 /// Executes staged culling moves, parallel incremental preset exports, and stale cleanup idempotently.
@@ -1066,14 +1334,7 @@ pub fn execute_shoot(
 ) -> Result<ExecuteSummary, ShootError> {
     let _lock = acquire_execute_lock(&shoot.root)?;
     reconcile_shoot_in_place(shoot)?;
-
-    let mut summary = ExecuteSummary::default();
-    run_moves(shoot, &mut summary, &progress);
-    run_cleanup(shoot, &mut summary, &progress);
-    run_exports(shoot, presets, &mut summary, &progress);
-
-    shoot.save_if_dirty()?;
-    Ok(summary)
+    execute_phases_with(shoot, presets, progress, export_photo_atomic)
 }
 
 #[cfg(test)]
@@ -1973,5 +2234,156 @@ mod tests {
         assert_eq!(std::fs::read(&victim_file).unwrap(), b"DO-NOT-DELETE");
         assert!(std::fs::read_dir(&victim_dir).unwrap().next().is_none());
         assert!(!root_e.join("exported/web/EXP.jpg").exists());
+    }
+
+    #[test]
+    fn pair_move_rollback_failure_aligns_disk_truth_and_preserves_dirty_flag() {
+        // CR-0003 INV-7 / EDGE-9
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_test_jpeg(&root.join("selected/PAIR.JPG"), 120);
+        std::fs::write(root.join("PAIR.RAF"), b"RAW-PAIR").unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        let orig_jpg = root.join("PAIR.JPG");
+        let moved_jpg = root.join("selected/PAIR.JPG");
+        // Pretend PAIR started in Root with mark Keep, PAIR.JPG moved to selected/PAIR.JPG,
+        // PAIR.RAF failed, and rolling back PAIR.JPG fails with Collision.
+        shoot.photos[0].jpeg_path = Some(orig_jpg.clone());
+        shoot.photos[0].physical_folder = FolderSlot::Root;
+        shoot.photos[0].last_executed_folder = Some(FolderSlot::Root);
+        shoot.photos[0].mark = Mark::Keep;
+        shoot.photos[0].mark_dirty = false;
+        shoot.manifest_dirty = false;
+
+        let mut summary = ExecuteSummary::default();
+        let fatal = apply_pair_rollback(
+            root,
+            &mut shoot.photos[0],
+            vec![(true, orig_jpg, moved_jpg.clone())],
+            &mut summary,
+            &mut shoot.manifest_dirty,
+            |_from, _to| Ok(MoveOutcome::Collision),
+        );
+        assert!(fatal.is_none());
+        assert_eq!(summary.errors.len(), 1);
+        assert!(summary.errors[0].contains("failed to roll back"));
+        assert_eq!(
+            shoot.photos[0].jpeg_path.as_deref(),
+            Some(moved_jpg.as_path())
+        );
+        assert_eq!(
+            shoot.photos[0].raw_path.as_deref(),
+            Some(root.join("PAIR.RAF").as_path())
+        );
+        assert_eq!(shoot.photos[0].physical_folder, FolderSlot::Selected);
+        assert!(shoot.photos[0].mark_dirty);
+        assert!(shoot.manifest_dirty);
+
+        // Reverting mark to Unmarked must keep mark_dirty == true.
+        shoot.set_mark(0, Mark::Unmarked);
+        assert!(shoot.photos[0].mark_dirty);
+    }
+
+    #[test]
+    fn fatal_storage_abort_checkpoints_moves_and_skips_downstream_phases() {
+        // CR-0003 INV-9 / TR-6 / EDGE-10
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        // is_fatal_storage_error classification
+        assert!(!is_fatal_storage_error(
+            root,
+            &std::io::Error::from(ErrorKind::NotFound)
+        ));
+        assert!(!is_fatal_storage_error(
+            root,
+            &std::io::Error::from(ErrorKind::AlreadyExists)
+        ));
+        assert!(is_fatal_storage_error(
+            root,
+            &std::io::Error::from(ErrorKind::ReadOnlyFilesystem)
+        ));
+        assert!(is_fatal_storage_error(
+            root,
+            &std::io::Error::from(ErrorKind::StorageFull)
+        ));
+        #[cfg(unix)]
+        for errno in [
+            libc::EIO,
+            libc::ENODEV,
+            libc::ENXIO,
+            libc::EROFS,
+            libc::ENOSPC,
+            libc::ESTALE,
+        ] {
+            assert!(is_fatal_storage_error(
+                root,
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
+
+        // Case A: run_moves succeeds -> .iv.json checkpoint exists BEFORE run_exports hits fatal error -> remaining queued jobs abort.
+        write_test_jpeg(&root.join("P1.JPG"), 100);
+        write_test_jpeg(&root.join("P2.JPG"), 110);
+        let presets = test_presets();
+        let mut shoot = open_shoot(root).unwrap();
+        shoot.set_mark(0, Mark::Keep);
+        shoot.set_mark(1, Mark::Keep);
+
+        let export_calls = AtomicUsize::new(0);
+        let checkpoint_seen = AtomicBool::new(false);
+        let res = execute_phases_with(&mut shoot, &presets, None, |_src, _edit, _p, _out, _s| {
+            let n = export_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Verify move checkpoint already persisted `.iv.json` before export failure!
+                if let Ok(Some(m)) = load_manifest(root)
+                    && m.photos
+                        .values()
+                        .all(|rec| rec.mark == Mark::Keep && !rec.mark_dirty)
+                {
+                    checkpoint_seen.store(true, Ordering::SeqCst);
+                }
+            }
+            Err(ExportError::Io(std::io::Error::from(
+                ErrorKind::StorageFull,
+            )))
+        });
+        assert!(matches!(res, Err(ShootError::Io(err)) if err.kind() == ErrorKind::StorageFull));
+        assert!(checkpoint_seen.load(Ordering::SeqCst));
+        assert!(root.join("selected/P1.JPG").is_file());
+        assert!(root.join("selected/P2.JPG").is_file());
+        assert_eq!(shoot.photos[0].physical_folder, FolderSlot::Selected);
+        assert_eq!(shoot.photos[1].physical_folder, FolderSlot::Selected);
+
+        // Case B: missing shoot root triggers fatal abort inside run_moves and skips cleanup/exports entirely.
+        let dir_gone = TempDir::new().unwrap();
+        let root_gone = dir_gone.path().join("unmounted");
+        std::fs::create_dir_all(&root_gone).unwrap();
+        write_test_jpeg(&root_gone.join("GONE.JPG"), 90);
+        let mut shoot_gone = open_shoot(&root_gone).unwrap();
+        shoot_gone.set_mark(0, Mark::Keep);
+        shoot_gone
+            .stale_exports_to_clean
+            .push(("social".into(), "STALE.jpg".into()));
+        std::fs::remove_dir_all(&root_gone).unwrap();
+        assert!(is_fatal_storage_error(
+            &root_gone,
+            &std::io::Error::from(ErrorKind::NotFound)
+        ));
+
+        let export_after_unmount = AtomicUsize::new(0);
+        let res_gone = execute_phases_with(
+            &mut shoot_gone,
+            &presets,
+            None,
+            |_src, _edit, _p, _out, _s| {
+                export_after_unmount.fetch_add(1, Ordering::SeqCst);
+                Ok("x.jpg".into())
+            },
+        );
+        assert!(matches!(res_gone, Err(ShootError::Io(_))));
+        assert_eq!(export_after_unmount.load(Ordering::SeqCst), 0);
+        assert!(!shoot_gone.stale_exports_to_clean.is_empty());
     }
 }

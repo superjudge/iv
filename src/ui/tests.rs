@@ -1648,3 +1648,89 @@ fn active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file(
     app.reload_current();
     assert_eq!(app.decode_generation, gen_before);
 }
+
+#[test]
+fn poll_background_adopts_progressed_shoot_on_accessible_err_and_ignores_panic_sentinel() {
+    // CR-0003 INV-9 / EDGE-10
+    let dir = TempDir::new().unwrap();
+    let shoot_dir = dir.path().join("shoot");
+    let cache_path = dir.path().join("library_cache.json");
+    std::fs::create_dir_all(&shoot_dir).unwrap();
+    write_solid_jpeg(&shoot_dir.join("A.JPG"), 20, 20, [100, 120, 140]);
+
+    let mut app = IvApp::new_headless(Some(shoot_dir.clone()), Config::default(), None, cache_path);
+    app.shoot.as_mut().unwrap().set_mark(0, Mark::Keep);
+    let initial_shoot = app.shoot.clone().unwrap();
+
+    // Case 1: synthetic empty-root panic sentinel must NOT replace self.shoot.
+    let (tx1, rx1) = crossbeam_channel::bounded(1);
+    tx1.send((
+        Shoot {
+            root: PathBuf::new(),
+            photos: Vec::new(),
+            manifest_dirty: false,
+            had_manifest_on_disk: false,
+            stale_exports_to_clean: Vec::new(),
+        },
+        Err("execute worker panicked".to_string()),
+    ))
+    .unwrap();
+    app.execute.in_flight = true;
+    app.execute.done_rx = Some(rx1);
+    assert!(app.poll_background());
+    assert_eq!(app.shoot.as_ref().unwrap().root, shoot_dir);
+    assert_eq!(app.shoot.as_ref().unwrap().photos.len(), 1);
+    assert_eq!(
+        app.execute.last_error.as_deref(),
+        Some("execute worker panicked")
+    );
+    assert!(app.execute.last_finished_at.is_none());
+
+    // Case 2: accessible root with progressed Shoot (checkpointed post-move state) MUST be adopted
+    // so subsequent flush_if_dirty() does not overwrite checkpointed `.iv.json`.
+    let mut progressed = initial_shoot.clone();
+    progressed.photos[0].jpeg_path = Some(shoot_dir.join("selected/A.JPG"));
+    progressed.photos[0].physical_folder = crate::model::FolderSlot::Selected;
+    progressed.photos[0].last_executed_folder = Some(crate::model::FolderSlot::Selected);
+    progressed.photos[0].mark_dirty = false;
+    progressed.manifest_dirty = false;
+    progressed.save_if_dirty().unwrap();
+    crate::shoot::manifest::save_manifest_atomic(&shoot_dir, &progressed.to_manifest()).unwrap();
+
+    let (tx2, rx2) = crossbeam_channel::bounded(1);
+    tx2.send((progressed.clone(), Err("ENOSPC: disk full".to_string())))
+        .unwrap();
+    app.execute.in_flight = true;
+    app.execute.done_rx = Some(rx2);
+    assert!(app.poll_background());
+    assert_eq!(
+        app.shoot.as_ref().unwrap().photos[0].physical_folder,
+        crate::model::FolderSlot::Selected
+    );
+    assert!(!app.shoot.as_ref().unwrap().photos[0].mark_dirty);
+    assert!(!app.shoot.as_ref().unwrap().manifest_dirty);
+    assert_eq!(app.execute.last_error.as_deref(), Some("ENOSPC: disk full"));
+    assert!(app.execute.last_finished_at.is_none());
+    app.flush_if_dirty();
+    let disk_manifest = crate::shoot::manifest::load_manifest(&shoot_dir)
+        .unwrap()
+        .unwrap();
+    let rec = disk_manifest.photos.values().next().unwrap();
+    assert!(!rec.mark_dirty);
+    assert_eq!(
+        rec.last_executed_folder,
+        Some(crate::model::FolderSlot::Selected)
+    );
+
+    // Case 3: unmounted/inaccessible root (`!root.is_dir()`) is NOT adopted.
+    let mut detached = progressed.clone();
+    detached.photos[0].mark = Mark::Reject;
+    std::fs::remove_dir_all(&shoot_dir).unwrap();
+    let (tx3, rx3) = crossbeam_channel::bounded(1);
+    tx3.send((detached, Err("ENODEV".to_string()))).unwrap();
+    app.execute.in_flight = true;
+    app.execute.done_rx = Some(rx3);
+    assert!(app.poll_background());
+    assert_eq!(app.shoot.as_ref().unwrap().photos[0].mark, Mark::Keep);
+    assert_eq!(app.execute.last_error.as_deref(), Some("ENODEV"));
+}

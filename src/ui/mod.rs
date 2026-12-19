@@ -112,7 +112,7 @@ struct ExecuteState {
     handle: Option<std::thread::JoinHandle<()>>,
     progress: Option<ExecuteProgress>,
     progress_rx: Option<crossbeam_channel::Receiver<ExecuteProgress>>,
-    done_rx: Option<crossbeam_channel::Receiver<Result<(Shoot, ExecuteSummary), String>>>,
+    done_rx: Option<crossbeam_channel::Receiver<(Shoot, Result<ExecuteSummary, String>)>>,
     last_summary: Option<ExecuteSummary>,
     last_finished_at: Option<Instant>,
     last_error: Option<String>,
@@ -415,6 +415,26 @@ impl IvApp {
         }
     }
 
+    fn apply_executed_shoot(&mut self, updated_shoot: Shoot) {
+        let prev_key = self.active_photo().map(|p| p.key.clone());
+        let next_active = prev_key
+            .as_deref()
+            .and_then(|k| updated_shoot.photos.iter().position(|p| p.key == k))
+            .or_else(|| (!updated_shoot.photos.is_empty()).then_some(0));
+
+        self.shoot = Some(updated_shoot);
+        self.active_idx = next_active;
+        self.ensure_active_in_filter();
+        if self.active_idx.is_none() {
+            self.exit_crop_mode();
+        }
+        self.decode_generation += 1;
+        self.grid.clear();
+        self.sync_active_shoot_counts_into_drives();
+        self.recompute_pending_count();
+        self.request_decode_window();
+    }
+
     /// Polls background decode, library scan, and `execute` channels. Returns `true` if state updated.
     pub fn poll_background(&mut self) -> bool {
         let mut updated = self.decode_cache.poll_updates();
@@ -493,24 +513,8 @@ impl IvApp {
             self.execute.progress_rx = None;
             self.execute.done_rx = None;
             match done {
-                Ok(Ok((updated_shoot, summary))) => {
-                    let prev_key = self.active_photo().map(|p| p.key.clone());
-                    let next_active = prev_key
-                        .as_deref()
-                        .and_then(|k| updated_shoot.photos.iter().position(|p| p.key == k))
-                        .or_else(|| (!updated_shoot.photos.is_empty()).then_some(0));
-
-                    self.shoot = Some(updated_shoot);
-                    self.active_idx = next_active;
-                    self.ensure_active_in_filter();
-                    if self.active_idx.is_none() {
-                        self.exit_crop_mode();
-                    }
-                    self.decode_generation += 1;
-                    self.grid.clear();
-                    self.sync_active_shoot_counts_into_drives();
-                    self.recompute_pending_count();
-                    self.request_decode_window();
+                Ok((updated_shoot, Ok(summary))) => {
+                    self.apply_executed_shoot(updated_shoot);
                     self.execute.last_finished_at =
                         if summary.conflicts.is_empty() && summary.errors.is_empty() {
                             Some(Instant::now())
@@ -521,7 +525,17 @@ impl IvApp {
                     self.execute.last_error = None;
                     updated = true;
                 }
-                Ok(Err(err_msg)) => {
+                Ok((updated_shoot, Err(err_msg))) => {
+                    // CR-0003 INV-9 / EDGE-10: adopt progressed `Shoot` on accessible-root error so
+                    // autosave cannot clobber checkpointed `.iv.json`, while ignoring panic sentinels.
+                    let should_adopt = self.shoot.as_ref().is_some_and(|cur| {
+                        updated_shoot.root == cur.root
+                            && updated_shoot.root.is_dir()
+                            && updated_shoot != *cur
+                    });
+                    if should_adopt {
+                        self.apply_executed_shoot(updated_shoot);
+                    }
                     self.execute.last_finished_at = None;
                     self.execute.last_error = Some(err_msg);
                     updated = true;
@@ -810,10 +824,7 @@ impl IvApp {
                         },
                     )
                 });
-                let payload = match res {
-                    Ok(summary) => Ok((shoot_out, summary)),
-                    Err(err) => Err(err.to_string()),
-                };
+                let payload = (shoot_out, res.map_err(|err| err.to_string()));
                 let _ = done_tx.send(payload);
                 if let Some(c) = ctx {
                     c.request_repaint();
