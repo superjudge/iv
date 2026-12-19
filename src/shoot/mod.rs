@@ -42,6 +42,83 @@ pub enum ShootError {
 
     #[error("unsupported manifest version: {0}")]
     UnsupportedManifestVersion(u32),
+
+    #[error("shoot is already being executed by another iv process: {0}")]
+    ShootLocked(PathBuf),
+}
+
+/// Expected filesystem node kind when validating relative paths without following symlinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetLeafKind {
+    Dir,
+    RegularFile,
+}
+
+/// Rejects symlinks or mismatched node kinds along `base/rel_components[..]`, leaving `base` unrestricted.
+pub(crate) fn ensure_no_symlink_components(
+    base: &Path,
+    rel_components: &[&str],
+    leaf_kind: TargetLeafKind,
+) -> std::io::Result<()> {
+    if rel_components.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "relative path component list cannot be empty",
+        ));
+    }
+
+    let mut cursor = base.to_path_buf();
+    for (idx, component) in rel_components.iter().enumerate() {
+        cursor.push(component);
+        let meta = match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink path component: {}", cursor.display()),
+            ));
+        }
+
+        let is_last = idx + 1 == rel_components.len();
+        if !is_last {
+            if !ft.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("expected directory component: {}", cursor.display()),
+                ));
+            }
+        } else {
+            match leaf_kind {
+                TargetLeafKind::Dir if !ft.is_dir() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("expected directory: {}", cursor.display()),
+                    ));
+                }
+                TargetLeafKind::RegularFile if !ft.is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("expected regular file: {}", cursor.display()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Ensures a non-root slot directory (`selected/`, `rejected/`, `trash/`) is not a symlink or non-directory.
+pub(crate) fn ensure_slot_dir_no_symlink(root: &Path, slot: FolderSlot) -> std::io::Result<()> {
+    match slot.subdir_name() {
+        Some(sub) => ensure_no_symlink_components(root, &[sub], TargetLeafKind::Dir),
+        None => Ok(()),
+    }
 }
 
 /// Logical photo item formed by pairing case-insensitive stems across JPEG and RAW files.
@@ -692,12 +769,19 @@ impl Shoot {
     /// Counts pending execute work: pending moves, enabled presets needing export,
     /// and stale tracked exports queued for cleanup.
     pub fn pending_change_count(&self, presets: &[ExportPreset]) -> usize {
-        // CR-0002 INV-2 / EDGE-1: count only stale cleanup pairs with safe path components.
+        // CR-0002 INV-2 / EDGE-1 + CR-0003 INV-6 / EDGE-7: count only stale cleanup pairs with safe non-symlink paths.
         let mut count = self
             .stale_exports_to_clean
             .iter()
             .filter(|(preset_name, filename)| {
-                is_safe_path_component(preset_name) && is_safe_path_component(filename)
+                is_safe_path_component(preset_name)
+                    && is_safe_path_component(filename)
+                    && ensure_no_symlink_components(
+                        &self.root,
+                        &["exported", preset_name, filename],
+                        TargetLeafKind::RegularFile,
+                    )
+                    .is_ok()
             })
             .count();
 
@@ -712,13 +796,35 @@ impl Shoot {
 
         for photo in &self.photos {
             let target = photo.mark.target_folder();
-            let jpeg_needs_move = photo.jpeg_path.is_some() && photo.physical_folder != target;
+            let jpeg_needs_move = photo
+                .jpeg_path
+                .as_deref()
+                .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
             let raw_needs_move = photo
                 .raw_path
                 .as_deref()
                 .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
             if jpeg_needs_move || raw_needs_move {
-                count += 1;
+                // CR-0003 INV-6 / EDGE-6: exclude moves traversing a symlinked slot directory (source or target).
+                let mut blocked_by_symlink =
+                    ensure_slot_dir_no_symlink(&self.root, target).is_err();
+                if !blocked_by_symlink {
+                    for path in [photo.jpeg_path.as_deref(), photo.raw_path.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(src_slot) = path_folder_slot(&self.root, path)
+                            && src_slot != target
+                            && ensure_slot_dir_no_symlink(&self.root, src_slot).is_err()
+                        {
+                            blocked_by_symlink = true;
+                            break;
+                        }
+                    }
+                }
+                if !blocked_by_symlink {
+                    count += 1;
+                }
             }
 
             if photo.mark == Mark::Keep
@@ -729,9 +835,24 @@ impl Shoot {
                     if !is_safe_path_component(&expected_filename) {
                         continue;
                     }
-                    // CR-0002 EDGE-3: skip unsafe existing tracked filename (matches run_exports refusal; never probe disk).
+                    if ensure_no_symlink_components(
+                        &self.root,
+                        &["exported", &preset.name, &expected_filename],
+                        TargetLeafKind::RegularFile,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    // CR-0002 EDGE-3 + CR-0003 EDGE-7: skip unsafe or symlinked existing tracked filename.
                     if let Some(existing) = photo.exports.get(&preset.name)
-                        && !is_safe_path_component(&existing.filename)
+                        && (!is_safe_path_component(&existing.filename)
+                            || ensure_no_symlink_components(
+                                &self.root,
+                                &["exported", &preset.name, &existing.filename],
+                                TargetLeafKind::RegularFile,
+                            )
+                            .is_err())
                     {
                         continue;
                     }
@@ -748,12 +869,19 @@ impl Shoot {
                     }
                 }
             } else if !photo.exports.is_empty() {
-                // CR-0002 EDGE-4: skip unsafe preset/filename keys in tracked exports.
+                // CR-0002 EDGE-4 + CR-0003 EDGE-7: skip unsafe or symlinked cleanup targets.
                 count += photo
                     .exports
                     .iter()
                     .filter(|(preset_name, rec)| {
-                        is_safe_path_component(preset_name) && is_safe_path_component(&rec.filename)
+                        is_safe_path_component(preset_name)
+                            && is_safe_path_component(&rec.filename)
+                            && ensure_no_symlink_components(
+                                &self.root,
+                                &["exported", preset_name, &rec.filename],
+                                TargetLeafKind::RegularFile,
+                            )
+                            .is_ok()
                     })
                     .count();
             }
@@ -772,8 +900,18 @@ impl Shoot {
         }
         photo.mark = mark;
         let target = mark.target_folder();
-        photo.mark_dirty =
-            photo.physical_folder != target || photo.last_executed_folder != Some(target);
+        let jpeg_dirty = photo
+            .jpeg_path
+            .as_deref()
+            .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
+        let raw_dirty = photo
+            .raw_path
+            .as_deref()
+            .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
+        photo.mark_dirty = jpeg_dirty
+            || raw_dirty
+            || photo.physical_folder != target
+            || photo.last_executed_folder != Some(target);
         self.manifest_dirty = true;
     }
 
@@ -1508,5 +1646,170 @@ mod tests {
         );
 
         assert_eq!(shoot.pending_change_count(&presets), 0);
+    }
+
+    #[test]
+    fn ensure_no_symlink_components_enforces_dir_vs_file_and_allows_symlink_base() {
+        // CR-0003 INV-6 / EDGE-5
+        let dir = TempDir::new().unwrap();
+        let real_root = dir.path().join("real_shoot");
+        std::fs::create_dir_all(real_root.join("exported/social")).unwrap();
+        std::fs::create_dir_all(real_root.join("selected")).unwrap();
+        std::fs::write(real_root.join("exported/social/A.jpg"), b"ok").unwrap();
+
+        ensure_no_symlink_components(&real_root, &["selected"], TargetLeafKind::Dir).unwrap();
+        ensure_no_symlink_components(
+            &real_root,
+            &["exported", "social", "A.jpg"],
+            TargetLeafKind::RegularFile,
+        )
+        .unwrap();
+        ensure_no_symlink_components(
+            &real_root,
+            &["exported", "social", "missing.jpg"],
+            TargetLeafKind::RegularFile,
+        )
+        .unwrap();
+
+        // Wrong leaf kind fails even without symlinks
+        assert!(
+            ensure_no_symlink_components(
+                &real_root,
+                &["exported", "social"],
+                TargetLeafKind::RegularFile,
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_no_symlink_components(
+                &real_root,
+                &["exported", "social", "A.jpg"],
+                TargetLeafKind::Dir,
+            )
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let link_root = dir.path().join("shoot_symlink");
+            std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+            // Symlinked shoot root itself is allowed (`EDGE-5`).
+            ensure_no_symlink_components(&link_root, &["selected"], TargetLeafKind::Dir).unwrap();
+            ensure_no_symlink_components(
+                &link_root,
+                &["exported", "social", "A.jpg"],
+                TargetLeafKind::RegularFile,
+            )
+            .unwrap();
+
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, real_root.join("rejected")).unwrap();
+            assert!(ensure_slot_dir_no_symlink(&real_root, FolderSlot::Rejected).is_err());
+
+            let decoy_file = dir.path().join("victim.jpg");
+            std::fs::write(&decoy_file, b"keep").unwrap();
+            std::os::unix::fs::symlink(&decoy_file, real_root.join("exported/social/LINK.jpg"))
+                .unwrap();
+            assert!(
+                ensure_no_symlink_components(
+                    &real_root,
+                    &["exported", "social", "LINK.jpg"],
+                    TargetLeafKind::RegularFile,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn set_mark_keeps_mark_dirty_for_split_pair_after_revert() {
+        // CR-0003 INV-7 / EDGE-9
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_jpeg(&root.join("selected/A.JPG"), None);
+        std::fs::write(root.join("A.RAF"), b"RAW").unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        assert_eq!(shoot.photos.len(), 1);
+        assert_eq!(shoot.photos[0].physical_folder, FolderSlot::Selected);
+
+        // Split pair where JPEG already moved to `selected/` while RAW stayed in `root/`,
+        // simulating partial execute with failed rollback (`physical_folder = Selected`, `last_executed_folder = Some(Root)`).
+        shoot.photos[0].last_executed_folder = Some(FolderSlot::Root);
+        shoot.photos[0].mark_dirty = true;
+
+        // Reverting mark back to Unmarked (target Root == last_executed_folder) must keep `mark_dirty == true`
+        // because JPEG is still inside `selected/`.
+        shoot.set_mark(0, Mark::Unmarked);
+        assert!(shoot.photos[0].mark_dirty);
+        assert!(shoot.manifest_dirty);
+
+        // Symmetric split case: JPEG in `root/` (`physical_folder = Root`), RAW in `selected/`.
+        shoot.photos[0].jpeg_path = Some(root.join("A.JPG"));
+        shoot.photos[0].raw_path = Some(root.join("selected/A.RAF"));
+        shoot.photos[0].physical_folder = FolderSlot::Root;
+        shoot.photos[0].last_executed_folder = Some(FolderSlot::Root);
+        shoot.photos[0].mark = Mark::Keep;
+        shoot.set_mark(0, Mark::Unmarked);
+        assert!(shoot.photos[0].mark_dirty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_change_count_excludes_symlinked_slots_and_exports() {
+        // CR-0003 INV-6 / EDGE-6 / EDGE-7
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("shoot");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Split pair: A.JPG in Root, A.RAF inside symlinked `selected/`
+        write_jpeg(&root.join("A.JPG"), None);
+        std::fs::write(outside.join("A.RAF"), b"RAW").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("selected")).unwrap();
+
+        // B.JPG in Root with symlinked `exported/social/` target AND superseded symlink leaf
+        write_jpeg(&root.join("B.JPG"), None);
+        std::fs::create_dir_all(root.join("exported")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("exported/social")).unwrap();
+
+        let mut presets = sample_presets();
+        presets[0].enabled = true;
+        presets[1].enabled = false;
+
+        let mut shoot = open_shoot(&root).unwrap();
+        // Split pair A (`Unmarked`, `target = Root`) has RAW inside symlinked `selected/` -> move excluded
+        assert_eq!(shoot.photos[0].stem, "A");
+        assert!(shoot.photos[0].raw_path.is_some());
+
+        // Stale cleanup through symlink leaf `exported/web/C.jpg` -> excluded
+        std::fs::create_dir_all(root.join("exported/web")).unwrap();
+        let target_c = dir.path().join("c_target.jpg");
+        std::fs::write(&target_c, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target_c, root.join("exported/web/C.jpg")).unwrap();
+        shoot
+            .stale_exports_to_clean
+            .push(("web".into(), "C.jpg".into()));
+
+        // B is `Keep` in Root, `exported/social/` is symlinked, and `exported/web/B.webp` (superseded export) is a symlink -> both excluded
+        std::os::unix::fs::symlink(&target_c, root.join("exported/web/B.webp")).unwrap();
+        presets[1].enabled = true;
+        shoot.photos[1].mark = Mark::Keep;
+        shoot.photos[1].physical_folder = FolderSlot::Root;
+        shoot.photos[1].last_executed_folder = Some(FolderSlot::Root);
+        shoot.photos[1].exports.insert(
+            "web".into(),
+            ExportRecord {
+                filename: "B.webp".into(),
+                fingerprint: "fp".into(),
+            },
+        );
+        assert_eq!(shoot.pending_change_count(&presets), 0);
+
+        // Marking A `Keep` when targeting symlinked `selected/` and symlinked `exported/social/` -> still excluded
+        shoot.set_mark(0, Mark::Keep);
+        assert_eq!(shoot.pending_change_count(&[presets[0].clone()]), 0);
     }
 }

@@ -25,12 +25,56 @@ fn resolve_target(path: &Path) -> std::io::Result<(&Path, bool, &std::ffi::OsStr
     }
 }
 
-/// Atomically writes `bytes` to `path` via a sibling unique temporary file, `sync_all`, and `rename`.
-pub(crate) fn write_bytes_atomic(
+fn handle_sync_dir_result(dir: &Path, res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            tracing::debug!(
+                path = %dir.display(),
+                error = %err,
+                "filesystem does not support syncing directory fd; continuing"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Flushes directory metadata entries to stable storage after atomic renames or before source unlinks.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("sync_dir path is not a directory: {}", dir.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let dir_file = std::fs::File::open(dir)?;
+        handle_sync_dir_result(dir, dir_file.sync_all())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = handle_sync_dir_result(dir, Ok(()));
+        Ok(())
+    }
+}
+
+fn write_bytes_atomic_with_sync<F>(
     path: &Path,
     bytes: &[u8],
     create_parents: bool,
-) -> std::io::Result<()> {
+    sync_fn: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
     let (dir, should_create_parent, file_name) = resolve_target(path)?;
     if create_parents && should_create_parent {
         std::fs::create_dir_all(dir)?;
@@ -62,6 +106,7 @@ pub(crate) fn write_bytes_atomic(
                     let _ = std::fs::remove_file(&tmp_path);
                     return Err(err);
                 }
+                sync_fn(dir)?;
                 return Ok(());
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -73,6 +118,15 @@ pub(crate) fn write_bytes_atomic(
         std::io::ErrorKind::AlreadyExists,
         "failed to allocate unique temporary file path",
     ))
+}
+
+/// Atomically writes `bytes` to `path` via a sibling unique temporary file, `sync_all`, `rename`, and `sync_dir`.
+pub(crate) fn write_bytes_atomic(
+    path: &Path,
+    bytes: &[u8],
+    create_parents: bool,
+) -> std::io::Result<()> {
+    write_bytes_atomic_with_sync(path, bytes, create_parents, sync_dir)
 }
 
 #[cfg(test)]
@@ -156,5 +210,93 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmps.is_empty());
+    }
+
+    #[test]
+    fn sync_dir_validates_dirs_and_discriminates_errno_kinds() {
+        // CR-0003 EDGE-8
+        let dir = TempDir::new().unwrap();
+        let sentinel = dir.path().join("keep.txt");
+        std::fs::write(&sentinel, b"keep-bytes").unwrap();
+
+        sync_dir(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep-bytes");
+
+        let file_err = sync_dir(&sentinel).unwrap_err();
+        assert_eq!(file_err.kind(), std::io::ErrorKind::NotADirectory);
+
+        let missing_err = sync_dir(&dir.path().join("does-not-exist")).unwrap_err();
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+
+        assert!(
+            handle_sync_dir_result(
+                dir.path(),
+                Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+            )
+            .is_ok()
+        );
+        assert!(
+            handle_sync_dir_result(
+                dir.path(),
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+            )
+            .is_ok()
+        );
+
+        let ro_err = handle_sync_dir_result(
+            dir.path(),
+            Err(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem)),
+        )
+        .unwrap_err();
+        assert_eq!(ro_err.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+
+        let perm_err = handle_sync_dir_result(
+            dir.path(),
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        )
+        .unwrap_err();
+        assert_eq!(perm_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        #[cfg(unix)]
+        {
+            let eio_err = handle_sync_dir_result(
+                dir.path(),
+                Err(std::io::Error::from_raw_os_error(libc::EIO)),
+            )
+            .unwrap_err();
+            assert_eq!(eio_err.raw_os_error(), Some(libc::EIO));
+        }
+    }
+
+    #[test]
+    fn write_bytes_atomic_preserves_target_if_sync_dir_fails_and_allows_symlink_target() {
+        // CR-0003 EDGE-13 & Constraint (symlinked config.toml target remains allowed)
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("config.toml");
+
+        let err = write_bytes_atomic_with_sync(&target, b"important-state", false, |_| {
+            Err(std::io::Error::other("simulated sync_dir EIO"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated sync_dir EIO"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"important-state");
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        #[cfg(unix)]
+        {
+            let real_target = dir.path().join("dotfile-config.toml");
+            std::fs::write(&real_target, b"old").unwrap();
+            let link_path = dir.path().join("symlink-config.toml");
+            std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+
+            write_bytes_atomic(&link_path, b"new-config", false).unwrap();
+            assert_eq!(std::fs::read(&link_path).unwrap(), b"new-config");
+        }
     }
 }
