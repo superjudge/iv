@@ -11,7 +11,10 @@ use crate::export::{compute_export_fingerprint, export_filename, export_photo_at
 use crate::fs_atomic::sync_dir;
 use crate::model::{EditParams, FolderSlot, Mark};
 use crate::shoot::manifest::ExportRecord;
-use crate::shoot::{Shoot, ShootError, path_folder_slot, reconcile_shoot_in_place, slot_dir};
+use crate::shoot::{
+    Shoot, ShootError, TargetLeafKind, ensure_no_symlink_components, ensure_slot_dir_no_symlink,
+    path_folder_slot, reconcile_shoot_in_place, slot_dir,
+};
 
 static MOVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const COPY_BUF_BYTES: usize = 64 * 1024;
@@ -441,6 +444,197 @@ fn collect_pending_moves(root: &Path, photo: &crate::shoot::PhotoItem) -> Vec<Pe
     moves
 }
 
+/// Holds an OS-level advisory lock on `<lock_dir>/<sha256(canonical_root)>.lock` for `execute_shoot`.
+///
+/// Dropping this guard closes the file handle (releasing the kernel lock) without unlinking the lockfile.
+pub(crate) struct ShootExecuteLock {
+    _file: std::fs::File,
+    #[cfg(test)]
+    lock_path: PathBuf,
+}
+
+/// Returns the primary per-user cache lock directory (`<cache_dir>/iv/locks`), falling back to a private temp dir.
+pub(crate) fn default_lock_dir() -> PathBuf {
+    if let Some(proj) = directories::ProjectDirs::from("", "", "iv") {
+        proj.cache_dir().join("locks")
+    } else {
+        fallback_temp_lock_dir()
+    }
+}
+
+fn fallback_temp_lock_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        // SAFETY: `libc::geteuid()` is always safe and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("iv-locks-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("iv-locks")
+    }
+}
+
+fn is_lock_dir_fallback_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if err.raw_os_error() == Some(libc::EROFS) {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_lock_dir_metadata(lock_dir: &Path, verify_owner: bool) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(lock_dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing symlink lock directory: {}", lock_dir.display()),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            ErrorKind::NotADirectory,
+            format!(
+                "lock directory path is not a directory: {}",
+                lock_dir.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    if verify_owner {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `libc::geteuid()` is always safe and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing temp lock directory owned by another user: {}",
+                    lock_dir.display()
+                ),
+            ));
+        }
+    }
+    let _ = verify_owner;
+    Ok(())
+}
+
+fn ensure_safe_lock_dir(lock_dir: &Path, verify_owner: bool) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(lock_dir) {
+        Ok(_) => verify_lock_dir_metadata(lock_dir, verify_owner),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(lock_dir)?;
+            verify_lock_dir_metadata(lock_dir, verify_owner)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn canonical_shoot_lock_filename(root: &Path) -> String {
+    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_os_str().as_encoded_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut hex = String::with_capacity(69);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex.push_str(".lock");
+    hex
+}
+
+fn acquire_execute_lock_in_inner(
+    lock_dir: &Path,
+    root: &Path,
+    verify_owner: bool,
+) -> Result<ShootExecuteLock, ShootError> {
+    ensure_safe_lock_dir(lock_dir, verify_owner)?;
+    let lock_path = lock_dir.join(canonical_shoot_lock_filename(root));
+
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(ShootError::Io(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-file lockfile: {}",
+                    lock_path.display()
+                ),
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(ShootError::Io(err)),
+    }
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts.open(&lock_path)?;
+
+    match file.try_lock() {
+        Ok(()) => Ok(ShootExecuteLock {
+            _file: file,
+            #[cfg(test)]
+            lock_path,
+        }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(ShootError::ShootLocked(root.to_path_buf())),
+        Err(std::fs::TryLockError::Error(err)) => Err(ShootError::Io(err)),
+    }
+}
+
+/// Acquires the single-writer shoot execution lock inside `lock_dir`.
+pub(crate) fn acquire_execute_lock_in(
+    lock_dir: &Path,
+    root: &Path,
+) -> Result<ShootExecuteLock, ShootError> {
+    acquire_execute_lock_in_inner(lock_dir, root, false)
+}
+
+fn acquire_execute_lock_with_fallback(
+    primary_dir: &Path,
+    fallback_dir: &Path,
+    root: &Path,
+) -> Result<ShootExecuteLock, ShootError> {
+    match acquire_execute_lock_in(primary_dir, root) {
+        Ok(lock) => Ok(lock),
+        Err(ShootError::Io(err)) if is_lock_dir_fallback_error(&err) => {
+            tracing::warn!(
+                primary = %primary_dir.display(),
+                fallback = %fallback_dir.display(),
+                error = %err,
+                "primary lock directory is unwritable; falling back to private temp lock directory"
+            );
+            acquire_execute_lock_in_inner(fallback_dir, root, true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Acquires the single-writer shoot execution lock under the user cache directory (with private temp fallback).
+pub(crate) fn acquire_execute_lock(root: &Path) -> Result<ShootExecuteLock, ShootError> {
+    acquire_execute_lock_with_fallback(&default_lock_dir(), &fallback_temp_lock_dir(), root)
+}
+
 fn run_moves(
     shoot: &mut Shoot,
     summary: &mut ExecuteSummary,
@@ -471,6 +665,28 @@ fn run_moves(
                 photo.mark_dirty = false;
                 shoot.manifest_dirty = true;
             }
+            continue;
+        }
+
+        // CR-0003 INV-6 / TR-7 / EDGE-6: reject symlinked slot dirs (source or target) before probing or create_dir_all.
+        let mut symlink_err = ensure_slot_dir_no_symlink(&root, target).err();
+        if symlink_err.is_none() {
+            for item in &pending {
+                if let Some(src_slot) = path_folder_slot(&root, &item.src)
+                    && let Err(err) = ensure_slot_dir_no_symlink(&root, src_slot)
+                {
+                    symlink_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = symlink_err {
+            summary.errors.push(format!(
+                "refusing symlinked slot folder for '{}': {err}",
+                photo.stem
+            ));
+            completed += 1;
+            emit_progress(progress, "moving", completed, total_moves);
             continue;
         }
 
@@ -620,6 +836,31 @@ fn run_exports(
                 ));
                 continue;
             }
+            // CR-0003 INV-6 / TR-7 / EDGE-7: reject symlinks for both expected output and superseded old export.
+            if let Err(err) = ensure_no_symlink_components(
+                &shoot.root,
+                &["exported", &preset.name, &expected_filename],
+                TargetLeafKind::RegularFile,
+            ) {
+                summary.errors.push(format!(
+                    "refusing symlink export target for '{}' ({}): {err}",
+                    photo.stem, preset.name
+                ));
+                continue;
+            }
+            if let Some(ref old_name) = old_filename
+                && let Err(err) = ensure_no_symlink_components(
+                    &shoot.root,
+                    &["exported", &preset.name, old_name],
+                    TargetLeafKind::RegularFile,
+                )
+            {
+                summary.errors.push(format!(
+                    "refusing symlink stale export target {:?} for '{}' ({}): {err}",
+                    old_name, photo.stem, preset.name
+                ));
+                continue;
+            }
 
             let fingerprint = match compute_export_fingerprint(src_jpeg, &photo.edit, preset) {
                 Ok(fp) => fp,
@@ -729,6 +970,17 @@ fn clean_one_tracked_export(
         ));
         return false;
     }
+    // CR-0003 INV-6 / TR-7 / EDGE-7: never unlink through a symlink inside `exported/`.
+    if let Err(err) = ensure_no_symlink_components(
+        root,
+        &["exported", preset_name, filename],
+        TargetLeafKind::RegularFile,
+    ) {
+        summary.errors.push(format!(
+            "refusing symlink stale export path ({preset_name:?}, {filename:?}): {err}"
+        ));
+        return false;
+    }
     let path = root.join("exported").join(preset_name).join(filename);
     match std::fs::remove_file(&path) {
         Ok(()) => {
@@ -812,6 +1064,7 @@ pub fn execute_shoot(
     presets: &[ExportPreset],
     progress: Option<crossbeam_channel::Sender<ExecuteProgress>>,
 ) -> Result<ExecuteSummary, ShootError> {
+    let _lock = acquire_execute_lock(&shoot.root)?;
     reconcile_shoot_in_place(shoot)?;
 
     let mut summary = ExecuteSummary::default();
@@ -1515,5 +1768,210 @@ mod tests {
             shoot.photos[0].jpeg_path.as_deref(),
             Some(root.join("selected/TR3.JPG").as_path())
         );
+    }
+
+    #[test]
+    fn execute_lock_prevents_concurrent_runs_with_cache_fallback_and_symlink_guards() {
+        // CR-0003 INV-8 / TR-6 / EDGE-11 / EDGE-12
+        let dir = TempDir::new().unwrap();
+        let lock_dir = dir.path().join("locks");
+        let shoot_a = dir.path().join("shoot_a");
+        let shoot_b = dir.path().join("shoot_b");
+        std::fs::create_dir_all(&shoot_a).unwrap();
+        std::fs::create_dir_all(&shoot_b).unwrap();
+        write_test_jpeg(&shoot_a.join("A.JPG"), 100);
+
+        let lock_a = acquire_execute_lock_in(&lock_dir, &shoot_a).unwrap();
+        let lock_path = lock_a.lock_path.clone();
+        assert!(lock_path.is_file());
+
+        // Same canonical shoot fails immediately with ShootLocked.
+        assert!(matches!(
+            acquire_execute_lock_in(&lock_dir, &shoot_a),
+            Err(ShootError::ShootLocked(_))
+        ));
+
+        // Independent shoot locks cleanly.
+        let lock_b = acquire_execute_lock_in(&lock_dir, &shoot_b).unwrap();
+        drop(lock_b);
+
+        // View-only reads succeed while shoot_a is locked and create no files in shoot_a.
+        let before_entries: Vec<_> = std::fs::read_dir(&shoot_a).unwrap().collect();
+        assert_eq!(crate::shoot::open_shoot(&shoot_a).unwrap().photos.len(), 1);
+        assert_eq!(
+            crate::shoot::open_shoot_fast(&shoot_a)
+                .unwrap()
+                .0
+                .photos
+                .len(),
+            1
+        );
+        assert_eq!(crate::shoot::count_shoot_fast(&shoot_a).unwrap().total, 1);
+        assert_eq!(
+            std::fs::read_dir(&shoot_a).unwrap().count(),
+            before_entries.len()
+        );
+
+        // Dropping lock releases OS lock without unlinking lockfile.
+        drop(lock_a);
+        assert!(lock_path.exists());
+        let reacquired = acquire_execute_lock_in(&lock_dir, &shoot_a).unwrap();
+        drop(reacquired);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Two symlink paths to the same canonical shoot collide on the same lock.
+            let link_a1 = dir.path().join("link_a1");
+            let link_a2 = dir.path().join("link_a2");
+            std::os::unix::fs::symlink(&shoot_a, &link_a1).unwrap();
+            std::os::unix::fs::symlink(&shoot_a, &link_a2).unwrap();
+            let _held = acquire_execute_lock_in(&lock_dir, &link_a1).unwrap();
+            assert!(matches!(
+                acquire_execute_lock_in(&lock_dir, &link_a2),
+                Err(ShootError::ShootLocked(_))
+            ));
+            drop(_held);
+
+            // Symlinked lock directory is refused.
+            let real_dir = dir.path().join("real_lock_target");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            let sym_lock_dir = dir.path().join("sym_lock_dir");
+            std::os::unix::fs::symlink(&real_dir, &sym_lock_dir).unwrap();
+            assert!(acquire_execute_lock_in(&sym_lock_dir, &shoot_a).is_err());
+
+            // Pre-placed symlink at `<lock_dir>/<sha256>.lock` is refused.
+            let sym_file_dir = dir.path().join("sym_file_dir");
+            std::fs::create_dir_all(&sym_file_dir).unwrap();
+            let lock_name = canonical_shoot_lock_filename(&shoot_a);
+            let victim = dir.path().join("victim.txt");
+            std::fs::write(&victim, b"keep").unwrap();
+            std::os::unix::fs::symlink(&victim, sym_file_dir.join(lock_name)).unwrap();
+            assert!(acquire_execute_lock_in(&sym_file_dir, &shoot_a).is_err());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+
+            // Unwritable primary lock dir falls back to private temp lock dir (only when non-root).
+            let ro_parent = dir.path().join("ro_parent");
+            std::fs::create_dir_all(&ro_parent).unwrap();
+            let mut perms = std::fs::metadata(&ro_parent).unwrap().permissions();
+            perms.set_mode(0o555);
+            std::fs::set_permissions(&ro_parent, perms).unwrap();
+            let fallback_dir = dir.path().join("fallback_locks");
+            // SAFETY: `libc::geteuid()` is always safe and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                let fb_lock = acquire_execute_lock_with_fallback(
+                    &ro_parent.join("locks"),
+                    &fallback_dir,
+                    &shoot_a,
+                )
+                .unwrap();
+                assert!(fb_lock.lock_path.starts_with(&fallback_dir));
+                let fb_meta = std::fs::symlink_metadata(&fallback_dir).unwrap();
+                assert_eq!(fb_meta.permissions().mode() & 0o777, 0o700);
+                drop(fb_lock);
+            }
+            let mut restore = std::fs::metadata(&ro_parent).unwrap().permissions();
+            restore.set_mode(0o755);
+            std::fs::set_permissions(&ro_parent, restore).unwrap();
+
+            // `execute_shoot` returns ShootLocked when another handle holds default lock dir lock.
+            let _exec_held = acquire_execute_lock(&shoot_a).unwrap();
+            let mut shoot = open_shoot(&shoot_a).unwrap();
+            shoot.set_mark(0, Mark::Keep);
+            assert!(matches!(
+                execute_shoot(&mut shoot, &[], None),
+                Err(ShootError::ShootLocked(_))
+            ));
+            assert!(shoot_a.join("A.JPG").exists());
+            assert!(!shoot_a.join("selected/A.JPG").exists());
+            assert!(!shoot_a.join(MANIFEST_FILENAME).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_containment_blocks_internal_escapes_while_allowing_symlink_root() {
+        // CR-0003 INV-6 / TR-7 / EDGE-5 / EDGE-6 / EDGE-7
+        // Case A (EDGE-5): symlinked shoot root works normally for moves and exports.
+        let dir_ok = TempDir::new().unwrap();
+        let real_root = dir_ok.path().join("real_shoot");
+        let link_root = dir_ok.path().join("link_shoot");
+        std::fs::create_dir_all(&real_root).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+        write_test_jpeg(&real_root.join("OK.JPG"), 120);
+        let presets = test_presets();
+
+        let mut shoot_ok = open_shoot(&link_root).unwrap();
+        shoot_ok.set_mark(0, Mark::Keep);
+        let summary_ok = execute_shoot(&mut shoot_ok, &presets, None).unwrap();
+        assert_eq!(summary_ok.moved, 1);
+        assert_eq!(summary_ok.exported, 1);
+        assert!(summary_ok.errors.is_empty());
+        assert!(real_root.join("selected/OK.JPG").is_file());
+        assert!(real_root.join("exported/social/OK.jpg").is_file());
+
+        // Case B (EDGE-6): symlinked slot directory blocks move in, move out, split-pair stray move, and dangling create_dir_all.
+        let dir_slot = TempDir::new().unwrap();
+        let root_s = dir_slot.path().join("shoot");
+        let outside = dir_slot.path().join("outside");
+        std::fs::create_dir_all(&root_s).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        write_test_jpeg(&outside.join("OUT.JPG"), 100);
+        std::fs::write(outside.join("SPLIT.RAF"), b"RAW-OUT").unwrap();
+        write_test_jpeg(&root_s.join("IN.JPG"), 110);
+        write_test_jpeg(&root_s.join("SPLIT.JPG"), 120);
+        std::os::unix::fs::symlink(&outside, root_s.join("selected")).unwrap();
+        std::os::unix::fs::symlink(
+            dir_slot.path().join("dangling_rej"),
+            root_s.join("rejected"),
+        )
+        .unwrap();
+
+        let mut shoot_s = open_shoot(&root_s).unwrap();
+        let idx_in = shoot_s.photos.iter().position(|p| p.stem == "IN").unwrap();
+        shoot_s.set_mark(idx_in, Mark::Keep); // move IN symlinked selected/
+        let idx_out = shoot_s.photos.iter().position(|p| p.stem == "OUT").unwrap();
+        shoot_s.set_mark(idx_out, Mark::Reject); // move OUT of symlinked selected/ into dangling symlinked rejected/
+        // SPLIT stays Unmarked (target Root) with SPLIT.JPG in Root and SPLIT.RAF in symlinked selected/
+        let summary_s = execute_shoot(&mut shoot_s, &[], None).unwrap();
+        assert!(summary_s.errors.len() >= 3);
+        assert!(root_s.join("IN.JPG").exists());
+        assert!(outside.join("OUT.JPG").exists());
+        assert!(outside.join("SPLIT.RAF").exists());
+        assert!(!dir_slot.path().join("dangling_rej").exists());
+
+        // Case C (EDGE-7): symlinked exported dir, stale leaf, and superseded old_filename are refused without touching targets.
+        let dir_exp = TempDir::new().unwrap();
+        let root_e = dir_exp.path().join("shoot");
+        let victim_dir = dir_exp.path().join("victim_dir");
+        std::fs::create_dir_all(root_e.join("selected")).unwrap();
+        std::fs::create_dir_all(root_e.join("exported/web")).unwrap();
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let victim_file = dir_exp.path().join("victim.jpg");
+        std::fs::write(&victim_file, b"DO-NOT-DELETE").unwrap();
+        write_test_jpeg(&root_e.join("selected/EXP.JPG"), 130);
+        std::os::unix::fs::symlink(&victim_dir, root_e.join("exported/social")).unwrap();
+        std::os::unix::fs::symlink(&victim_file, root_e.join("exported/web/STALE.jpg")).unwrap();
+        std::os::unix::fs::symlink(&victim_file, root_e.join("exported/web/EXP.webp")).unwrap();
+
+        let mut presets_e = test_presets();
+        presets_e[1].enabled = true; // web (jpeg) -> expects EXP.jpg while old tracked is EXP.webp symlink
+        let mut shoot_e = open_shoot(&root_e).unwrap();
+        shoot_e
+            .stale_exports_to_clean
+            .push(("web".into(), "STALE.jpg".into()));
+        shoot_e.photos[0].exports.insert(
+            "web".into(),
+            ExportRecord {
+                filename: "EXP.webp".into(),
+                fingerprint: "old".into(),
+            },
+        );
+        let summary_e = execute_shoot(&mut shoot_e, &presets_e, None).unwrap();
+        assert!(summary_e.errors.len() >= 3);
+        assert_eq!(std::fs::read(&victim_file).unwrap(), b"DO-NOT-DELETE");
+        assert!(std::fs::read_dir(&victim_dir).unwrap().next().is_none());
+        assert!(!root_e.join("exported/web/EXP.jpg").exists());
     }
 }

@@ -287,9 +287,9 @@ None.
 | INV-3   | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::move_and_copy_never_delete_dst_when_remove_file_src_fails` | verified |
 | INV-4   | `src/shoot/execute.rs` (`copy_atomic_then_remove_with`, `sha256_file`) | `execute::tests::copy_atomic_then_remove_verifies_sha256_preserves_metadata_and_cleans_corrupt_tmp` | verified |
 | INV-5   | `src/fs_atomic.rs` (`sync_dir`, `write_bytes_atomic`), `src/shoot/execute.rs` (`sync_move_dirs_with`) | `execute::tests::sync_dir_runs_before_src_unlink_and_tr3_reconciles_safely` | verified |
-| INV-6   |                               |                          | pending |
+| INV-6   | `src/shoot/mod.rs` (`ensure_no_symlink_components`, `ensure_slot_dir_no_symlink`, `pending_change_count`), `src/shoot/execute.rs` (`run_moves`, `run_exports`, `clean_one_tracked_export`) | `shoot::tests::{ensure_no_symlink_components_enforces_dir_vs_file_and_allows_symlink_base, pending_change_count_excludes_symlinked_slots_and_exports}`, `execute::tests::symlink_containment_blocks_internal_escapes_while_allowing_symlink_root` | verified |
 | INV-7   |                               |                          | pending |
-| INV-8   |                               |                          | pending |
+| INV-8   | `src/shoot/execute.rs` (`ShootExecuteLock`, `acquire_execute_lock`, `acquire_execute_lock_in`, `execute_shoot`) | `execute::tests::execute_lock_prevents_concurrent_runs_with_cache_fallback_and_symlink_guards` | verified |
 | INV-9   |                               |                          | pending |
 | TR-1    | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::move_and_copy_never_delete_dst_when_remove_file_src_fails` | verified |
 | TR-2    | `src/shoot/execute.rs` (`rename_noreplace`, `place_file_no_overwrite_same_fs_with`) | `execute::tests::move_file_blocks_file_and_dangling_symlink_collisions_and_cleans_mvtmp` | verified |
@@ -297,17 +297,17 @@ None.
 | TR-4    | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::move_and_copy_never_delete_dst_when_remove_file_src_fails` | verified |
 | TR-5    | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::sync_dir_runs_before_src_unlink_and_tr3_reconciles_safely` | verified |
 | TR-6    |                               |                          | pending |
-| TR-7    |                               |                          | pending |
+| TR-7    | `src/shoot/execute.rs` (`run_moves`, `run_exports`, `clean_one_tracked_export`) | `execute::tests::symlink_containment_blocks_internal_escapes_while_allowing_symlink_root` | verified |
 | EDGE-1  | `src/shoot/execute.rs` (`path_exists_no_follow`, `move_file_no_overwrite`, `copy_atomic_then_remove_with`) | `execute::tests::move_file_blocks_file_and_dangling_symlink_collisions_and_cleans_mvtmp` | verified |
 | EDGE-2  | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`, `copy_atomic_then_remove_with`) | `execute::tests::move_and_copy_never_delete_dst_when_remove_file_src_fails` | verified |
 | EDGE-3  | `src/shoot/execute.rs` (`copy_atomic_then_remove_with`, `sha256_file`) | `execute::tests::copy_atomic_then_remove_verifies_sha256_preserves_metadata_and_cleans_corrupt_tmp` | verified |
 | EDGE-4  | `src/shoot/execute.rs` (`place_file_no_overwrite_same_fs_with`) | `execute::tests::move_file_blocks_file_and_dangling_symlink_collisions_and_cleans_mvtmp` | verified |
-| EDGE-5  |                               |                          | pending |
-| EDGE-6  |                               |                          | pending |
-| EDGE-7  |                               |                          | pending |
+| EDGE-5  | `src/shoot/mod.rs` (`ensure_no_symlink_components`), `src/shoot/execute.rs` (`execute_shoot`) | `shoot::tests::ensure_no_symlink_components_enforces_dir_vs_file_and_allows_symlink_base`, `execute::tests::symlink_containment_blocks_internal_escapes_while_allowing_symlink_root` | verified |
+| EDGE-6  | `src/shoot/mod.rs` (`pending_change_count`), `src/shoot/execute.rs` (`run_moves`) | `shoot::tests::pending_change_count_excludes_symlinked_slots_and_exports`, `execute::tests::symlink_containment_blocks_internal_escapes_while_allowing_symlink_root` | verified |
+| EDGE-7  | `src/shoot/mod.rs` (`pending_change_count`), `src/shoot/execute.rs` (`run_exports`, `clean_one_tracked_export`) | `shoot::tests::pending_change_count_excludes_symlinked_slots_and_exports`, `execute::tests::symlink_containment_blocks_internal_escapes_while_allowing_symlink_root` | verified |
 | EDGE-8  | `src/fs_atomic.rs` (`sync_dir`, `handle_sync_dir_result`) | `fs_atomic::tests::sync_dir_validates_dirs_and_discriminates_errno_kinds` | verified |
 | EDGE-9  |                               |                          | pending |
 | EDGE-10 |                               |                          | pending |
-| EDGE-11 |                               |                          | pending |
-| EDGE-12 |                               |                          | pending |
+| EDGE-11 | `src/shoot/execute.rs` (`acquire_execute_lock_in`, `execute_shoot`) | `execute::tests::execute_lock_prevents_concurrent_runs_with_cache_fallback_and_symlink_guards` | verified |
+| EDGE-12 | `src/shoot/execute.rs` (`ensure_safe_lock_dir`, `acquire_execute_lock_in_inner`, `acquire_execute_lock_with_fallback`) | `execute::tests::execute_lock_prevents_concurrent_runs_with_cache_fallback_and_symlink_guards` | verified |
 | EDGE-13 | `src/fs_atomic.rs` (`write_bytes_atomic_with_sync`, `write_bytes_atomic`) | `fs_atomic::tests::write_bytes_atomic_preserves_target_if_sync_dir_fails_and_allows_symlink_target` | verified |
