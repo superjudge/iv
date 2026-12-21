@@ -84,7 +84,7 @@ impl PlannedMove {
         shoot.manifest_dirty = true;
     }
 
-    pub(crate) fn target_mut<'a>(
+    pub(crate) fn rollback_target_mut<'a>(
         &self,
         shoot: &'a mut Shoot,
     ) -> (&'a Path, &'a mut PhotoItem, &'a mut bool) {
@@ -277,10 +277,9 @@ impl fmt::Display for PlanRefusal {
                 f,
                 "refusing unsafe export preset name {preset_name:?} for '{stem}'"
             ),
-            Self::SymlinkedSlot { stem, slot, detail } => write!(
-                f,
-                "refusing symlinked slot folder {slot:?} for '{stem}': {detail}"
-            ),
+            Self::SymlinkedSlot { stem, slot, detail } => {
+                write!(f, "refusing symlinked slot {slot:?} for '{stem}': {detail}")
+            }
             Self::SymlinkedTarget {
                 preset_name,
                 filename,
@@ -311,7 +310,7 @@ impl fmt::Display for PlanRefusal {
     }
 }
 
-fn ensure_root_accessible(root: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_root_accessible(root: &Path) -> std::io::Result<()> {
     if !root.is_dir() {
         return Err(std::io::Error::new(
             ErrorKind::NotFound,
@@ -322,6 +321,43 @@ fn ensure_root_accessible(root: &Path) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Validates that `exported/<preset_name>/<filename>` uses safe path segments and contains no symlinks.
+/// Returns `Ok(None)` if valid, `Ok(Some(refusal))` for non-fatal refusals, or `Err(err)` for fatal storage errors.
+fn validate_export_target<S>(
+    root: &Path,
+    stem: Option<&str>,
+    preset_name: &str,
+    filename: &str,
+    symlink_check: &mut S,
+) -> std::io::Result<Option<PlanRefusal>>
+where
+    S: FnMut(&Path, &[&str], TargetLeafKind) -> std::io::Result<()>,
+{
+    if !is_safe_path_component(preset_name) || !is_safe_path_component(filename) {
+        return Ok(Some(PlanRefusal::UnsafePath {
+            preset_name: preset_name.to_string(),
+            filename: Some(filename.to_string()),
+            stem: stem.map(str::to_string),
+        }));
+    }
+    if let Err(err) = symlink_check(
+        root,
+        &["exported", preset_name, filename],
+        TargetLeafKind::RegularFile,
+    ) {
+        if is_fatal_storage_error(root, &err) {
+            return Err(err);
+        }
+        return Ok(Some(PlanRefusal::SymlinkedTarget {
+            preset_name: preset_name.to_string(),
+            filename: filename.to_string(),
+            stem: stem.map(str::to_string),
+            detail: err.to_string(),
+        }));
+    }
+    Ok(None)
 }
 
 impl ShootPlan {
@@ -432,34 +468,21 @@ impl ShootPlan {
     pub(crate) fn plan_cleanup(shoot: &Shoot) -> std::io::Result<CleanupPlan> {
         ensure_root_accessible(&shoot.root)?;
         let mut plan = CleanupPlan::default();
+        let mut symlink_check = ensure_no_symlink_components;
 
-        let mut check_one = |origin: CleanupOrigin,
-                             stem: Option<&str>,
-                             preset_name: &str,
-                             filename: &str|
+        let mut push_if_valid = |origin: CleanupOrigin,
+                                 stem: Option<&str>,
+                                 preset_name: &str,
+                                 filename: &str|
          -> std::io::Result<()> {
-            if !is_safe_path_component(preset_name) || !is_safe_path_component(filename) {
-                plan.refusals.push(PlanRefusal::UnsafePath {
-                    preset_name: preset_name.to_string(),
-                    filename: Some(filename.to_string()),
-                    stem: stem.map(str::to_string),
-                });
-                return Ok(());
-            }
-            if let Err(err) = ensure_no_symlink_components(
+            if let Some(refusal) = validate_export_target(
                 &shoot.root,
-                &["exported", preset_name, filename],
-                TargetLeafKind::RegularFile,
-            ) {
-                if is_fatal_storage_error(&shoot.root, &err) {
-                    return Err(err);
-                }
-                plan.refusals.push(PlanRefusal::SymlinkedTarget {
-                    preset_name: preset_name.to_string(),
-                    filename: filename.to_string(),
-                    stem: stem.map(str::to_string),
-                    detail: err.to_string(),
-                });
+                stem,
+                preset_name,
+                filename,
+                &mut symlink_check,
+            )? {
+                plan.refusals.push(refusal);
                 return Ok(());
             }
             plan.ops.push(PlannedCleanup {
@@ -472,7 +495,7 @@ impl ShootPlan {
         };
 
         for (preset_name, filename) in &shoot.stale_exports_to_clean {
-            check_one(CleanupOrigin::Orphan, None, preset_name, filename)?;
+            push_if_valid(CleanupOrigin::Orphan, None, preset_name, filename)?;
         }
 
         for (idx, photo) in shoot.photos.iter().enumerate() {
@@ -480,7 +503,7 @@ impl ShootPlan {
                 continue;
             }
             for (preset_name, rec) in &photo.exports {
-                check_one(
+                push_if_valid(
                     CleanupOrigin::PhotoExport(PhotoRef(idx)),
                     Some(&photo.stem),
                     preset_name,
@@ -547,59 +570,29 @@ impl ShootPlan {
 
             for &preset in &enabled_presets {
                 let expected_filename = export_filename(&photo.stem, preset.format);
-                if !is_safe_path_component(&expected_filename) {
-                    plan.refusals.push(PlanRefusal::UnsafePath {
-                        preset_name: preset.name.clone(),
-                        filename: Some(expected_filename),
-                        stem: Some(photo.stem.clone()),
-                    });
-                    continue;
-                }
                 let old_filename = photo.exports.get(&preset.name).and_then(|rec| {
                     (rec.filename != expected_filename).then(|| rec.filename.clone())
                 });
-                if let Some(ref old_name) = old_filename
-                    && !is_safe_path_component(old_name)
-                {
-                    plan.refusals.push(PlanRefusal::UnsafePath {
-                        preset_name: preset.name.clone(),
-                        filename: Some(old_name.clone()),
-                        stem: Some(photo.stem.clone()),
-                    });
-                    continue;
-                }
-                if let Err(err) = symlink_check(
+                if let Some(refusal) = validate_export_target(
                     &shoot.root,
-                    &["exported", &preset.name, &expected_filename],
-                    TargetLeafKind::RegularFile,
-                ) {
-                    if is_fatal_storage_error(&shoot.root, &err) {
-                        return Err(err);
-                    }
-                    plan.refusals.push(PlanRefusal::SymlinkedTarget {
-                        preset_name: preset.name.clone(),
-                        filename: expected_filename,
-                        stem: Some(photo.stem.clone()),
-                        detail: err.to_string(),
-                    });
+                    Some(&photo.stem),
+                    &preset.name,
+                    &expected_filename,
+                    &mut symlink_check,
+                )? {
+                    plan.refusals.push(refusal);
                     continue;
                 }
                 if let Some(ref old_name) = old_filename
-                    && let Err(err) = symlink_check(
+                    && let Some(refusal) = validate_export_target(
                         &shoot.root,
-                        &["exported", &preset.name, old_name],
-                        TargetLeafKind::RegularFile,
-                    )
+                        Some(&photo.stem),
+                        &preset.name,
+                        old_name,
+                        &mut symlink_check,
+                    )?
                 {
-                    if is_fatal_storage_error(&shoot.root, &err) {
-                        return Err(err);
-                    }
-                    plan.refusals.push(PlanRefusal::SymlinkedTarget {
-                        preset_name: preset.name.clone(),
-                        filename: old_name.clone(),
-                        stem: Some(photo.stem.clone()),
-                        detail: err.to_string(),
-                    });
+                    plan.refusals.push(refusal);
                     continue;
                 }
 
@@ -702,8 +695,8 @@ mod tests {
         assert_eq!(mv.files()[1].role, FileRole::Raw);
         assert_eq!(mv.files()[1].dst, root.join("selected/A.RAF"));
 
-        // target_mut returns disjoint borrow without cloning shoot.root.
-        let (r, p, dirty) = mv.target_mut(&mut shoot);
+        // rollback_target_mut returns disjoint borrow without cloning shoot.root.
+        let (r, p, dirty) = mv.rollback_target_mut(&mut shoot);
         assert_eq!(r, root);
         assert_eq!(p.stem, "A");
         *dirty = false;
@@ -1024,6 +1017,13 @@ mod tests {
             } if preset_name == "../escape"
         ));
 
+        let b_social = plan
+            .ops
+            .iter()
+            .find(|op| op.stem == "B" && op.preset.name == "social")
+            .unwrap();
+        assert_eq!(b_social.preset.quality, 88);
+
         let b_web = plan
             .ops
             .iter()
@@ -1076,11 +1076,6 @@ mod tests {
             },
         );
 
-        let missing_idx = shoot
-            .photos
-            .iter()
-            .position(|p| p.stem == "MISSING_SRC")
-            .unwrap();
         std::fs::remove_file(root.join("selected/MISSING_SRC.JPG")).unwrap();
 
         #[cfg(unix)]
@@ -1125,7 +1120,6 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::NotFound
         );
-        let _ = missing_idx;
     }
 
     #[test]
@@ -1174,7 +1168,7 @@ mod tests {
             .unwrap();
         shoot.photos[collide_idx].jpeg_path = Some(root.join("COLLIDE.JPG"));
         write_jpeg(&root.join("COLLIDE.JPG"));
-        // 1 actionable orphan cleanup + 1 unsafe orphan cleanup (refused, not counted)
+        // 1 actionable stale export cleanup + 1 unsafe stale export cleanup (refused, not counted)
         shoot.stale_exports_to_clean = vec![
             ("social".into(), "gone.jpg".into()),
             ("../bad".into(), "escape.jpg".into()),

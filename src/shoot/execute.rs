@@ -11,6 +11,7 @@ use crate::fs_atomic::sync_dir;
 use crate::model::{EditParams, FolderSlot};
 use crate::shoot::plan::{
     CleanupPlan, ExportPlan, FileMove, FileRole, MoveConflict, PlanRefusal, ShootPlan,
+    ensure_root_accessible,
 };
 use crate::shoot::{
     Shoot, ShootError, is_fatal_storage_error, path_folder_slot, reconcile_shoot_in_place,
@@ -749,15 +750,7 @@ fn run_moves(
     emit_progress(progress, "moving", 0, total);
 
     for (completed, op) in ops.iter().enumerate() {
-        if !shoot.root.is_dir() {
-            return Err(std::io::Error::new(
-                ErrorKind::NotFound,
-                format!(
-                    "shoot root directory is no longer accessible: {}",
-                    shoot.root.display()
-                ),
-            ));
-        }
+        ensure_root_accessible(&shoot.root)?;
         if op.target() != FolderSlot::Root
             && let Err(err) = std::fs::create_dir(op.target_dir())
             && !(err.kind() == ErrorKind::AlreadyExists
@@ -783,7 +776,7 @@ fn run_moves(
                     moved.push(item);
                 }
                 Ok(MoveOutcome::Collision) => {
-                    let (root, photo, manifest_dirty) = op.target_mut(shoot);
+                    let (root, photo, manifest_dirty) = op.rollback_target_mut(shoot);
                     let rb_fatal = apply_pair_rollback(
                         root,
                         photo,
@@ -808,7 +801,7 @@ fn run_moves(
                         item.src.display(),
                         item.dst.display()
                     ));
-                    let (root, photo, manifest_dirty) = op.target_mut(shoot);
+                    let (root, photo, manifest_dirty) = op.rollback_target_mut(shoot);
                     if is_fatal_storage_error(root, &err) {
                         record_partial_moved_pairs(
                             root,

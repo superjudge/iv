@@ -1552,7 +1552,7 @@ mod tests {
                 .push(("social".to_string(), "LINK.jpg".to_string()));
         }
 
-        assert_eq!(shoot.pending_change_count(&presets), 2); // 1 move (MOVE) + 1 safe orphan
+        assert_eq!(shoot.pending_change_count(&presets), 2); // 1 move (MOVE) + 1 safe stale export
     }
 
     #[test]
