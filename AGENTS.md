@@ -9,6 +9,10 @@
   - **MAJOR (`X.0.0`):** Breaking changes to `config.toml`, `.iv.json`, CLI flags, or shoot folder conventions once `1.0.0` is reached (or when declaring `1.0.0` stable).
 - Always suggest the version bump to the user rather than modifying `Cargo.toml` silently, unless the user explicitly asks to bump the version.
 
+## Verification
+
+Run `just verify` before committing (format check, strict Clippy, build, and full test suite). See `Justfile`.
+
 ## Agent skills
 
 ### Issue tracker
