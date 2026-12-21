@@ -75,11 +75,13 @@ fn resolve_target(path: &Path) -> std::io::Result<(&Path, bool, &OsStr)> {
     }
 }
 
+/// Returns `(TempPathGuard, File)` in drop order so the file handle always closes
+/// before `TempPathGuard` attempts `remove_file` on early error returns (required on Windows).
 fn create_unique_temp_file(
     dir: &Path,
     file_name: &OsStr,
     suffix: &str,
-) -> std::io::Result<(std::fs::File, TempPathGuard)> {
+) -> std::io::Result<(TempPathGuard, std::fs::File)> {
     let file_name_lossy = file_name.to_string_lossy();
     let pid = std::process::id();
 
@@ -93,11 +95,11 @@ fn create_unique_temp_file(
         {
             Ok(file) => {
                 return Ok((
-                    file,
                     TempPathGuard {
                         path: tmp_path,
                         armed: true,
                     },
+                    file,
                 ));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -166,7 +168,7 @@ where
         std::fs::create_dir_all(dir)?;
     }
 
-    let (mut file, mut tmp_guard) = create_unique_temp_file(dir, file_name, "tmp")?;
+    let (mut tmp_guard, mut file) = create_unique_temp_file(dir, file_name, "tmp")?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);

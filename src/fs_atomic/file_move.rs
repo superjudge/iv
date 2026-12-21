@@ -104,6 +104,31 @@ fn path_exists_no_follow(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+fn sync_dst_remove_src_sync_src_with<R, S>(
+    src: &Path,
+    dst: &Path,
+    remove_src: R,
+    sync_fn: &S,
+) -> std::io::Result<()>
+where
+    R: FnOnce(&Path) -> std::io::Result<()>,
+    S: Fn(&Path) -> std::io::Result<()>,
+{
+    let dst_dir = normalized_parent(dst);
+    // CR-0003 INV-5 / TR-5: sync destination directory BEFORE unlinking `src`.
+    if let Some(dir) = dst_dir {
+        sync_fn(dir)?;
+    }
+    // CR-0003 INV-3 / TR-4: NEVER delete `dst` if `remove_file(src)` fails.
+    remove_src(src)?;
+    if let Some(src_dir) = normalized_parent(src)
+        && Some(src_dir) != dst_dir
+    {
+        sync_fn(src_dir)?;
+    }
+    Ok(())
+}
+
 fn place_file_no_overwrite_same_fs_with<R, S>(
     src: &Path,
     dst: &Path,
@@ -132,17 +157,7 @@ where
 
     match std::fs::hard_link(src, dst) {
         Ok(()) => {
-            // CR-0003 INV-5 / TR-5: sync destination directory BEFORE unlinking `src`.
-            if let Some(dst_dir) = normalized_parent(dst) {
-                sync_fn(dst_dir)?;
-            }
-            // CR-0003 INV-3 / TR-4: NEVER delete `dst` if `remove_file(src)` fails.
-            remove_src(src)?;
-            if let Some(src_dir) = normalized_parent(src)
-                && Some(src_dir) != normalized_parent(dst)
-            {
-                sync_fn(src_dir)?;
-            }
+            sync_dst_remove_src_sync_src_with(src, dst, remove_src, sync_fn)?;
             Ok(MoveOutcome::Moved)
         }
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(MoveOutcome::Collision),
@@ -220,7 +235,7 @@ where
     let src_perms = src_meta.permissions();
     let file_name = dst.file_name().unwrap_or_else(|| OsStr::new("photo"));
 
-    let (mut dst_file, mut tmp_guard) = create_unique_temp_file(dst_dir, file_name, "mvtmp")?;
+    let (mut tmp_guard, mut dst_file) = create_unique_temp_file(dst_dir, file_name, "mvtmp")?;
     let src_hash = (|| -> std::io::Result<[u8; 32]> {
         let mut src_file = std::fs::File::open(src)?;
         let mut hasher = Sha256::new();
@@ -279,15 +294,7 @@ where
     // Preserve exact source permissions on `dst` AFTER placement (avoids Windows READONLY unlink trap on `.mvtmp`),
     // then sync `dst_dir` before removing `src`.
     let _ = std::fs::set_permissions(dst, src_perms);
-    sync_fn(dst_dir)?;
-
-    // CR-0003 INV-3 / TR-4: NEVER delete `dst` if `remove_file(src)` fails.
-    remove_src(src)?;
-    if let Some(src_dir) = normalized_parent(src)
-        && src_dir != dst_dir
-    {
-        sync_fn(src_dir)?;
-    }
+    sync_dst_remove_src_sync_src_with(src, dst, remove_src, sync_fn)?;
     Ok(MoveOutcome::Moved)
 }
 
