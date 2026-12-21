@@ -1,11 +1,61 @@
+//! Unified crash-safe filesystem operations: atomic writes, no-overwrite moves,
+//! directory durability, advisory path locks, and path/symlink safety checks.
+
+mod file_move;
+mod lock;
+mod path_safety;
+
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
+pub(crate) use file_move::sha256_file;
+pub(crate) use file_move::{MoveOutcome, move_file_no_overwrite};
+pub(crate) use lock::{LockError, PathLock, acquire_path_lock_with_fallback};
+pub use path_safety::is_safe_path_component;
+pub(crate) use path_safety::{
+    TargetLeafKind, ensure_no_symlink_components, is_fatal_storage_error,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn resolve_target(path: &Path) -> std::io::Result<(&Path, bool, &std::ffi::OsStr)> {
+/// Removes a temporary file on drop unless `disarm()` is called after successful placement.
+struct TempPathGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPathGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn normalized_parent(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    if parent.as_os_str().is_empty() {
+        Some(Path::new("."))
+    } else {
+        Some(parent)
+    }
+}
+
+fn resolve_target(path: &Path) -> std::io::Result<(&Path, bool, &OsStr)> {
     let Some(file_name) = path.file_name().filter(|s| !s.is_empty()) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -23,6 +73,42 @@ fn resolve_target(path: &Path) -> std::io::Result<(&Path, bool, &std::ffi::OsStr
     } else {
         Ok((raw_parent, true, file_name))
     }
+}
+
+fn create_unique_temp_file(
+    dir: &Path,
+    file_name: &OsStr,
+    suffix: &str,
+) -> std::io::Result<(std::fs::File, TempPathGuard)> {
+    let file_name_lossy = file_name.to_string_lossy();
+    let pid = std::process::id();
+
+    for attempt in 0..32u32 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(".{file_name_lossy}.{pid}.{seq}.{attempt}.{suffix}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                return Ok((
+                    file,
+                    TempPathGuard {
+                        path: tmp_path,
+                        armed: true,
+                    },
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary file path",
+    ))
 }
 
 fn handle_sync_dir_result(dir: &Path, res: std::io::Result<()>) -> std::io::Result<()> {
@@ -80,44 +166,15 @@ where
         std::fs::create_dir_all(dir)?;
     }
 
-    let file_name_lossy = file_name.to_string_lossy();
-    let pid = std::process::id();
+    let (mut file, mut tmp_guard) = create_unique_temp_file(dir, file_name, "tmp")?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
 
-    for attempt in 0..32u32 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dir.join(format!(".{file_name_lossy}.{pid}.{seq}.{attempt}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                if let Err(err) = std::fs::rename(&tmp_path, path) {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-                sync_fn(dir)?;
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "failed to allocate unique temporary file path",
-    ))
+    std::fs::rename(tmp_guard.path(), path)?;
+    tmp_guard.disarm();
+    sync_fn(dir)?;
+    Ok(())
 }
 
 /// Atomically writes `bytes` to `path` via a sibling unique temporary file, `sync_all`, `rename`, and `sync_dir`.
@@ -132,7 +189,6 @@ pub(crate) fn write_bytes_atomic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
     use tempfile::TempDir;
 
     #[test]

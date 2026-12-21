@@ -5,13 +5,13 @@ use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::config::{ExportPreset, is_safe_path_component};
+use crate::config::ExportPreset;
 use crate::export::{compute_export_fingerprint, export_filename};
-use crate::model::{EditParams, FolderSlot, Mark};
-use crate::shoot::{
-    PhotoItem, Shoot, TargetLeafKind, ensure_no_symlink_components, ensure_slot_dir_no_symlink,
-    is_fatal_storage_error, path_folder_slot, slot_dir,
+use crate::fs_atomic::{
+    TargetLeafKind, ensure_no_symlink_components, is_fatal_storage_error, is_safe_path_component,
 };
+use crate::model::{EditParams, FolderSlot, Mark};
+use crate::shoot::{PhotoItem, Shoot, ensure_slot_dir_no_symlink, path_folder_slot, slot_dir};
 
 /// Private handle referencing a `PhotoItem` in `Shoot::photos` without exposing raw indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

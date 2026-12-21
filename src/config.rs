@@ -98,23 +98,7 @@ pub fn parse_canvas_aspect(spec: &str) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
-/// Returns `true` when `value` is a single normal path component safe to join under a directory.
-pub fn is_safe_path_component(value: &str) -> bool {
-    if value.is_empty()
-        || value.contains('\0')
-        || value.contains('/')
-        || value.contains('\\')
-        || value == "."
-        || value == ".."
-    {
-        return false;
-    }
-    let mut comps = Path::new(value).components();
-    matches!(
-        (comps.next(), comps.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    )
-}
+pub use crate::fs_atomic::is_safe_path_component;
 
 /// Validates that `preset.name` is a single safe path component under `exported/`.
 pub fn validate_preset_name(preset: &ExportPreset) -> Result<(), String> {
@@ -345,10 +329,6 @@ enabled = true
     .to_string()
 }
 
-fn write_file_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    crate::fs_atomic::write_bytes_atomic(path, contents.as_bytes(), true)
-}
-
 /// Loads `config.toml` from `path`, creating the starter file if absent.
 ///
 /// On read or TOML parse error, returns `(Config::default(), Some(message))`
@@ -356,7 +336,7 @@ fn write_file_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 pub fn load_or_init_config(path: &Path) -> (Config, Option<String>) {
     if !path.exists() {
         let starter = starter_config_toml();
-        if let Err(err) = write_file_atomic(path, &starter) {
+        if let Err(err) = crate::fs_atomic::write_bytes_atomic(path, starter.as_bytes(), true) {
             return (
                 Config::default(),
                 Some(format!(
@@ -591,22 +571,7 @@ enabled = true
     #[test]
     fn unsafe_preset_name_triggers_validation_warning_without_dropping_valid_presets() {
         assert!(is_safe_path_component("social"));
-        assert!(is_safe_path_component("DSCF0001.jpg"));
-        for unsafe_val in [
-            "",
-            ".",
-            "..",
-            "../selected",
-            "a/b",
-            "a\\b",
-            "/abs",
-            "bad\0name",
-        ] {
-            assert!(
-                !is_safe_path_component(unsafe_val),
-                "expected {unsafe_val:?} to be rejected"
-            );
-        }
+        assert!(!is_safe_path_component("../selected"));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
