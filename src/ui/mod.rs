@@ -13,7 +13,6 @@ mod tests;
 
 pub use input::translate_egui_events;
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,9 +28,8 @@ use crate::histogram::{HistogramData, HistogramMode, compute_auto_levels, comput
 use crate::model::EditParams;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
 use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
-use crate::shoot::{
-    PhotoItem, Shoot, apply_hydrated_exif, open_shoot_fast, reconcile_shoot_in_place,
-};
+use crate::shoot::manifest::save_manifest_atomic;
+use crate::shoot::{PhotoItem, Shoot, open_shoot_fast, reconcile_shoot_in_place};
 
 use self::grid::{GridState, show_grid_view};
 use self::input::egui_key_to_ascii_char;
@@ -41,9 +39,11 @@ use self::overlays::{
     show_crop_toolbar, show_execute_toast, show_help_modal, show_histogram_overlay,
     show_status_bar,
 };
+#[cfg(test)]
+use self::session::EXECUTE_TOAST_TTL;
 use self::session::{
-    KeyRetentionQuery, SessionCommand, SessionCtx, SessionEffects, UiSession, ViewportEffect,
-    WidgetEvent,
+    ExecuteCompletion, KeyRetentionQuery, SessionCommand, SessionCtx, SessionEffects, UiSession,
+    ViewportEffect, WidgetEvent,
 };
 use self::sidebar::{LibrarySidebarInput, SidebarAction, show_library_sidebar};
 use self::theme::{
@@ -51,10 +51,6 @@ use self::theme::{
     TITLE_SLATE,
 };
 use self::viewport::{PhotoViewportInput, ViewportState, show_photo_viewport};
-
-const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
-const STATUS_MSG_TTL: Duration = Duration::from_secs(5);
-const EXECUTE_TOAST_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HistogramCacheKey {
@@ -116,7 +112,6 @@ pub struct IvApp {
     has_real_config_path: bool,
     library_cache_path: PathBuf,
     library_rx: Option<crossbeam_channel::Receiver<Vec<LibraryDriveState>>>,
-    library_scanning: bool,
     session: UiSession,
     decode_cache: DecodeCache,
     decode_generation: u64,
@@ -124,7 +119,6 @@ pub struct IvApp {
     grid: GridState,
     histogram_cached: Option<(HistogramCacheKey, HistogramData)>,
     execute: ExecuteWorker,
-    lazy_exif_checked: HashSet<String>,
     exif_scan_generation: Arc<AtomicU64>,
     exif_scan_rx: Option<crossbeam_channel::Receiver<ExifScanBatch>>,
     last_window_title: String,
@@ -242,7 +236,6 @@ impl IvApp {
             has_real_config_path,
             library_cache_path,
             library_rx: None,
-            library_scanning: false,
             session,
             decode_cache,
             decode_generation: 1,
@@ -250,7 +243,6 @@ impl IvApp {
             grid: GridState::default(),
             histogram_cached: None,
             execute: ExecuteWorker::default(),
-            lazy_exif_checked: HashSet::new(),
             exif_scan_generation: Arc::new(AtomicU64::new(1)),
             exif_scan_rx: None,
             last_window_title: "iv".to_string(),
@@ -325,29 +317,12 @@ impl IvApp {
     }
 
     fn ensure_active_exif_populated(&mut self) {
-        let Some(idx) = self.session.active_idx() else {
+        let Some((key, path)) = self.session.take_active_exif_request() else {
             return;
         };
-        let lazy_checked = &mut self.lazy_exif_checked;
-        let Some(shoot) = self.session.shoot_mut() else {
-            return;
-        };
-        let Some(photo) = shoot.photos.get_mut(idx) else {
-            return;
-        };
-        if (!photo.exif.is_empty() && photo.capture_time.is_some())
-            || !lazy_checked.insert(photo.key.clone())
-        {
-            return;
-        }
-        if let Some(path) = photo.display_path().filter(|p| p.is_file()) {
-            let header = read_exif_header(path);
-            if photo.capture_time.is_none() && header.capture_time.is_some() {
-                photo.capture_time = header.capture_time;
-            }
-            if photo.exif.is_empty() && !header.summary.is_empty() {
-                photo.exif = header.summary;
-            }
+        if path.is_file() {
+            let header = read_exif_header(&path);
+            self.session.apply_active_exif(&key, header);
         }
     }
 
@@ -430,7 +405,6 @@ impl IvApp {
         if effects.cache.clear_all_caches {
             self.decode_cache.clear_all();
             self.histogram_cached = None;
-            self.lazy_exif_checked.clear();
         }
         if effects.cache.clear_full_decode_cache {
             self.decode_cache.clear_full_cache();
@@ -444,9 +418,6 @@ impl IvApp {
         if effects.cache.active_exif {
             self.ensure_active_exif_populated();
         }
-        if effects.cache.pending_count {
-            self.session.recompute_pending_count();
-        }
         if effects.cache.decode_window {
             self.request_decode_window();
         }
@@ -456,9 +427,7 @@ impl IvApp {
             match cmd {
                 SessionCommand::FlushManifest => self.flush_if_dirty(),
                 SessionCommand::OpenTarget { path, hide_sidebar } => {
-                    if self.open_target(&path) && hide_sidebar {
-                        self.session.set_sidebar_open(false);
-                    }
+                    self.open_target_with_sidebar(&path, hide_sidebar);
                 }
                 SessionCommand::ReloadCurrent => self.reload_current(),
                 SessionCommand::StartLibraryScan => self.start_library_scan(),
@@ -505,59 +474,32 @@ impl IvApp {
 
     /// Synchronously writes `.iv.json` if the active shoot has uncommitted edits/marks.
     pub fn flush_if_dirty(&mut self) {
-        self.session.clear_last_edit_at();
-        let Some(shoot) = self.session.shoot_mut() else {
+        let Some((root, manifest)) = self.session.take_dirty_manifest() else {
             return;
         };
-        if !shoot.manifest_dirty {
-            return;
-        }
-        if let Err(err) = shoot.save_if_dirty() {
+        let result = save_manifest_atomic(&root, &manifest).map_err(|err| {
             tracing::warn!(error = %err, "failed to save .iv.json");
-            let msg = format!("Failed to save .iv.json: {err}");
-            self.session.set_status(msg, Instant::now());
-        } else {
-            self.session.sync_active_shoot_counts_into_drives();
-        }
-    }
-
-    fn apply_executed_shoot(&mut self, updated_shoot: Shoot) {
-        let prev_key = self.active_photo().map(|p| p.key.clone());
-        let next_active = prev_key
-            .as_deref()
-            .and_then(|k| updated_shoot.photos.iter().position(|p| p.key == k))
-            .or_else(|| (!updated_shoot.photos.is_empty()).then_some(0));
-
+            err.to_string()
+        });
         self.session
-            .set_shoot_and_active(Some(updated_shoot), next_active);
-        self.session.ensure_active_in_filter();
-        if self.session.active_idx().is_none() {
-            self.session.exit_crop_mode();
-        }
-        self.decode_generation += 1;
-        self.grid.clear();
-        self.session.sync_active_shoot_counts_into_drives();
-        self.session.recompute_pending_count();
-        self.request_decode_window();
+            .record_manifest_save_result(&root, result, Instant::now());
     }
 
     /// Polls background decode, library scan, and `execute` channels. Returns `true` if state updated.
     pub fn poll_background(&mut self) -> bool {
         let mut updated = self.decode_cache.poll_updates();
+        let mut effects = SessionEffects::default();
 
         if let Some(rx) = &self.library_rx {
             match rx.try_recv() {
                 Ok(drives) => {
-                    self.session.set_drives(drives);
-                    self.library_scanning = false;
                     self.library_rx = None;
-                    self.session.sync_active_shoot_counts_into_drives();
-                    self.session.sync_sidebar_selection();
+                    effects.merge(self.session.adopt_library_scan(drives));
                     updated = true;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.library_scanning = false;
                     self.library_rx = None;
+                    self.session.mark_library_scan_disconnected();
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -568,26 +510,9 @@ impl IvApp {
                 Ok((gen_id, shoot_root, headers)) => {
                     self.exif_scan_rx = None;
                     if gen_id == self.exif_scan_generation.load(Ordering::Relaxed) {
-                        let prev_key = self.session.active_photo().map(|p| p.key.clone());
-                        let hydrated = if let Some(shoot) = self.session.shoot_mut()
-                            && shoot.root == shoot_root
-                        {
-                            if apply_hydrated_exif(shoot, headers) {
-                                let new_idx = prev_key
-                                    .as_deref()
-                                    .and_then(|k| shoot.photos.iter().position(|p| p.key == k));
-                                Some(new_idx)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(new_idx) = hydrated {
-                            if let Some(idx) = new_idx {
-                                self.session.set_active_idx(Some(idx));
-                            }
-                            self.request_decode_window();
+                        let fx = self.session.adopt_exif_batch(&shoot_root, headers);
+                        if !fx.is_empty() {
+                            effects.merge(fx);
                             updated = true;
                         }
                     }
@@ -601,7 +526,7 @@ impl IvApp {
 
         if let Some(rx) = &self.execute.progress_rx {
             while let Ok(progress) = rx.try_recv() {
-                self.session.set_execute_progress(progress);
+                effects.merge(self.session.update_execute_progress(progress));
                 updated = true;
             }
         }
@@ -622,50 +547,42 @@ impl IvApp {
             }
             self.execute.progress_rx = None;
             self.execute.done_rx = None;
-            match done {
-                Ok((updated_shoot, Ok(summary))) => {
-                    self.apply_executed_shoot(updated_shoot);
-                    self.session.finish_execute_ok(summary, Instant::now());
-                    updated = true;
-                }
-                Ok((updated_shoot, Err(err_msg))) => {
-                    // CR-0003 INV-9 / EDGE-10: adopt progressed `Shoot` on accessible-root error so
-                    // autosave cannot clobber checkpointed `.iv.json`, while ignoring panic sentinels.
-                    let should_adopt = self.session.shoot().is_some_and(|cur| {
-                        updated_shoot.root == cur.root
-                            && updated_shoot.root.is_dir()
-                            && updated_shoot != *cur
-                    });
-                    if should_adopt {
-                        self.apply_executed_shoot(updated_shoot);
+            let outcome = match done {
+                Ok((shoot, Ok(summary))) => ExecuteCompletion::Succeeded { shoot, summary },
+                Ok((shoot, Err(error))) => {
+                    let root_accessible = shoot.root.is_dir();
+                    ExecuteCompletion::Failed {
+                        shoot,
+                        error,
+                        root_accessible,
                     }
-                    self.session.finish_execute_err(err_msg);
-                    updated = true;
                 }
-                Err(()) => {
-                    self.session
-                        .finish_execute_err("Execute worker disconnected unexpectedly".into());
-                    updated = true;
-                }
-            }
-        }
-
-        if self
-            .session
-            .expire_execute_toast_if_older_than(Instant::now(), EXECUTE_TOAST_TTL)
-        {
+                Err(()) => ExecuteCompletion::Disconnected,
+            };
+            effects.merge(
+                self.session
+                    .adopt_execute_completion(outcome, Instant::now()),
+            );
             updated = true;
         }
 
-        self.session
-            .expire_status_if_older_than(Instant::now(), STATUS_MSG_TTL);
+        let tick_fx = self.session.tick(Instant::now());
+        if tick_fx.repaint || !tick_fx.commands.is_empty() {
+            updated = true;
+        }
+        effects.merge(tick_fx);
+        self.run_effects(effects);
 
         updated
     }
 
     fn open_target(&mut self, target: &Path) -> bool {
+        self.open_target_with_sidebar(target, false)
+    }
+
+    fn open_target_with_sidebar(&mut self, target: &Path, hide_sidebar: bool) -> bool {
         if self.session.execute_in_flight() {
-            self.set_status("Execute in progress; wait for completion before switching shoots");
+            self.session.report_open_blocked(Instant::now());
             return false;
         }
         self.flush_if_dirty();
@@ -701,33 +618,15 @@ impl IvApp {
                     })
                     .or_else(|| (!shoot.photos.is_empty()).then_some(0));
 
-                let my_gen = self.exif_scan_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                self.exif_scan_rx = None;
                 let shoot_root_clone = shoot.root.clone();
-                let switching_shoot = self.session.shoot().is_none_or(|s| s.root != shoot.root);
+                let effects = self
+                    .session
+                    .adopt_opened_shoot(shoot, selected_idx, hide_sidebar);
+                self.run_effects(effects);
 
-                self.session.set_shoot_and_active(Some(shoot), selected_idx);
-                self.session.set_sidebar_focused(false);
-                self.lazy_exif_checked.clear();
-                self.session.exit_crop_mode();
-                self.session.set_filter_raw(Filter::All);
-                self.session.set_grid_view(false);
-                self.session.clear_last_edit_at();
-                self.session.clear_execute_feedback();
-                self.decode_generation += 1;
-                if switching_shoot {
-                    self.decode_cache.clear_full_cache();
-                }
-                self.grid.clear();
-                self.viewport.reset_view();
-                self.session.sync_active_shoot_counts_into_drives();
-                self.session.sync_sidebar_selection();
-                self.session.recompute_pending_count();
-                self.ensure_active_exif_populated();
-                self.request_decode_window();
-
+                let my_gen = self.exif_scan_generation.load(Ordering::Relaxed);
                 let mut pending_exif = pending_exif;
-                pending_exif.retain(|(key, _)| !self.lazy_exif_checked.contains(key));
+                pending_exif.retain(|(key, _)| !self.session.is_exif_checked(key));
                 if !pending_exif.is_empty() {
                     let gen_counter = Arc::clone(&self.exif_scan_generation);
                     let ctx = self.egui_ctx.clone();
@@ -763,7 +662,8 @@ impl IvApp {
                 true
             }
             Err(err) => {
-                self.set_status(format!("Failed to open {}: {err}", target.display()));
+                self.session
+                    .report_open_failed(target, &err.to_string(), Instant::now());
                 false
             }
         }
@@ -774,73 +674,22 @@ impl IvApp {
             self.set_status("Execute in progress");
             return;
         }
-        if self.has_real_config_path {
-            let (cfg, cfg_err) = load_or_init_config(&self.config_path);
-            self.session.set_config(cfg);
-            self.session.set_config_error(cfg_err);
-            self.session.reload_keymap();
-        }
-        self.exif_scan_generation.fetch_add(1, Ordering::Relaxed);
-        self.exif_scan_rx = None;
-        self.decode_cache.clear_all();
-        self.histogram_cached = None;
-        self.lazy_exif_checked.clear();
-        let mut shoot_reloaded = false;
-        let mut shoot_err: Option<String> = None;
-        let prev_key = self.session.active_photo().map(|p| p.key.clone());
-        let reconcile_res = self.session.shoot_mut().map(|shoot| {
-            let res = reconcile_shoot_in_place(shoot);
-            let next_active = prev_key
-                .as_deref()
-                .and_then(|k| shoot.photos.iter().position(|p| p.key == k))
-                .or_else(|| (!shoot.photos.is_empty()).then_some(0));
-            (res, next_active)
+        let reloaded_config = self
+            .has_real_config_path
+            .then(|| load_or_init_config(&self.config_path));
+        let reloaded_shoot = self.session.shoot().cloned().map(|mut shoot| {
+            reconcile_shoot_in_place(&mut shoot)
+                .map(|()| shoot)
+                .map_err(|err| err.to_string())
         });
-        if let Some((res, next_active)) = reconcile_res {
-            match res {
-                Ok(()) => {
-                    self.session.set_active_idx(next_active);
-                    self.session.ensure_active_in_filter();
-                    if self.session.active_idx().is_none() {
-                        self.session.exit_crop_mode();
-                    }
-                    self.decode_generation += 1;
-                    self.grid.clear();
-                    self.session.sync_active_shoot_counts_into_drives();
-                    self.request_decode_window();
-                    shoot_reloaded = true;
-                }
-                Err(err) => {
-                    shoot_err = Some(format!("Reload failed: {err}"));
-                }
-            }
-        }
-        self.session.recompute_pending_count();
-        if !self.session.config().library_roots.is_empty()
-            && (self.session.sidebar_open() || !self.session.drives().is_empty())
-        {
-            self.start_library_scan();
-        } else if self.session.config().library_roots.is_empty() && !self.library_scanning {
-            self.session.clear_drives();
-            self.session.clear_sidebar_selected_path();
-        }
-        if let Some(err) = shoot_err {
-            self.set_status(err);
-        } else if self.has_real_config_path && self.session.config_error().is_some() {
-            self.set_status("Config reload error (using defaults)");
-        } else if let Some(warning) = self.session.key_router().warnings().first().cloned() {
-            self.set_status(format!("Keymap warning: {warning}"));
-        } else if shoot_reloaded && self.has_real_config_path {
-            self.set_status("Shoot and config reloaded");
-        } else if shoot_reloaded {
-            self.set_status("Shoot reloaded");
-        } else if self.has_real_config_path {
-            self.set_status("Config reloaded");
-        }
+        let effects =
+            self.session
+                .apply_reload_result(reloaded_config, reloaded_shoot, Instant::now());
+        self.run_effects(effects);
     }
 
     fn start_library_scan(&mut self) {
-        if self.library_scanning {
+        if self.session.library_scanning() {
             return;
         }
         let roots = self.session.config().library_roots.clone();
@@ -848,7 +697,7 @@ impl IvApp {
         let ctx = self.egui_ctx.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.library_rx = Some(rx);
-        self.library_scanning = true;
+        self.session.mark_library_scan_started();
 
         std::thread::Builder::new()
             .name("iv-library-scan".to_string())
@@ -879,7 +728,7 @@ impl IvApp {
 
         let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-        self.session.set_execute_started();
+        self.session.mark_execute_started();
         self.execute.progress_rx = Some(prog_rx);
         self.execute.done_rx = Some(done_rx);
 
@@ -948,22 +797,6 @@ impl IvApp {
             .request_window(self.decode_generation, active_pos, &paths);
     }
 
-    fn maybe_flush_debounced_save(&mut self, ctx: &egui::Context) {
-        let Some(t) = self.session.last_edit_at() else {
-            return;
-        };
-        if self.session.shoot().is_none_or(|s| !s.manifest_dirty) {
-            self.session.clear_last_edit_at();
-            return;
-        }
-        let elapsed = t.elapsed();
-        if elapsed >= AUTO_SAVE_DEBOUNCE {
-            self.flush_if_dirty();
-        } else {
-            ctx.request_repaint_after(AUTO_SAVE_DEBOUNCE - elapsed + Duration::from_millis(5));
-        }
-    }
-
     fn sync_window_title(&mut self, ctx: &egui::Context) {
         let title = if let Some(shoot) = self.session.shoot() {
             let folder = shoot
@@ -999,7 +832,6 @@ impl IvApp {
         if bg_updated {
             ctx.request_repaint();
         }
-        self.maybe_flush_debounced_save(&ctx);
 
         if self.session.execute_in_flight() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1123,7 +955,7 @@ impl IvApp {
                     sidebar_focused: self.session.sidebar_focused(),
                     scroll_to_selected: scroll_sidebar,
                     config_path: &self.config_path,
-                    library_scanning: self.library_scanning,
+                    library_scanning: self.session.library_scanning(),
                 },
             );
             match sidebar_action {
@@ -1259,7 +1091,7 @@ impl IvApp {
                             .filter(|d| d.status == DriveStatus::Online)
                             .map(|d| d.shoots.len())
                             .sum();
-                        if online_count == 0 && !self.library_scanning {
+                        if online_count == 0 && !self.session.library_scanning() {
                             ui.label(
                                 RichText::new(format!(
                                     "Config file: {}",
@@ -1382,17 +1214,18 @@ impl IvApp {
             self.apply_widget(WidgetEvent::CloseHelp);
         }
 
+        // Re-arm deterministic timers after this frame's key/widget transitions.
+        let tick_fx = self.session.tick(Instant::now());
+        self.run_effects(tick_fx);
+
         // Gentle safety-net repaint while background work is active; workers wake the UI
         // immediately on completion/progress via ctx.request_repaint().
         if decode_pending_active
             || grid_pending_thumbs > 0
-            || self.library_scanning
+            || self.session.library_scanning()
             || self.session.execute_in_flight()
         {
             ctx.request_repaint_after(Duration::from_millis(250));
-        } else if let Some(finished_at) = self.session.execute_last_finished_at() {
-            let remaining = EXECUTE_TOAST_TTL.saturating_sub(finished_at.elapsed());
-            ctx.request_repaint_after(remaining + Duration::from_millis(16));
         }
     }
 }

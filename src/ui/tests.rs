@@ -739,10 +739,10 @@ fn toggling_sidebar_in_direct_mode_triggers_library_scan() {
         alt: false,
     });
     assert!(app.sidebar_open());
-    assert!(app.library_scanning);
+    assert!(app.session.library_scanning());
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    while app.library_scanning {
+    while app.session.library_scanning() {
         app.poll_background();
         assert!(
             Instant::now() < deadline,
@@ -1646,7 +1646,7 @@ fn active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file(
     assert!(reloaded_full.rgba[2] > 180 && reloaded_full.rgba[0] < 60);
 
     // EDGE-17: reload_current with no shoot open does not desync DecodeCache current_generation.
-    app.session.set_shoot_and_active(None, None);
+    app.session.clear_shoot_for_test();
     let gen_before = app.decode_generation;
     app.reload_current();
     app.reload_current();
@@ -1663,7 +1663,7 @@ fn poll_background_adopts_progressed_shoot_on_accessible_err_and_ignores_panic_s
     write_solid_jpeg(&shoot_dir.join("A.JPG"), 20, 20, [100, 120, 140]);
 
     let mut app = IvApp::new_headless(Some(shoot_dir.clone()), Config::default(), None, cache_path);
-    app.session.shoot_mut().unwrap().set_mark(0, Mark::Keep);
+    app.apply_action(Action::SetMark(Mark::Keep));
     let initial_shoot = app.shoot().cloned().unwrap();
 
     // Case 1: synthetic empty-root panic sentinel must NOT replace self.shoot.

@@ -4,12 +4,12 @@
 
 **Blocked by:** 03: Move marking, edits, `AutoLevels` gating, and widget feedback into `UiSession`
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] **UI Session** never exposes `&mut Shoot`; manifest flushing uses `take_dirty_manifest` and `record_manifest_save_result`, preserving drive-count syncing on success and status error reporting on failure.
-- [ ] Unified `tick(now)` deterministically fires manifest flush at `300 ms` debounce, expires status messages after `5 s`, auto-dismisses clean execute toasts after `3 s`, keeps error/conflict toasts sticky, and computes the next repaint deadline without calling `Instant::now()`.
-- [ ] `:reload` adoption preserves `decode_generation` when no **Shoot** is open (`EDGE-17`), reloads UX keymap settings, and keeps status-message priority identical.
-- [ ] Lazy active EXIF deduplication prevents repeated reads per photo key, and background EXIF batch adoption ignores stale **Shoot** roots and preserves the active photo by key across chronological re-sorting.
-- [ ] `adopt_execute_completion` adopts a progressed **Shoot** on error if and only if `root_accessible`, root matches the current **Shoot**, and state changed—ignoring panic sentinels and unmounted roots (CR-0003 INV-9 / EDGE-10).
-- [ ] Pure in-process tests cover every timer, reload, EXIF, library-scan, manifest-flush, and execute-adoption case deterministically with zero `sleep` calls, threads, or temp directories.
-- [ ] `just verify` passes cleanly.
+- [x] **UI Session** never exposes `&mut Shoot`; manifest flushing uses `take_dirty_manifest` and `record_manifest_save_result`, preserving drive-count syncing on success and status error reporting on failure.
+- [x] Unified `tick(now)` deterministically fires manifest flush at `300 ms` debounce, expires status messages after `5 s`, auto-dismisses clean execute toasts after `3 s`, keeps error/conflict toasts sticky, and computes the next repaint deadline without calling `Instant::now()`.
+- [x] `:reload` adoption preserves `decode_generation` when no **Shoot** is open (`EDGE-17`), reloads UX keymap settings, and keeps status-message priority identical.
+- [x] Lazy active EXIF deduplication prevents repeated reads per photo key, and background EXIF batch adoption ignores stale **Shoot** roots and preserves the active photo by key across chronological re-sorting.
+- [x] `adopt_execute_completion` adopts a progressed **Shoot** on error if and only if `root_accessible`, root matches the current **Shoot**, and state changed—ignoring panic sentinels and unmounted roots (CR-0003 INV-9 / EDGE-10).
+- [x] Pure in-process tests cover every timer, reload, EXIF, library-scan, manifest-flush, and execute-adoption case deterministically with zero `sleep` calls, threads, or temp directories.
+- [x] `just verify` passes cleanly.

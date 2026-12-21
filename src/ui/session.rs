@@ -1,7 +1,9 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::decode::ExifHeader;
 use crate::histogram::HistogramMode;
 use crate::model::{
     EditParams, Mark, apply_aspect_preset, apply_rotate_90_step, clamp_crop_to_rotated_bounds,
@@ -9,11 +11,30 @@ use crate::model::{
 };
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
 use crate::shoot::library::{DriveStatus, LibraryDriveState};
-use crate::shoot::{PhotoItem, Shoot};
+use crate::shoot::manifest::Manifest;
+use crate::shoot::{PhotoItem, Shoot, apply_hydrated_exif};
 
 use super::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
 
 const ZOOM_PAN_STEP: f32 = 0.08;
+pub const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+pub const STATUS_MSG_TTL: Duration = Duration::from_secs(5);
+pub const EXECUTE_TOAST_TTL: Duration = Duration::from_secs(3);
+
+/// Outcome delivered by the host execute worker to [`UiSession::adopt_execute_completion`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecuteCompletion {
+    Succeeded {
+        shoot: Shoot,
+        summary: ExecuteSummary,
+    },
+    Failed {
+        shoot: Shoot,
+        error: String,
+        root_accessible: bool,
+    },
+    Disconnected,
+}
 
 fn round_ev(ev: f32) -> f32 {
     ((ev * 100.0).round() / 100.0).clamp(-6.0, 6.0)
@@ -294,6 +315,8 @@ pub struct UiSession {
     last_edit_at: Option<Instant>,
     status_message: Option<(String, Instant)>,
     execute: ExecuteUiState,
+    library_scanning: bool,
+    lazy_exif_checked: HashSet<String>,
 }
 
 impl UiSession {
@@ -332,6 +355,8 @@ impl UiSession {
             last_edit_at: None,
             status_message: None,
             execute: ExecuteUiState::default(),
+            library_scanning: false,
+            lazy_exif_checked: HashSet::new(),
         };
         session.sync_sidebar_selection();
         session
@@ -387,6 +412,14 @@ impl UiSession {
         self.execute.in_flight
             || self.execute.last_summary.is_some()
             || self.execute.last_error.is_some()
+    }
+
+    pub fn library_scanning(&self) -> bool {
+        self.library_scanning
+    }
+
+    pub fn is_exif_checked(&self, key: &str) -> bool {
+        self.lazy_exif_checked.contains(key)
     }
 
     pub fn drives(&self) -> &[LibraryDriveState] {
@@ -591,10 +624,7 @@ impl UiSession {
             Action::MoveNext(n) => match focus {
                 FocusOwner::Sidebar => {
                     if let Some(path) = self.sidebar.selected_path.clone() {
-                        effects.push_command(SessionCommand::OpenTarget {
-                            path,
-                            hide_sidebar: false,
-                        });
+                        self.request_open_target(path, false, ctx.now, &mut effects);
                     }
                 }
                 FocusOwner::ZoomedViewport => {
@@ -741,10 +771,7 @@ impl UiSession {
             Action::Confirm => match focus {
                 FocusOwner::Sidebar => {
                     if let Some(path) = self.sidebar.selected_path.clone() {
-                        effects.push_command(SessionCommand::OpenTarget {
-                            path,
-                            hide_sidebar: true,
-                        });
+                        self.request_open_target(path, true, ctx.now, &mut effects);
                     }
                 }
                 FocusOwner::Grid => {
@@ -755,7 +782,7 @@ impl UiSession {
             },
             Action::OpenSelectedShoot { hide_sidebar } => {
                 if let Some(path) = self.sidebar.selected_path.clone() {
-                    effects.push_command(SessionCommand::OpenTarget { path, hide_sidebar });
+                    self.request_open_target(path, hide_sidebar, ctx.now, &mut effects);
                 }
             }
             Action::ToggleZoom => {
@@ -879,16 +906,13 @@ impl UiSession {
                 self.apply_filter(next, &mut effects);
             }
             Action::Execute => {
-                effects.push_command(SessionCommand::StartExecute);
+                self.request_execute(ctx.now, &mut effects);
             }
             Action::Reload => {
-                effects.push_command(SessionCommand::ReloadCurrent);
+                self.request_reload(ctx.now, &mut effects);
             }
             Action::OpenPath(path) => {
-                effects.push_command(SessionCommand::OpenTarget {
-                    path,
-                    hide_sidebar: false,
-                });
+                self.request_open_target(path, false, ctx.now, &mut effects);
             }
             Action::Quit => {
                 if self.execute.in_flight {
@@ -1089,13 +1113,10 @@ impl UiSession {
             }
             WidgetEvent::SidebarOpenShoot(path) => {
                 self.sidebar.selected_path = Some(path.clone());
-                effects.push_command(SessionCommand::OpenTarget {
-                    path,
-                    hide_sidebar: false,
-                });
+                self.request_open_target(path, false, now, &mut effects);
             }
             WidgetEvent::SidebarRefreshLibrary => {
-                effects.push_command(SessionCommand::ReloadCurrent);
+                self.request_reload(now, &mut effects);
             }
             WidgetEvent::SidebarCollapse => {
                 self.sidebar.open = false;
@@ -1419,25 +1440,441 @@ impl UiSession {
         self.sidebar.scroll_to_selected = true;
     }
 
-    // --- Internal transition bridge methods (used by IvApp and tests until Issues 04-05) ---
+    // --- Manifest persistence, deterministic timers, reload, and background adoption ---
+
+    /// Clears the pending debounce timer and returns `(shoot_root, manifest)` if the active
+    /// `Shoot` has unsaved changes.
+    pub fn take_dirty_manifest(&mut self) -> Option<(PathBuf, Manifest)> {
+        self.last_edit_at = None;
+        let shoot = self.shoot.as_ref()?;
+        if !shoot.manifest_dirty {
+            return None;
+        }
+        Some((shoot.root.clone(), shoot.to_manifest()))
+    }
+
+    /// Reconciles the outcome of writing `.iv.json` for `root`.
+    pub fn record_manifest_save_result(
+        &mut self,
+        root: &Path,
+        result: Result<(), String>,
+        now: Instant,
+    ) {
+        match result {
+            Ok(()) => {
+                if let Some(shoot) = &mut self.shoot
+                    && shoot.root == root
+                {
+                    shoot.manifest_dirty = false;
+                    shoot.had_manifest_on_disk = true;
+                }
+                self.sync_active_shoot_counts_into_drives();
+            }
+            Err(err) => {
+                self.set_status(format!("Failed to save .iv.json: {err}"), now);
+            }
+        }
+    }
+
+    /// Advances all deterministic timers (`AUTO_SAVE_DEBOUNCE`, `EXECUTE_TOAST_TTL`,
+    /// `STATUS_MSG_TTL`) using caller-supplied `now` and returns coalesced flush/repaint effects.
+    pub fn tick(&mut self, now: Instant) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+
+        if let Some(t) = self.last_edit_at {
+            if self.shoot.as_ref().is_none_or(|s| !s.manifest_dirty) {
+                self.last_edit_at = None;
+            } else {
+                let elapsed = now.saturating_duration_since(t);
+                if elapsed >= AUTO_SAVE_DEBOUNCE {
+                    self.last_edit_at = None;
+                    effects.push_command(SessionCommand::FlushManifest);
+                } else {
+                    effects.merge(SessionEffects {
+                        repaint_after: Some(
+                            AUTO_SAVE_DEBOUNCE - elapsed + Duration::from_millis(5),
+                        ),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        if let Some(finished_at) = self.execute.last_finished_at {
+            let elapsed = now.saturating_duration_since(finished_at);
+            if elapsed >= EXECUTE_TOAST_TTL {
+                self.execute.last_summary = None;
+                self.execute.last_finished_at = None;
+                effects.repaint = true;
+            } else {
+                effects.merge(SessionEffects {
+                    repaint_after: Some(EXECUTE_TOAST_TTL - elapsed + Duration::from_millis(16)),
+                    ..Default::default()
+                });
+            }
+        }
+
+        if let Some((_, at)) = &self.status_message {
+            let elapsed = now.saturating_duration_since(*at);
+            if elapsed >= STATUS_MSG_TTL {
+                self.status_message = None;
+                effects.repaint = true;
+            } else {
+                effects.merge(SessionEffects {
+                    repaint_after: Some(STATUS_MSG_TTL - elapsed + Duration::from_millis(16)),
+                    ..Default::default()
+                });
+            }
+        }
+
+        effects
+    }
+
+    /// Adopts a newly opened `Shoot` into the session.
+    pub fn adopt_opened_shoot(
+        &mut self,
+        shoot: Shoot,
+        selected_idx: Option<usize>,
+        hide_sidebar: bool,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let switching_shoot = self.shoot.as_ref().is_none_or(|s| s.root != shoot.root);
+
+        self.shoot = Some(shoot);
+        self.active_idx = selected_idx;
+        self.sidebar.focused = false;
+        if hide_sidebar {
+            self.sidebar.open = false;
+        }
+        self.lazy_exif_checked.clear();
+        self.exit_crop_mode();
+        self.filter = Filter::All;
+        self.grid_view = false;
+        self.last_edit_at = None;
+        self.clear_execute_feedback();
+        self.sync_active_shoot_counts_into_drives();
+        self.sync_sidebar_selection();
+        self.recompute_pending_count();
+
+        effects.set_viewport(ViewportEffect::Reset);
+        effects.cache.reset_exif_scan = true;
+        effects.cache.bump_decode_generation = true;
+        effects.cache.clear_full_decode_cache = switching_shoot;
+        effects.cache.clear_grid_textures = true;
+        effects.cache.active_exif = true;
+        effects.cache.decode_window = true;
+        effects.repaint = true;
+        effects
+    }
+
+    /// Records a failed `open_target` attempt without altering active `Shoot` or sidebar state.
+    pub fn report_open_failed(&mut self, target: &Path, error: &str, now: Instant) {
+        self.set_status(format!("Failed to open {}: {error}", target.display()), now);
+    }
+
+    /// Records that opening another `Shoot` was blocked by an in-flight execute run.
+    pub fn report_open_blocked(&mut self, now: Instant) {
+        self.set_status(
+            "Execute in progress; wait for completion before switching shoots",
+            now,
+        );
+    }
+
+    /// Adopts reloaded config and/or reconciled `Shoot`, preserving `decode_generation` when no
+    /// `Shoot` is open (`EDGE-17`) and maintaining the canonical status-message priority order.
+    pub fn apply_reload_result(
+        &mut self,
+        reloaded_config: Option<(Config, Option<String>)>,
+        reloaded_shoot: Option<Result<Shoot, String>>,
+        now: Instant,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        if self.execute.in_flight {
+            self.set_status("Execute in progress", now);
+            return effects;
+        }
+
+        let has_real_config = reloaded_config.is_some();
+        if let Some((cfg, cfg_err)) = reloaded_config {
+            self.config = cfg;
+            self.config_error = cfg_err;
+            self.key_router.reload_ux(&self.config.ux);
+        }
+
+        self.lazy_exif_checked.clear();
+        effects.cache.reset_exif_scan = true;
+        effects.cache.clear_all_caches = true;
+
+        let mut shoot_reloaded = false;
+        let mut shoot_err: Option<String> = None;
+        if let Some(res) = reloaded_shoot {
+            match res {
+                Ok(updated_shoot) => {
+                    let prev_key = self.active_photo().map(|p| p.key.clone());
+                    let next_active = prev_key
+                        .as_deref()
+                        .and_then(|k| updated_shoot.photos.iter().position(|p| p.key == k))
+                        .or_else(|| (!updated_shoot.photos.is_empty()).then_some(0));
+                    self.shoot = Some(updated_shoot);
+                    self.active_idx = next_active;
+                    self.ensure_active_in_filter();
+                    if self.active_idx.is_none() {
+                        self.exit_crop_mode();
+                    }
+                    self.sync_active_shoot_counts_into_drives();
+                    effects.cache.bump_decode_generation = true;
+                    effects.cache.clear_grid_textures = true;
+                    effects.cache.decode_window = true;
+                    shoot_reloaded = true;
+                }
+                Err(err) => {
+                    shoot_err = Some(format!("Reload failed: {err}"));
+                }
+            }
+        }
+
+        self.recompute_pending_count();
+        if !self.config.library_roots.is_empty() && (self.sidebar.open || !self.drives.is_empty()) {
+            effects.push_command(SessionCommand::StartLibraryScan);
+        } else if self.config.library_roots.is_empty() && !self.library_scanning {
+            self.drives.clear();
+            self.sidebar.selected_path = None;
+        }
+
+        if let Some(err) = shoot_err {
+            self.set_status(err, now);
+        } else if has_real_config && self.config_error.is_some() {
+            self.set_status("Config reload error (using defaults)", now);
+        } else if let Some(warning) = self.key_router.warnings().first().cloned() {
+            self.set_status(format!("Keymap warning: {warning}"), now);
+        } else if shoot_reloaded && has_real_config {
+            self.set_status("Shoot and config reloaded", now);
+        } else if shoot_reloaded {
+            self.set_status("Shoot reloaded", now);
+        } else if has_real_config {
+            self.set_status("Config reloaded", now);
+        }
+
+        effects.repaint = true;
+        effects
+    }
+
+    pub fn mark_library_scan_started(&mut self) {
+        self.library_scanning = true;
+    }
+
+    pub fn adopt_library_scan(&mut self, drives: Vec<LibraryDriveState>) -> SessionEffects {
+        self.drives = drives;
+        self.library_scanning = false;
+        self.sync_active_shoot_counts_into_drives();
+        self.sync_sidebar_selection();
+        SessionEffects {
+            repaint: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn mark_library_scan_disconnected(&mut self) {
+        self.library_scanning = false;
+    }
+
+    /// Returns `(photo_key, display_path)` once per photo key if the active photo needs lazy EXIF
+    /// hydration.
+    pub fn take_active_exif_request(&mut self) -> Option<(String, PathBuf)> {
+        let idx = self.active_idx?;
+        let photo = self.shoot.as_ref()?.photos.get(idx)?;
+        if (!photo.exif.is_empty() && photo.capture_time.is_some())
+            || !self.lazy_exif_checked.insert(photo.key.clone())
+        {
+            return None;
+        }
+        let path = photo.display_path()?.to_path_buf();
+        Some((photo.key.clone(), path))
+    }
+
+    /// Applies lazily read EXIF header fields to the matching photo in the active `Shoot`.
+    pub fn apply_active_exif(&mut self, key: &str, header: ExifHeader) {
+        let Some(shoot) = &mut self.shoot else {
+            return;
+        };
+        let Some(photo) = shoot.photos.iter_mut().find(|p| p.key == key) else {
+            return;
+        };
+        if photo.capture_time.is_none() && header.capture_time.is_some() {
+            photo.capture_time = header.capture_time;
+        }
+        if photo.exif.is_empty() && !header.summary.is_empty() {
+            photo.exif = header.summary;
+        }
+    }
+
+    /// Adopts a background EXIF hydration batch only if it matches the current `Shoot` root,
+    /// preserving the active photo by key across chronological re-sorting.
+    pub fn adopt_exif_batch(
+        &mut self,
+        shoot_root: &Path,
+        headers: Vec<(String, ExifHeader)>,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let Some(shoot) = &mut self.shoot else {
+            return effects;
+        };
+        if shoot.root != shoot_root {
+            return effects;
+        }
+        let prev_key = self
+            .active_idx
+            .and_then(|i| shoot.photos.get(i))
+            .map(|p| p.key.clone());
+        if apply_hydrated_exif(shoot, headers) {
+            if let Some(k) = prev_key
+                && let Some(new_idx) = shoot.photos.iter().position(|p| p.key == k)
+            {
+                self.active_idx = Some(new_idx);
+            }
+            effects.cache.decode_window = true;
+            effects.repaint = true;
+        }
+        effects
+    }
+
+    pub fn mark_execute_started(&mut self) {
+        self.execute.in_flight = true;
+        self.execute.progress = Some(ExecuteProgress {
+            stage: "starting".to_string(),
+            completed: 0,
+            total: 0,
+        });
+        self.clear_execute_feedback();
+    }
+
+    pub fn update_execute_progress(&mut self, progress: ExecuteProgress) -> SessionEffects {
+        self.execute.progress = Some(progress);
+        SessionEffects {
+            repaint: true,
+            ..Default::default()
+        }
+    }
+
+    /// Adopts the completion outcome of an execute run, enforcing CR-0003 INV-9 / EDGE-10 so
+    /// accessible progressed `Shoot` state is adopted on error while panic sentinels and unmounted
+    /// roots are ignored.
+    pub fn adopt_execute_completion(
+        &mut self,
+        outcome: ExecuteCompletion,
+        now: Instant,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects {
+            repaint: true,
+            ..Default::default()
+        };
+        self.execute.in_flight = false;
+        self.execute.progress = None;
+
+        match outcome {
+            ExecuteCompletion::Succeeded { shoot, summary } => {
+                self.apply_executed_shoot(shoot, &mut effects);
+                let is_clean = summary.conflicts.is_empty() && summary.errors.is_empty();
+                self.execute.last_finished_at = if is_clean {
+                    effects.merge(SessionEffects {
+                        repaint_after: Some(EXECUTE_TOAST_TTL + Duration::from_millis(16)),
+                        ..Default::default()
+                    });
+                    Some(now)
+                } else {
+                    None
+                };
+                self.execute.last_summary = Some(summary);
+                self.execute.last_error = None;
+            }
+            ExecuteCompletion::Failed {
+                shoot,
+                error,
+                root_accessible,
+            } => {
+                let should_adopt = root_accessible
+                    && self
+                        .shoot
+                        .as_ref()
+                        .is_some_and(|cur| shoot.root == cur.root && shoot != *cur);
+                if should_adopt {
+                    self.apply_executed_shoot(shoot, &mut effects);
+                }
+                self.execute.last_finished_at = None;
+                self.execute.last_error = Some(error);
+            }
+            ExecuteCompletion::Disconnected => {
+                self.execute.last_finished_at = None;
+                self.execute.last_error = Some("Execute worker disconnected unexpectedly".into());
+            }
+        }
+
+        effects
+    }
+
+    fn request_open_target(
+        &mut self,
+        path: PathBuf,
+        hide_sidebar: bool,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        if self.execute.in_flight {
+            self.report_open_blocked(now);
+            return;
+        }
+        effects.push_command(SessionCommand::FlushManifest);
+        effects.push_command(SessionCommand::OpenTarget { path, hide_sidebar });
+    }
+
+    fn request_execute(&mut self, now: Instant, effects: &mut SessionEffects) {
+        if self.execute.in_flight {
+            self.set_status("Execute already in progress", now);
+            return;
+        }
+        if self.shoot.is_none() {
+            self.set_status("No shoot open to execute", now);
+            return;
+        }
+        effects.push_command(SessionCommand::FlushManifest);
+        effects.push_command(SessionCommand::StartExecute);
+    }
+
+    fn request_reload(&mut self, now: Instant, effects: &mut SessionEffects) {
+        if self.execute.in_flight {
+            self.set_status("Execute in progress", now);
+            return;
+        }
+        effects.push_command(SessionCommand::ReloadCurrent);
+    }
+
+    fn apply_executed_shoot(&mut self, updated_shoot: Shoot, effects: &mut SessionEffects) {
+        let prev_key = self.active_photo().map(|p| p.key.clone());
+        let next_active = prev_key
+            .as_deref()
+            .and_then(|k| updated_shoot.photos.iter().position(|p| p.key == k))
+            .or_else(|| (!updated_shoot.photos.is_empty()).then_some(0));
+
+        self.shoot = Some(updated_shoot);
+        self.active_idx = next_active;
+        self.ensure_active_in_filter();
+        if self.active_idx.is_none() {
+            self.exit_crop_mode();
+        }
+        self.sync_active_shoot_counts_into_drives();
+        self.recompute_pending_count();
+        effects.cache.bump_decode_generation = true;
+        effects.cache.clear_grid_textures = true;
+        effects.cache.decode_window = true;
+    }
+
+    // --- Internal helpers & temporary test-only setters (until Issue 05 migrates tests.rs) ---
 
     pub(super) fn set_status(&mut self, msg: impl Into<String>, now: Instant) {
         self.status_message = Some((msg.into(), now));
     }
 
-    pub(super) fn expire_status_if_older_than(&mut self, now: Instant, ttl: Duration) {
-        if let Some((_, at)) = &self.status_message
-            && now.saturating_duration_since(*at) > ttl
-        {
-            self.status_message = None;
-        }
-    }
-
-    pub(super) fn clear_last_edit_at(&mut self) {
-        self.last_edit_at = None;
-    }
-
-    pub(super) fn recompute_pending_count(&mut self) {
+    fn recompute_pending_count(&mut self) {
         let presets = &self.config.presets;
         self.execute.pending_count = self
             .shoot
@@ -1445,61 +1882,111 @@ impl UiSession {
             .map_or(0, |s| s.pending_change_count(presets));
     }
 
-    pub(super) fn set_execute_started(&mut self) {
-        self.execute.in_flight = true;
-        self.execute.progress = Some(ExecuteProgress {
-            stage: "starting".to_string(),
-            completed: 0,
-            total: 0,
-        });
+    fn clear_execute_feedback(&mut self) {
         self.execute.last_summary = None;
         self.execute.last_finished_at = None;
         self.execute.last_error = None;
     }
 
-    pub(super) fn set_execute_progress(&mut self, progress: ExecuteProgress) {
-        self.execute.progress = Some(progress);
-    }
-
-    pub(super) fn finish_execute_ok(&mut self, summary: ExecuteSummary, now: Instant) {
-        self.execute.in_flight = false;
-        self.execute.progress = None;
-        self.execute.last_finished_at = if summary.conflicts.is_empty() && summary.errors.is_empty()
-        {
-            Some(now)
-        } else {
-            None
-        };
-        self.execute.last_summary = Some(summary);
-        self.execute.last_error = None;
-    }
-
-    pub(super) fn finish_execute_err(&mut self, err_msg: String) {
-        self.execute.in_flight = false;
-        self.execute.progress = None;
-        self.execute.last_finished_at = None;
-        self.execute.last_error = Some(err_msg);
-    }
-
-    pub(super) fn expire_execute_toast_if_older_than(
-        &mut self,
-        now: Instant,
-        ttl: Duration,
-    ) -> bool {
-        if let Some(finished_at) = self.execute.last_finished_at
-            && now.saturating_duration_since(finished_at) >= ttl
-        {
-            self.execute.last_summary = None;
-            self.execute.last_finished_at = None;
-            return true;
+    fn exit_crop_mode(&mut self) {
+        if self.mode == Mode::Crop {
+            self.mode = Mode::Normal;
+            self.key_router.clear_pending_input();
         }
-        false
+        self.straighten_dragging = false;
     }
 
-    pub(super) fn clear_execute_feedback(&mut self) {
-        self.execute.last_summary = None;
-        self.execute.last_finished_at = None;
-        self.execute.last_error = None;
+    fn exit_crop_if_uneditable(&mut self) {
+        if self.mode == Mode::Crop && self.active_photo().is_none_or(|p| p.jpeg_path.is_none()) {
+            self.exit_crop_mode();
+        }
+    }
+
+    fn ensure_active_in_filter(&mut self) {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            self.active_idx = None;
+            self.exit_crop_mode();
+            return;
+        }
+        if self.active_idx.is_none_or(|idx| !filtered.contains(&idx)) {
+            self.active_idx = Some(filtered[0]);
+        }
+        self.exit_crop_if_uneditable();
+    }
+
+    fn sync_sidebar_selection(&mut self) {
+        let online = self.online_shoot_paths();
+        if online.is_empty() {
+            self.sidebar.selected_path = None;
+            return;
+        }
+        if let Some(sel) = &self.sidebar.selected_path
+            && online.iter().any(|p| p == sel)
+        {
+            return;
+        }
+        if let Some(shoot) = &self.shoot
+            && online.iter().any(|p| p == &shoot.root)
+        {
+            self.sidebar.selected_path = Some(shoot.root.clone());
+            return;
+        }
+        self.sidebar.selected_path = online.into_iter().next();
+    }
+
+    fn sync_active_shoot_counts_into_drives(&mut self) {
+        let Some(shoot) = &self.shoot else {
+            return;
+        };
+        let counts = shoot.counts();
+        for drive in &mut self.drives {
+            for summary in &mut drive.shoots {
+                if summary.abs_path == shoot.root {
+                    summary.counts = counts;
+                }
+            }
+        }
+    }
+
+    pub(super) fn take_scroll_grid_to_active(&mut self) -> bool {
+        std::mem::take(&mut self.scroll_grid_to_active)
+    }
+
+    pub(super) fn take_scroll_sidebar_to_selected(&mut self) -> bool {
+        std::mem::take(&mut self.sidebar.scroll_to_selected)
+    }
+
+    #[cfg(test)]
+    pub(super) fn key_router_mut(&mut self) -> &mut KeyRouter {
+        &mut self.key_router
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_shoot_and_active(&mut self, shoot: Option<Shoot>, active_idx: Option<usize>) {
+        self.shoot = shoot;
+        self.active_idx = active_idx;
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_shoot_for_test(&mut self) {
+        self.shoot = None;
+        self.active_idx = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_grid_view(&mut self, grid_view: bool) {
+        self.grid_view = grid_view;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar.open = open;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_sidebar_focused(&mut self, focused: bool) {
+        self.sidebar.focused = focused;
     }
 
     #[cfg(test)]
@@ -1520,133 +2007,6 @@ impl UiSession {
     #[cfg(test)]
     pub(super) fn set_execute_finished_at_for_test(&mut self, finished_at: Option<Instant>) {
         self.execute.last_finished_at = finished_at;
-    }
-
-    pub(super) fn exit_crop_mode(&mut self) {
-        if self.mode == Mode::Crop {
-            self.mode = Mode::Normal;
-            self.key_router.clear_pending_input();
-        }
-        self.straighten_dragging = false;
-    }
-
-    pub(super) fn exit_crop_if_uneditable(&mut self) {
-        if self.mode == Mode::Crop && self.active_photo().is_none_or(|p| p.jpeg_path.is_none()) {
-            self.exit_crop_mode();
-        }
-    }
-
-    pub(super) fn ensure_active_in_filter(&mut self) {
-        let filtered = self.filtered_indices();
-        if filtered.is_empty() {
-            self.active_idx = None;
-            self.exit_crop_mode();
-            return;
-        }
-        if self.active_idx.is_none_or(|idx| !filtered.contains(&idx)) {
-            self.active_idx = Some(filtered[0]);
-        }
-        self.exit_crop_if_uneditable();
-    }
-
-    pub(super) fn sync_sidebar_selection(&mut self) {
-        let online = self.online_shoot_paths();
-        if online.is_empty() {
-            self.sidebar.selected_path = None;
-            return;
-        }
-        if let Some(sel) = &self.sidebar.selected_path
-            && online.iter().any(|p| p == sel)
-        {
-            return;
-        }
-        if let Some(shoot) = &self.shoot
-            && online.iter().any(|p| p == &shoot.root)
-        {
-            self.sidebar.selected_path = Some(shoot.root.clone());
-            return;
-        }
-        self.sidebar.selected_path = online.into_iter().next();
-    }
-
-    pub(super) fn sync_active_shoot_counts_into_drives(&mut self) {
-        let Some(shoot) = &self.shoot else {
-            return;
-        };
-        let counts = shoot.counts();
-        for drive in &mut self.drives {
-            for summary in &mut drive.shoots {
-                if summary.abs_path == shoot.root {
-                    summary.counts = counts;
-                }
-            }
-        }
-    }
-
-    pub(super) fn shoot_mut(&mut self) -> Option<&mut Shoot> {
-        self.shoot.as_mut()
-    }
-
-    pub(super) fn set_shoot_and_active(&mut self, shoot: Option<Shoot>, active_idx: Option<usize>) {
-        self.shoot = shoot;
-        self.active_idx = active_idx;
-    }
-
-    pub(super) fn set_active_idx(&mut self, active_idx: Option<usize>) {
-        self.active_idx = active_idx;
-    }
-
-    pub(super) fn set_drives(&mut self, drives: Vec<LibraryDriveState>) {
-        self.drives = drives;
-    }
-
-    pub(super) fn clear_drives(&mut self) {
-        self.drives.clear();
-    }
-
-    pub(super) fn set_config(&mut self, config: Config) {
-        self.config = config;
-    }
-
-    pub(super) fn set_config_error(&mut self, err: Option<String>) {
-        self.config_error = err;
-    }
-
-    pub(super) fn reload_keymap(&mut self) {
-        self.key_router.reload_ux(&self.config.ux);
-    }
-
-    #[cfg(test)]
-    pub(super) fn key_router_mut(&mut self) -> &mut KeyRouter {
-        &mut self.key_router
-    }
-
-    pub(super) fn set_filter_raw(&mut self, filter: Filter) {
-        self.filter = filter;
-    }
-
-    pub(super) fn set_grid_view(&mut self, grid_view: bool) {
-        self.grid_view = grid_view;
-    }
-
-    pub(super) fn take_scroll_grid_to_active(&mut self) -> bool {
-        std::mem::take(&mut self.scroll_grid_to_active)
-    }
-
-    pub(super) fn set_sidebar_open(&mut self, open: bool) {
-        self.sidebar.open = open;
-    }
-
-    pub(super) fn set_sidebar_focused(&mut self, focused: bool) {
-        self.sidebar.focused = focused;
-    }
-
-    pub(super) fn clear_sidebar_selected_path(&mut self) {
-        self.sidebar.selected_path = None;
-    }
-
-    pub(super) fn take_scroll_sidebar_to_selected(&mut self) -> bool {
-        std::mem::take(&mut self.sidebar.scroll_to_selected)
     }
 }
 
@@ -2376,7 +2736,7 @@ mod tests {
         s.apply_widget(WidgetEvent::DismissConfigError, now);
         assert!(s.config_error().is_none());
 
-        s.finish_execute_err("boom".into());
+        s.adopt_execute_completion(ExecuteCompletion::Disconnected, now);
         assert!(s.has_execute_toast());
         s.apply_widget(WidgetEvent::DismissExecuteToast, now);
         assert!(!s.has_execute_toast());
@@ -2387,10 +2747,13 @@ mod tests {
         let open_fx = s.apply_widget(WidgetEvent::SidebarOpenShoot(PathBuf::from("/other")), now);
         assert_eq!(
             open_fx.commands,
-            vec![SessionCommand::OpenTarget {
-                path: PathBuf::from("/other"),
-                hide_sidebar: false,
-            }]
+            vec![
+                SessionCommand::FlushManifest,
+                SessionCommand::OpenTarget {
+                    path: PathBuf::from("/other"),
+                    hide_sidebar: false,
+                },
+            ]
         );
         assert_eq!(s.sidebar_selected_path(), Some(Path::new("/other")));
 
@@ -2434,5 +2797,413 @@ mod tests {
         };
         s.apply_widget(WidgetEvent::SetEdit(edited), now);
         assert_eq!(s.active_photo().unwrap().edit.exposure_ev, 0.75);
+    }
+
+    #[test]
+    fn tick_handles_debounce_status_and_toast_ttls_deterministically() {
+        let t0 = Instant::now();
+        let shoot = make_shoot(vec![make_photo(
+            "IMG",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        let mut s = UiSession::with_shoot(Config::default(), shoot);
+
+        // Idle tick produces no effects.
+        assert!(s.tick(t0).is_empty());
+
+        // Arm all three timers at t0: autosave (300ms), clean execute toast (3s), status (5s).
+        s.apply_action(Action::SetMark(Mark::Keep), SessionCtx::at(t0));
+        s.set_status("hello", t0);
+        s.adopt_execute_completion(
+            ExecuteCompletion::Succeeded {
+                shoot: s.shoot().unwrap().clone(),
+                summary: ExecuteSummary::default(),
+            },
+            t0,
+        );
+
+        // Before 300ms: no flush, shortest deadline is autosave debounce.
+        let fx_early = s.tick(t0 + Duration::from_millis(100));
+        assert!(fx_early.commands.is_empty());
+        assert!(!fx_early.repaint);
+        assert_eq!(fx_early.repaint_after, Some(Duration::from_millis(205)));
+        assert_eq!(s.status_message(), Some("hello"));
+        assert!(s.execute_last_summary().is_some());
+
+        // At 300ms: FlushManifest fires; toast & status still alive.
+        let fx_flush = s.tick(t0 + AUTO_SAVE_DEBOUNCE);
+        assert_eq!(fx_flush.commands, vec![SessionCommand::FlushManifest]);
+        assert!(s.last_edit_at().is_none());
+        assert!(s.execute_last_summary().is_some());
+        assert_eq!(s.status_message(), Some("hello"));
+
+        // At 3s: clean execute toast expires; status still alive.
+        let fx_toast = s.tick(t0 + EXECUTE_TOAST_TTL);
+        assert!(fx_toast.repaint);
+        assert!(s.execute_last_summary().is_none());
+        assert_eq!(s.status_message(), Some("hello"));
+
+        // At 5s: status message expires.
+        let fx_status = s.tick(t0 + STATUS_MSG_TTL);
+        assert!(fx_status.repaint);
+        assert!(s.status_message().is_none());
+
+        // Toast containing conflicts/errors stays sticky indefinitely.
+        s.adopt_execute_completion(
+            ExecuteCompletion::Succeeded {
+                shoot: s.shoot().unwrap().clone(),
+                summary: ExecuteSummary {
+                    errors: vec!["disk full".into()],
+                    ..Default::default()
+                },
+            },
+            t0,
+        );
+        let fx_sticky = s.tick(t0 + Duration::from_secs(60));
+        assert!(fx_sticky.is_empty());
+        assert!(s.execute_last_summary().is_some());
+    }
+
+    #[test]
+    fn take_dirty_manifest_and_record_manifest_save_result_sync_state() {
+        use crate::shoot::ShootCounts;
+        use crate::shoot::library::{DriveStatus, LibraryDriveState, ShootSummary};
+
+        let now = Instant::now();
+        let drive = LibraryDriveState {
+            name: "Lib".to_string(),
+            root_path: PathBuf::from("/"),
+            status: DriveStatus::Online,
+            shoots: vec![ShootSummary {
+                abs_path: PathBuf::from("/shoot"),
+                rel_path: "shoot".to_string(),
+                counts: ShootCounts::default(),
+            }],
+        };
+        let shoot = make_shoot(vec![make_photo(
+            "A",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        let mut s = UiSession::new(Config::default(), None, vec![drive], false);
+        s.adopt_opened_shoot(shoot, Some(0), true);
+
+        // Clean shoot yields None.
+        assert!(s.take_dirty_manifest().is_none());
+
+        // Marking dirties manifest and arms debounce.
+        s.apply_action(Action::SetMark(Mark::Keep), SessionCtx::at(now));
+        let (root, manifest) = s.take_dirty_manifest().expect("dirty manifest");
+        assert_eq!(root, PathBuf::from("/shoot"));
+        assert!(s.last_edit_at().is_none());
+        assert_eq!(manifest.photos.len(), 1);
+
+        // Error keeps manifest dirty and surfaces status message.
+        s.record_manifest_save_result(&root, Err("read-only".into()), now);
+        assert!(s.shoot().unwrap().manifest_dirty);
+        assert!(
+            s.status_message()
+                .is_some_and(|m| m.contains("Failed to save .iv.json: read-only"))
+        );
+
+        // Success clears dirty, sets had_manifest_on_disk, and syncs drive counts.
+        s.record_manifest_save_result(&root, Ok(()), now);
+        assert!(!s.shoot().unwrap().manifest_dirty);
+        assert!(s.shoot().unwrap().had_manifest_on_disk);
+        assert_eq!(s.drives()[0].shoots[0].counts.kept, 1);
+    }
+
+    #[test]
+    fn apply_reload_result_preserves_edge_17_generation_and_status_priority() {
+        let now = Instant::now();
+
+        // EDGE-17: no shoot open must NOT bump decode_generation.
+        let mut s = UiSession::new(Config::default(), None, Vec::new(), true);
+        let fx_empty = s.apply_reload_result(Some((Config::default(), None)), None, now);
+        assert!(!fx_empty.cache.bump_decode_generation);
+        assert!(fx_empty.cache.clear_all_caches);
+        assert!(fx_empty.cache.reset_exif_scan);
+        assert_eq!(s.status_message(), Some("Config reloaded"));
+
+        // Keymap warning overrides plain reload status.
+        let mut bad_keymap = Config::default();
+        bad_keymap
+            .ux
+            .keymap
+            .insert("<nope>".to_string(), "next".to_string());
+        let _ = s.apply_reload_result(Some((bad_keymap, None)), None, now);
+        assert!(
+            s.status_message()
+                .is_some_and(|m| m.starts_with("Keymap warning:"))
+        );
+
+        // Config error overrides keymap warning.
+        let _ = s.apply_reload_result(
+            Some((Config::default(), Some("bad toml".into()))),
+            None,
+            now,
+        );
+        assert_eq!(
+            s.status_message(),
+            Some("Config reload error (using defaults)")
+        );
+
+        // Shoot error overrides config error.
+        let _ = s.apply_reload_result(
+            Some((Config::default(), Some("bad toml".into()))),
+            Some(Err("io error".into())),
+            now,
+        );
+        assert_eq!(s.status_message(), Some("Reload failed: io error"));
+
+        // Shoot reload with config vs without config.
+        let shoot = make_shoot(vec![
+            make_photo("A", true, Mark::Unmarked, EditParams::default()),
+            make_photo("B", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let fx_both = s.apply_reload_result(
+            Some((Config::default(), None)),
+            Some(Ok(shoot.clone())),
+            now,
+        );
+        assert!(fx_both.cache.bump_decode_generation);
+        assert!(fx_both.cache.decode_window);
+        assert_eq!(s.status_message(), Some("Shoot and config reloaded"));
+
+        let _ = s.apply_reload_result(None, Some(Ok(shoot)), now);
+        assert_eq!(s.status_message(), Some("Shoot reloaded"));
+
+        // Library roots configured triggers StartLibraryScan when sidebar open.
+        let mut lib_cfg = Config::default();
+        lib_cfg.library_roots.push(crate::config::LibraryRoot {
+            name: "Lib".into(),
+            path: PathBuf::from("/lib"),
+        });
+        let fx_lib = s.apply_reload_result(Some((lib_cfg, None)), None, now);
+        assert!(fx_lib.commands.contains(&SessionCommand::StartLibraryScan));
+
+        // Execute in flight blocks reload.
+        s.mark_execute_started();
+        let fx_blocked = s.apply_reload_result(Some((Config::default(), None)), None, now);
+        assert!(fx_blocked.commands.is_empty());
+        assert_eq!(s.status_message(), Some("Execute in progress"));
+    }
+
+    #[test]
+    fn lazy_exif_deduplicates_and_batch_adoption_preserves_active_photo_across_resort() {
+        use chrono::NaiveDate;
+
+        let t_early = NaiveDate::from_ymd_opt(2026, 12, 13)
+            .unwrap()
+            .and_hms_opt(8, 0, 0)
+            .unwrap();
+        let t_late = NaiveDate::from_ymd_opt(2026, 12, 13)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+
+        let shoot = make_shoot(vec![
+            make_photo("A_LATE", true, Mark::Unmarked, EditParams::default()),
+            make_photo("B_EARLY", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut s = UiSession::with_shoot(Config::default(), shoot);
+
+        // Lazy request fires once per key.
+        let (key_a, _) = s.take_active_exif_request().expect("first request");
+        assert_eq!(key_a, "a_late");
+        assert!(s.take_active_exif_request().is_none());
+        s.apply_active_exif(
+            &key_a,
+            ExifHeader {
+                capture_time: Some(t_late),
+                orientation: 1,
+                gps: None,
+                summary: ExifSummary {
+                    make: Some("FUJIFILM".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(
+            s.active_photo().unwrap().exif.make.as_deref(),
+            Some("FUJIFILM")
+        );
+
+        // Stale root batch is ignored.
+        let stale_fx = s.adopt_exif_batch(
+            Path::new("/wrong-root"),
+            vec![(
+                "b_early".into(),
+                ExifHeader {
+                    capture_time: Some(t_early),
+                    orientation: 1,
+                    gps: None,
+                    summary: ExifSummary::default(),
+                },
+            )],
+        );
+        assert!(stale_fx.is_empty());
+
+        // Matching root batch re-sorts chronologically and keeps active photo on A_LATE (idx 1).
+        let ok_fx = s.adopt_exif_batch(
+            Path::new("/shoot"),
+            vec![(
+                "b_early".into(),
+                ExifHeader {
+                    capture_time: Some(t_early),
+                    orientation: 1,
+                    gps: None,
+                    summary: ExifSummary::default(),
+                },
+            )],
+        );
+        assert!(ok_fx.cache.decode_window && ok_fx.repaint);
+        assert_eq!(s.shoot().unwrap().photos[0].stem, "B_EARLY");
+        assert_eq!(s.shoot().unwrap().photos[1].stem, "A_LATE");
+        assert_eq!(s.active_photo().unwrap().stem, "A_LATE");
+        assert_eq!(s.active_idx(), Some(1));
+    }
+
+    #[test]
+    fn library_scan_adoption_and_disconnect_update_scanning_state() {
+        use crate::shoot::library::{DriveStatus, LibraryDriveState, ShootSummary};
+
+        let mut s = UiSession::new(Config::default(), None, Vec::new(), true);
+        s.mark_library_scan_started();
+        assert!(s.library_scanning());
+
+        s.mark_library_scan_disconnected();
+        assert!(!s.library_scanning());
+
+        s.mark_library_scan_started();
+        let fx = s.adopt_library_scan(vec![LibraryDriveState {
+            name: "Lib".into(),
+            root_path: PathBuf::from("/"),
+            status: DriveStatus::Online,
+            shoots: vec![ShootSummary {
+                abs_path: PathBuf::from("/shoot"),
+                rel_path: "shoot".into(),
+                counts: crate::shoot::ShootCounts::default(),
+            }],
+        }]);
+        assert!(fx.repaint);
+        assert!(!s.library_scanning());
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/shoot")));
+    }
+
+    #[test]
+    fn adopt_execute_completion_enforces_cr0003_inv9_and_edge10_rules() {
+        let now = Instant::now();
+        let shoot = make_shoot(vec![make_photo(
+            "A",
+            true,
+            Mark::Keep,
+            EditParams::default(),
+        )]);
+        let mut s = UiSession::with_shoot(Config::default(), shoot.clone());
+
+        // 1. Panic sentinel (empty root) is ignored.
+        s.mark_execute_started();
+        let fx1 = s.adopt_execute_completion(
+            ExecuteCompletion::Failed {
+                shoot: Shoot {
+                    root: PathBuf::new(),
+                    photos: Vec::new(),
+                    manifest_dirty: false,
+                    had_manifest_on_disk: false,
+                    stale_exports_to_clean: Vec::new(),
+                },
+                error: "panic".into(),
+                root_accessible: true,
+            },
+            now,
+        );
+        assert!(!fx1.cache.bump_decode_generation);
+        assert_eq!(s.shoot().unwrap().root, PathBuf::from("/shoot"));
+        assert_eq!(s.execute_last_error(), Some("panic"));
+        assert!(s.execute_last_finished_at().is_none());
+
+        // 2. Wrong root is ignored.
+        let mut wrong_root = shoot.clone();
+        wrong_root.root = PathBuf::from("/other");
+        let fx2 = s.adopt_execute_completion(
+            ExecuteCompletion::Failed {
+                shoot: wrong_root,
+                error: "wrong".into(),
+                root_accessible: true,
+            },
+            now,
+        );
+        assert!(!fx2.cache.bump_decode_generation);
+
+        // 3. Unchanged shoot is not re-adopted.
+        let fx3 = s.adopt_execute_completion(
+            ExecuteCompletion::Failed {
+                shoot: shoot.clone(),
+                error: "unchanged".into(),
+                root_accessible: true,
+            },
+            now,
+        );
+        assert!(!fx3.cache.bump_decode_generation);
+
+        // 4. Unmounted root (`root_accessible: false`) is NOT adopted even if progressed.
+        let mut progressed = shoot.clone();
+        progressed.photos[0].physical_folder = FolderSlot::Selected;
+        progressed.photos[0].last_executed_folder = Some(FolderSlot::Selected);
+        let fx4 = s.adopt_execute_completion(
+            ExecuteCompletion::Failed {
+                shoot: progressed.clone(),
+                error: "ENODEV".into(),
+                root_accessible: false,
+            },
+            now,
+        );
+        assert!(!fx4.cache.bump_decode_generation);
+        assert_eq!(
+            s.shoot().unwrap().photos[0].physical_folder,
+            FolderSlot::Root
+        );
+
+        // 5. Accessible progressed shoot IS adopted on error.
+        let fx5 = s.adopt_execute_completion(
+            ExecuteCompletion::Failed {
+                shoot: progressed.clone(),
+                error: "ENOSPC".into(),
+                root_accessible: true,
+            },
+            now,
+        );
+        assert!(fx5.cache.bump_decode_generation && fx5.cache.decode_window);
+        assert_eq!(
+            s.shoot().unwrap().photos[0].physical_folder,
+            FolderSlot::Selected
+        );
+        assert_eq!(s.execute_last_error(), Some("ENOSPC"));
+        assert!(s.execute_last_finished_at().is_none());
+
+        // 6. Clean success arms toast auto-dismiss timer.
+        let fx6 = s.adopt_execute_completion(
+            ExecuteCompletion::Succeeded {
+                shoot: progressed,
+                summary: ExecuteSummary::default(),
+            },
+            now,
+        );
+        assert!(fx6.cache.bump_decode_generation);
+        assert_eq!(s.execute_last_finished_at(), Some(now));
+        assert!(s.execute_last_error().is_none());
+
+        // 7. Disconnected sets error and clears in-flight.
+        s.mark_execute_started();
+        s.adopt_execute_completion(ExecuteCompletion::Disconnected, now);
+        assert!(!s.execute_in_flight());
+        assert_eq!(
+            s.execute_last_error(),
+            Some("Execute worker disconnected unexpectedly")
+        );
     }
 }
