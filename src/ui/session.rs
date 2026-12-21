@@ -1,0 +1,2438 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::config::Config;
+use crate::histogram::HistogramMode;
+use crate::model::{
+    EditParams, Mark, apply_aspect_preset, apply_rotate_90_step, clamp_crop_to_rotated_bounds,
+    rotated_aspect,
+};
+use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
+use crate::shoot::library::{DriveStatus, LibraryDriveState};
+use crate::shoot::{PhotoItem, Shoot};
+
+use super::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
+
+const ZOOM_PAN_STEP: f32 = 0.08;
+
+fn round_ev(ev: f32) -> f32 {
+    ((ev * 100.0).round() / 100.0).clamp(-6.0, 6.0)
+}
+
+/// Per-transition host context supplied to [`UiSession`] without coupling it to clocks or caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCtx {
+    pub now: Instant,
+    pub active_dims: (u32, u32),
+    pub zoom_toggle: bool,
+    pub is_zoomed: bool,
+}
+
+impl SessionCtx {
+    /// Builds a default context anchored at `now` with `(3, 2)` upright aspect fallback.
+    pub fn at(now: Instant) -> Self {
+        Self {
+            now,
+            active_dims: (3, 2),
+            zoom_toggle: false,
+            is_zoomed: false,
+        }
+    }
+}
+
+/// Camera/viewport effect emitted by [`UiSession`] transitions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewportEffect {
+    Reset,
+    ToggleZoom,
+    PanBy([f32; 2]),
+}
+
+/// Cache and decode-window synchronization flags coalesced across transitions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheSync {
+    pub reset_exif_scan: bool,
+    pub clear_all_caches: bool,
+    pub clear_full_decode_cache: bool,
+    pub bump_decode_generation: bool,
+    pub clear_grid_textures: bool,
+    pub active_exif: bool,
+    pub pending_count: bool,
+    pub decode_window: bool,
+}
+
+impl CacheSync {
+    /// Coalesces `other` into `self` using logical OR.
+    pub fn merge(&mut self, other: Self) {
+        self.reset_exif_scan |= other.reset_exif_scan;
+        self.clear_all_caches |= other.clear_all_caches;
+        self.clear_full_decode_cache |= other.clear_full_decode_cache;
+        self.bump_decode_generation |= other.bump_decode_generation;
+        self.clear_grid_textures |= other.clear_grid_textures;
+        self.active_exif |= other.active_exif;
+        self.pending_count |= other.pending_count;
+        self.decode_window |= other.decode_window;
+    }
+
+    /// Returns `true` if no cache or decode synchronization flag is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Ordered imperative commands for the desktop shell to execute after state updates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionCommand {
+    FlushManifest,
+    OpenTarget { path: PathBuf, hide_sidebar: bool },
+    ReloadCurrent,
+    StartLibraryScan,
+    StartExecute,
+    ComputeAutoLevels,
+    CloseWindow,
+}
+
+/// Panel, overlay, toast, and layout callbacks routed through [`UiSession::apply_widget`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WidgetEvent {
+    SetSidebarVisibleRows(usize),
+    SetGridCols(usize),
+    DismissConfigError,
+    DismissExecuteToast,
+    CloseHelp,
+    ToggleSidebar,
+    ToggleHistogram,
+    ToggleGrid,
+    EnterCropFromStatusBar,
+    CycleFilter,
+    RequestExecute,
+    ToggleHelp,
+    SidebarOpenShoot(PathBuf),
+    SidebarRefreshLibrary,
+    SidebarCollapse,
+    UnfocusSidebar,
+    GridClickPhoto(usize),
+    GridOpenSingle,
+    SetStraightenDragging(bool),
+    CloseCropToolbar,
+    ToggleHistogramMode,
+    RequestAutoLevels,
+    CloseHistogram,
+    SetEdit(EditParams),
+}
+
+/// Coalesced side-effect bundle returned by every [`UiSession`] transition.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionEffects {
+    pub viewport: Option<ViewportEffect>,
+    pub cache: CacheSync,
+    pub commands: Vec<SessionCommand>,
+    pub repaint: bool,
+    pub repaint_after: Option<Duration>,
+}
+
+impl SessionEffects {
+    /// Coalesces `other` into `self`.
+    ///
+    /// `ViewportEffect::Reset` supersedes pan/toggle/reset; consecutive `PanBy` vectors sum;
+    /// cache flags OR; commands append in order; shortest `repaint_after` wins.
+    pub fn merge(&mut self, other: Self) {
+        self.viewport = merge_viewport(self.viewport, other.viewport);
+        self.cache.merge(other.cache);
+        self.commands.extend(other.commands);
+        self.repaint |= other.repaint;
+        self.repaint_after = match (self.repaint_after, other.repaint_after) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    /// Applies a single viewport effect using the same coalescing rule as [`Self::merge`].
+    pub fn set_viewport(&mut self, effect: ViewportEffect) {
+        self.viewport = merge_viewport(self.viewport, Some(effect));
+    }
+
+    /// Appends an imperative command in execution order.
+    pub fn push_command(&mut self, cmd: SessionCommand) {
+        self.commands.push(cmd);
+    }
+
+    /// Returns `true` when no viewport, cache, command, or repaint effect is queued.
+    pub fn is_empty(&self) -> bool {
+        self.viewport.is_none()
+            && self.cache.is_empty()
+            && self.commands.is_empty()
+            && !self.repaint
+            && self.repaint_after.is_none()
+    }
+}
+
+fn merge_viewport(
+    current: Option<ViewportEffect>,
+    incoming: Option<ViewportEffect>,
+) -> Option<ViewportEffect> {
+    match (current, incoming) {
+        (Some(ViewportEffect::Reset), _) | (_, Some(ViewportEffect::Reset)) => {
+            Some(ViewportEffect::Reset)
+        }
+        (Some(ViewportEffect::PanBy(a)), Some(ViewportEffect::PanBy(b))) => {
+            Some(ViewportEffect::PanBy([a[0] + b[0], a[1] + b[1]]))
+        }
+        (cur, None) => cur,
+        (_, inc) => inc,
+    }
+}
+
+/// Framework-independent key description used with [`InputConsumption::retain_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyRetentionQuery {
+    pub is_tab: bool,
+    pub ascii_char: Option<char>,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub command: bool,
+}
+
+/// Pure event-retention policy evaluated after routing a frame's key events.
+#[derive(Debug, Clone, Copy)]
+pub struct InputConsumption<'a> {
+    active: bool,
+    was_in_command: bool,
+    consume_tab: bool,
+    consume_ctrl: bool,
+    mode: Mode,
+    key_router: &'a KeyRouter,
+}
+
+impl<'a> InputConsumption<'a> {
+    /// Returns `true` when frame text and key events should be filtered by [`Self::retain_key`].
+    pub fn should_filter(&self) -> bool {
+        self.active
+    }
+
+    /// Returns `true` if the host UI framework should retain the key event for widget handling.
+    pub fn retain_key(&self, query: KeyRetentionQuery) -> bool {
+        if !self.active {
+            return true;
+        }
+        if self.consume_ctrl
+            && query.ctrl
+            && !query.alt
+            && !query.shift
+            && query
+                .ascii_char
+                .is_some_and(|ch| self.key_router.wants_ctrl_key(self.mode, ch))
+        {
+            false
+        } else if !self.was_in_command && (query.ctrl || query.alt || query.command) {
+            true
+        } else {
+            query.is_tab && !self.consume_tab
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusOwner {
+    Help,
+    CommandLine,
+    Crop,
+    Sidebar,
+    ZoomedViewport,
+    Grid,
+    Viewport,
+}
+
+struct SidebarState {
+    open: bool,
+    focused: bool,
+    selected_path: Option<PathBuf>,
+    scroll_to_selected: bool,
+    last_visible_rows: usize,
+}
+
+fn photo_matches_filter(photo: &PhotoItem, filter: Filter) -> bool {
+    match filter {
+        Filter::All => true,
+        Filter::Unhandled => photo.mark == Mark::Unmarked,
+        Filter::Kept => photo.mark == Mark::Keep,
+        Filter::Rejected => photo.mark == Mark::Reject,
+        Filter::Trash => photo.mark == Mark::Trash,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ExecuteUiState {
+    in_flight: bool,
+    progress: Option<ExecuteProgress>,
+    last_summary: Option<ExecuteSummary>,
+    last_finished_at: Option<Instant>,
+    last_error: Option<String>,
+    pending_count: usize,
+}
+
+/// Pure, in-process UI session owning the active `Shoot`, `Mode`, `Filter`, focus arbitration,
+/// sidebar/grid/help/histogram toggle state, and stateless-mode `KeyRouter`.
+pub struct UiSession {
+    config: Config,
+    config_error: Option<String>,
+    drives: Vec<LibraryDriveState>,
+    shoot: Option<Shoot>,
+    active_idx: Option<usize>,
+    filter: Filter,
+    mode: Mode,
+    key_router: KeyRouter,
+    grid_view: bool,
+    last_grid_cols: usize,
+    scroll_grid_to_active: bool,
+    sidebar: SidebarState,
+    help_open: bool,
+    histogram_open: bool,
+    histogram_mode: HistogramMode,
+    straighten_dragging: bool,
+    last_edit_at: Option<Instant>,
+    status_message: Option<(String, Instant)>,
+    execute: ExecuteUiState,
+}
+
+impl UiSession {
+    /// Creates a new session with the given configuration, optional config error, library drives,
+    /// and initial sidebar state.
+    pub fn new(
+        config: Config,
+        config_error: Option<String>,
+        drives: Vec<LibraryDriveState>,
+        sidebar_open: bool,
+    ) -> Self {
+        let key_router = KeyRouter::new(&config.ux);
+        let mut session = Self {
+            config,
+            config_error,
+            drives,
+            shoot: None,
+            active_idx: None,
+            filter: Filter::All,
+            mode: Mode::Normal,
+            key_router,
+            grid_view: false,
+            last_grid_cols: 4,
+            scroll_grid_to_active: false,
+            sidebar: SidebarState {
+                open: sidebar_open,
+                focused: sidebar_open,
+                selected_path: None,
+                scroll_to_selected: false,
+                last_visible_rows: 20,
+            },
+            help_open: false,
+            histogram_open: false,
+            histogram_mode: HistogramMode::RgbLuma,
+            straighten_dragging: false,
+            last_edit_at: None,
+            status_message: None,
+            execute: ExecuteUiState::default(),
+        };
+        session.sync_sidebar_selection();
+        session
+    }
+
+    /// Creates a new session opened directly on `shoot` with the sidebar hidden.
+    pub fn with_shoot(config: Config, shoot: Shoot) -> Self {
+        let active_idx = (!shoot.photos.is_empty()).then_some(0);
+        let mut session = Self::new(config, None, Vec::new(), false);
+        session.shoot = Some(shoot);
+        session.active_idx = active_idx;
+        session.recompute_pending_count();
+        session
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
+    }
+
+    pub fn last_edit_at(&self) -> Option<Instant> {
+        self.last_edit_at
+    }
+
+    pub fn execute_in_flight(&self) -> bool {
+        self.execute.in_flight
+    }
+
+    pub fn execute_progress(&self) -> Option<&ExecuteProgress> {
+        self.execute.progress.as_ref()
+    }
+
+    pub fn execute_last_summary(&self) -> Option<&ExecuteSummary> {
+        self.execute.last_summary.as_ref()
+    }
+
+    pub fn execute_last_finished_at(&self) -> Option<Instant> {
+        self.execute.last_finished_at
+    }
+
+    pub fn execute_last_error(&self) -> Option<&str> {
+        self.execute.last_error.as_deref()
+    }
+
+    pub fn execute_pending_count(&self) -> usize {
+        self.execute.pending_count
+    }
+
+    pub fn has_execute_toast(&self) -> bool {
+        self.execute.in_flight
+            || self.execute.last_summary.is_some()
+            || self.execute.last_error.is_some()
+    }
+
+    pub fn drives(&self) -> &[LibraryDriveState] {
+        &self.drives
+    }
+
+    pub fn shoot(&self) -> Option<&Shoot> {
+        self.shoot.as_ref()
+    }
+
+    pub fn active_idx(&self) -> Option<usize> {
+        self.active_idx
+    }
+
+    pub fn active_photo(&self) -> Option<&PhotoItem> {
+        let shoot = self.shoot.as_ref()?;
+        let idx = self.active_idx?;
+        shoot.photos.get(idx)
+    }
+
+    pub fn filter(&self) -> Filter {
+        self.filter
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn key_router(&self) -> &KeyRouter {
+        &self.key_router
+    }
+
+    pub fn command_buffer(&self) -> &str {
+        self.key_router.command_buffer()
+    }
+
+    pub fn pending_sequence(&self) -> &str {
+        self.key_router.pending_sequence()
+    }
+
+    pub fn grid_view(&self) -> bool {
+        self.grid_view
+    }
+
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar.open
+    }
+
+    pub fn sidebar_focused(&self) -> bool {
+        self.sidebar.focused
+    }
+
+    pub fn sidebar_selected_path(&self) -> Option<&Path> {
+        self.sidebar.selected_path.as_deref()
+    }
+
+    pub fn help_open(&self) -> bool {
+        self.help_open
+    }
+
+    pub fn histogram_open(&self) -> bool {
+        self.histogram_open
+    }
+
+    pub fn histogram_mode(&self) -> HistogramMode {
+        self.histogram_mode
+    }
+
+    pub fn straighten_dragging(&self) -> bool {
+        self.straighten_dragging
+    }
+
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_ref().map(|(m, _)| m.as_str())
+    }
+
+    /// Returns indices of photos in the active `Shoot` matching the active `Filter`.
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let Some(shoot) = &self.shoot else {
+            return Vec::new();
+        };
+        shoot
+            .photos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| photo_matches_filter(p, self.filter).then_some(i))
+            .collect()
+    }
+
+    /// Returns absolute paths of all `Shoot` entries on online library drives.
+    pub fn online_shoot_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for drive in &self.drives {
+            if drive.status == DriveStatus::Online {
+                for shoot in &drive.shoots {
+                    paths.push(shoot.abs_path.clone());
+                }
+            }
+        }
+        paths
+    }
+
+    /// Returns `true` when holding `\` is allowed to peek at the unedited original image.
+    pub fn can_peek_backslash(&self, text_edit_focused: bool) -> bool {
+        !text_edit_focused
+            && !matches!(
+                self.focus_owner_modal(),
+                FocusOwner::Help | FocusOwner::CommandLine
+            )
+            && self.config.ux.leader != "\\"
+            && self.config.ux.localleader != "\\"
+    }
+
+    /// Returns `true` when the original unedited image should currently be displayed.
+    pub fn is_peeking_original(&self, text_edit_focused: bool, backslash_down: bool) -> bool {
+        backslash_down
+            && self.can_peek_backslash(text_edit_focused)
+            && !self.grid_view
+            && self.active_photo().is_some_and(|p| !p.edit.is_identity())
+    }
+
+    /// Returns the pure event-retention policy governing `Tab` and `Ctrl+<key>` consumption.
+    pub fn input_consumption(&self, was_in_command: bool, had_keys: bool) -> InputConsumption<'_> {
+        let active = was_in_command || had_keys;
+        let focus = self.focus_owner_modal();
+        let in_cmd_now = focus == FocusOwner::CommandLine;
+        let consume_tab = was_in_command
+            || in_cmd_now
+            || (self.mode == Mode::Normal && self.sidebar.open && focus != FocusOwner::Help);
+        let consume_ctrl = !was_in_command && !in_cmd_now && focus != FocusOwner::Help;
+        InputConsumption {
+            active,
+            was_in_command,
+            consume_tab,
+            consume_ctrl,
+            mode: self.mode,
+            key_router: &self.key_router,
+        }
+    }
+
+    fn focus_owner(&self, ctx: SessionCtx) -> FocusOwner {
+        if self.help_open {
+            FocusOwner::Help
+        } else if self.mode == Mode::Command {
+            FocusOwner::CommandLine
+        } else if self.mode == Mode::Crop {
+            FocusOwner::Crop
+        } else if self.sidebar.open && self.sidebar.focused {
+            FocusOwner::Sidebar
+        } else if !self.grid_view && ctx.zoom_toggle {
+            FocusOwner::ZoomedViewport
+        } else if self.grid_view {
+            FocusOwner::Grid
+        } else {
+            FocusOwner::Viewport
+        }
+    }
+
+    fn focus_owner_modal(&self) -> FocusOwner {
+        if self.help_open {
+            FocusOwner::Help
+        } else if self.mode == Mode::Command {
+            FocusOwner::CommandLine
+        } else if self.mode == Mode::Crop {
+            FocusOwner::Crop
+        } else if self.sidebar.open && self.sidebar.focused {
+            FocusOwner::Sidebar
+        } else if self.grid_view {
+            FocusOwner::Grid
+        } else {
+            FocusOwner::Viewport
+        }
+    }
+
+    /// Processes one `KeyEvent` through the stateless-mode `KeyRouter` and applies emitted actions.
+    pub fn handle_key_event(&mut self, ev: KeyEvent, ctx: SessionCtx) -> SessionEffects {
+        let prev_mode = self.mode;
+        let prev_focus = self.focus_owner(ctx);
+        let actions = self.key_router.handle_key(prev_mode, ev);
+        if prev_mode == Mode::Command && !actions.is_empty() {
+            let is_exit_only = actions.len() == 1 && matches!(actions[0], Action::ExitToNormal);
+            if !is_exit_only {
+                self.mode = Mode::Normal;
+            }
+        }
+        let mut effects = SessionEffects::default();
+        for action in actions {
+            if prev_focus == FocusOwner::Sidebar && matches!(action, Action::EnterCrop) {
+                continue;
+            }
+            effects.merge(self.apply_action(action, ctx));
+        }
+        effects
+    }
+
+    /// Applies one semantic UI `Action` and returns coalesced effects for the desktop shell.
+    pub fn apply_action(&mut self, action: Action, ctx: SessionCtx) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let focus = self.focus_owner(ctx);
+
+        match action {
+            Action::MoveNext(n) => match focus {
+                FocusOwner::Sidebar => {
+                    if let Some(path) = self.sidebar.selected_path.clone() {
+                        effects.push_command(SessionCommand::OpenTarget {
+                            path,
+                            hide_sidebar: false,
+                        });
+                    }
+                }
+                FocusOwner::ZoomedViewport => {
+                    effects.set_viewport(ViewportEffect::PanBy([
+                        -ZOOM_PAN_STEP * (n.max(1) as f32),
+                        0.0,
+                    ]));
+                }
+                _ => {
+                    self.move_in_filtered(n as isize, &mut effects);
+                }
+            },
+            Action::MovePrev(n) => match focus {
+                FocusOwner::Sidebar => {
+                    // Left/h in focused sidebar leaves shoot selection untouched.
+                }
+                FocusOwner::ZoomedViewport => {
+                    effects.set_viewport(ViewportEffect::PanBy([
+                        ZOOM_PAN_STEP * (n.max(1) as f32),
+                        0.0,
+                    ]));
+                }
+                _ => {
+                    self.move_in_filtered(-(n as isize), &mut effects);
+                }
+            },
+            Action::MoveUp(n) => match focus {
+                FocusOwner::Sidebar => {
+                    self.move_sidebar_selection(-(n as isize));
+                }
+                FocusOwner::ZoomedViewport => {
+                    effects.set_viewport(ViewportEffect::PanBy([
+                        0.0,
+                        ZOOM_PAN_STEP * (n.max(1) as f32),
+                    ]));
+                }
+                FocusOwner::Grid => {
+                    let step = n.saturating_mul(self.last_grid_cols.max(1));
+                    self.move_in_filtered(-(step as isize), &mut effects);
+                }
+                _ => {
+                    let step = if self.grid_view {
+                        n.saturating_mul(self.last_grid_cols.max(1))
+                    } else {
+                        n
+                    };
+                    self.move_in_filtered(-(step as isize), &mut effects);
+                }
+            },
+            Action::MoveDown(n) => match focus {
+                FocusOwner::Sidebar => {
+                    self.move_sidebar_selection(n as isize);
+                }
+                FocusOwner::ZoomedViewport => {
+                    effects.set_viewport(ViewportEffect::PanBy([
+                        0.0,
+                        -ZOOM_PAN_STEP * (n.max(1) as f32),
+                    ]));
+                }
+                FocusOwner::Grid => {
+                    let step = n.saturating_mul(self.last_grid_cols.max(1));
+                    self.move_in_filtered(step as isize, &mut effects);
+                }
+                _ => {
+                    let step = if self.grid_view {
+                        n.saturating_mul(self.last_grid_cols.max(1))
+                    } else {
+                        n
+                    };
+                    self.move_in_filtered(step as isize, &mut effects);
+                }
+            },
+            Action::JumpFirst => {
+                if focus == FocusOwner::Sidebar {
+                    self.jump_sidebar_selection(true);
+                } else {
+                    self.jump_filtered(true, &mut effects);
+                }
+            }
+            Action::JumpLast => {
+                if focus == FocusOwner::Sidebar {
+                    self.jump_sidebar_selection(false);
+                } else {
+                    self.jump_filtered(false, &mut effects);
+                }
+            }
+            Action::PageDown => {
+                let sidebar_page = (self.sidebar.last_visible_rows / 2).max(1) as isize;
+                match focus {
+                    FocusOwner::Sidebar => self.move_sidebar_selection(sidebar_page),
+                    FocusOwner::ZoomedViewport => {}
+                    _ => {
+                        let step = if self.grid_view {
+                            self.last_grid_cols.max(1) * 3
+                        } else {
+                            10
+                        } as isize;
+                        self.move_in_filtered(step, &mut effects);
+                    }
+                }
+            }
+            Action::PageUp => {
+                let sidebar_page = (self.sidebar.last_visible_rows / 2).max(1) as isize;
+                match focus {
+                    FocusOwner::Sidebar => self.move_sidebar_selection(-sidebar_page),
+                    FocusOwner::ZoomedViewport => {}
+                    _ => {
+                        let step = if self.grid_view {
+                            self.last_grid_cols.max(1) * 3
+                        } else {
+                            10
+                        } as isize;
+                        self.move_in_filtered(-step, &mut effects);
+                    }
+                }
+            }
+            Action::SwitchFocus => {
+                if self.sidebar.open {
+                    self.sidebar.focused = !self.sidebar.focused;
+                    if self.sidebar.focused {
+                        self.sync_sidebar_selection();
+                        self.sidebar.scroll_to_selected = true;
+                    }
+                } else {
+                    self.open_and_focus_sidebar(&mut effects);
+                }
+            }
+            Action::ToggleSidebarFocus => {
+                if matches!(
+                    focus,
+                    FocusOwner::Sidebar
+                        | FocusOwner::ZoomedViewport
+                        | FocusOwner::Grid
+                        | FocusOwner::Viewport
+                ) && self.sidebar.open
+                {
+                    self.sidebar.focused = !self.sidebar.focused;
+                    if self.sidebar.focused {
+                        self.sync_sidebar_selection();
+                        self.sidebar.scroll_to_selected = true;
+                    }
+                }
+            }
+            Action::Confirm => match focus {
+                FocusOwner::Sidebar => {
+                    if let Some(path) = self.sidebar.selected_path.clone() {
+                        effects.push_command(SessionCommand::OpenTarget {
+                            path,
+                            hide_sidebar: true,
+                        });
+                    }
+                }
+                FocusOwner::Grid => {
+                    self.grid_view = false;
+                    effects.set_viewport(ViewportEffect::Reset);
+                }
+                _ => {}
+            },
+            Action::OpenSelectedShoot { hide_sidebar } => {
+                if let Some(path) = self.sidebar.selected_path.clone() {
+                    effects.push_command(SessionCommand::OpenTarget { path, hide_sidebar });
+                }
+            }
+            Action::ToggleZoom => {
+                if self.active_photo().is_some() && self.mode == Mode::Normal {
+                    self.grid_view = false;
+                    effects.set_viewport(ViewportEffect::ToggleZoom);
+                }
+            }
+            Action::ToggleGrid => {
+                if self.shoot.is_some() {
+                    self.sidebar.focused = false;
+                    self.grid_view = !self.grid_view;
+                    effects.set_viewport(ViewportEffect::Reset);
+                    if self.grid_view {
+                        self.scroll_grid_to_active = true;
+                    }
+                }
+            }
+            Action::ToggleHistogram => {
+                self.histogram_open = !self.histogram_open;
+            }
+            Action::ToggleHistogramMode => {
+                self.histogram_mode = match self.histogram_mode {
+                    HistogramMode::RgbLuma => HistogramMode::LumaOnly,
+                    HistogramMode::LumaOnly => HistogramMode::RgbLuma,
+                };
+            }
+            Action::SetHistogramMode(mode) => {
+                self.histogram_mode = mode;
+            }
+            Action::ToggleSidebar => {
+                if self.sidebar.open {
+                    self.sidebar.open = false;
+                    self.sidebar.focused = false;
+                } else {
+                    self.open_and_focus_sidebar(&mut effects);
+                }
+            }
+            Action::ShowSidebar => {
+                self.open_and_focus_sidebar(&mut effects);
+            }
+            Action::HideSidebar => {
+                self.sidebar.open = false;
+                self.sidebar.focused = false;
+            }
+            Action::EnterCrop => {
+                self.help_open = false;
+                match self.active_photo().map(|p| p.jpeg_path.is_some()) {
+                    Some(true) => {
+                        self.sidebar.focused = false;
+                        self.grid_view = false;
+                        effects.set_viewport(ViewportEffect::Reset);
+                        self.mode = Mode::Crop;
+                        self.key_router.clear_pending_input();
+                    }
+                    Some(false) => {
+                        self.mode = Mode::Normal;
+                        self.key_router.clear_pending_input();
+                        self.straighten_dragging = false;
+                        self.set_status("RAW-only photo: cropping disabled (no JPEG)", ctx.now);
+                    }
+                    None => {
+                        self.mode = Mode::Normal;
+                        self.key_router.clear_pending_input();
+                        self.straighten_dragging = false;
+                        self.set_status("No photo selected to crop", ctx.now);
+                    }
+                }
+            }
+            Action::ExitToNormal => match focus {
+                FocusOwner::Help => {
+                    self.help_open = false;
+                }
+                FocusOwner::CommandLine => {
+                    self.mode = Mode::Normal;
+                    self.key_router.clear_pending_input();
+                }
+                FocusOwner::Crop => {
+                    if self.sidebar.focused {
+                        self.sidebar.focused = false;
+                    } else if ctx.is_zoomed {
+                        effects.set_viewport(ViewportEffect::Reset);
+                    } else {
+                        self.exit_crop_mode();
+                    }
+                }
+                FocusOwner::Sidebar => {
+                    self.sidebar.focused = false;
+                }
+                FocusOwner::ZoomedViewport => {
+                    effects.set_viewport(ViewportEffect::Reset);
+                }
+                FocusOwner::Grid | FocusOwner::Viewport => {
+                    if self.sidebar.focused {
+                        self.sidebar.focused = false;
+                    } else if ctx.is_zoomed {
+                        effects.set_viewport(ViewportEffect::Reset);
+                    }
+                }
+            },
+            Action::EnterCommand => {
+                self.help_open = false;
+                self.straighten_dragging = false;
+                self.mode = Mode::Command;
+                self.key_router.clear_pending_input();
+            }
+            Action::ToggleHelp => {
+                self.help_open = !self.help_open;
+            }
+            Action::SetFilter(filter) => {
+                self.apply_filter(filter, &mut effects);
+            }
+            Action::CycleFilter => {
+                let next = match self.filter {
+                    Filter::All => Filter::Unhandled,
+                    Filter::Unhandled => Filter::Kept,
+                    Filter::Kept => Filter::Rejected,
+                    Filter::Rejected => Filter::Trash,
+                    Filter::Trash => Filter::All,
+                };
+                self.apply_filter(next, &mut effects);
+            }
+            Action::Execute => {
+                effects.push_command(SessionCommand::StartExecute);
+            }
+            Action::Reload => {
+                effects.push_command(SessionCommand::ReloadCurrent);
+            }
+            Action::OpenPath(path) => {
+                effects.push_command(SessionCommand::OpenTarget {
+                    path,
+                    hide_sidebar: false,
+                });
+            }
+            Action::Quit => {
+                if self.execute.in_flight {
+                    self.set_status("Execute in progress; please wait…", ctx.now);
+                } else {
+                    effects.push_command(SessionCommand::FlushManifest);
+                    effects.push_command(SessionCommand::CloseWindow);
+                }
+            }
+            Action::Noop => {}
+            Action::StatusMessage(msg) => {
+                self.set_status(msg, ctx.now);
+            }
+            Action::SetMark(mark) => {
+                self.mark_active_photo(mark, ctx.now, &mut effects);
+            }
+            Action::RotateCw => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, dims| {
+                        apply_rotate_90_step(edit, 1, dims);
+                    });
+                }
+            }
+            Action::RotateCcw => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, dims| {
+                        apply_rotate_90_step(edit, 3, dims);
+                    });
+                }
+            }
+            Action::AdjustExposure(delta) => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, _| {
+                        edit.exposure_ev = round_ev(edit.exposure_ev + delta);
+                    });
+                }
+            }
+            Action::AdjustStraighten(delta) => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, dims| {
+                        edit.straighten_deg = ((edit.straighten_deg + delta) * 10.0)
+                            .round()
+                            .clamp(-150.0, 150.0)
+                            / 10.0;
+                        let rot_a = rotated_aspect(dims, edit.rotate_90);
+                        edit.crop =
+                            clamp_crop_to_rotated_bounds(edit.crop, rot_a, edit.straighten_deg);
+                    });
+                }
+            }
+            Action::AdjustBlackPoint(delta) => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, _| {
+                        let next = (i16::from(edit.black_level_u8()) + delta).clamp(0, 254) as u8;
+                        edit.set_black_level_u8(next);
+                    });
+                }
+            }
+            Action::SetBlackPoint(val) => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, _| {
+                        edit.set_black_level_u8(val);
+                    });
+                }
+            }
+            Action::AdjustWhitePoint(delta) => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, _| {
+                        let next = (i16::from(edit.white_level_u8()) + delta).clamp(1, 255) as u8;
+                        edit.set_white_level_u8(next);
+                    });
+                }
+            }
+            Action::SetWhitePoint(val) => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, _| {
+                        edit.set_white_level_u8(val);
+                    });
+                }
+            }
+            Action::AutoLevels => {
+                if focus != FocusOwner::Sidebar {
+                    self.request_auto_levels(ctx.now, &mut effects);
+                }
+            }
+            Action::ResetLevels => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, _| {
+                        edit.reset_levels();
+                    });
+                }
+            }
+            Action::SetAspect(preset) => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, dims| {
+                        edit.aspect = preset;
+                        let rot_a = rotated_aspect(dims, edit.rotate_90);
+                        edit.crop = apply_aspect_preset(
+                            edit.crop,
+                            preset,
+                            edit.aspect_portrait,
+                            rot_a,
+                            edit.straighten_deg,
+                        );
+                    });
+                }
+            }
+            Action::CycleAspect => {
+                if focus != FocusOwner::Sidebar
+                    && let Some(photo) = self.active_photo()
+                {
+                    let next = photo.edit.aspect.next();
+                    self.mutate_active_edit(ctx, |edit, dims| {
+                        edit.aspect = next;
+                        let rot_a = rotated_aspect(dims, edit.rotate_90);
+                        edit.crop = apply_aspect_preset(
+                            edit.crop,
+                            next,
+                            edit.aspect_portrait,
+                            rot_a,
+                            edit.straighten_deg,
+                        );
+                    });
+                }
+            }
+            Action::FlipAspect => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, dims| {
+                        edit.aspect_portrait = !edit.aspect_portrait;
+                        let rot_a = rotated_aspect(dims, edit.rotate_90);
+                        edit.crop = apply_aspect_preset(
+                            edit.crop,
+                            edit.aspect,
+                            edit.aspect_portrait,
+                            rot_a,
+                            edit.straighten_deg,
+                        );
+                    });
+                }
+            }
+            Action::ResetCrop => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, _| edit.reset_crop());
+                }
+            }
+            Action::ResetEdits => {
+                if focus != FocusOwner::Sidebar {
+                    self.mutate_active_edit(ctx, |edit, _| edit.reset());
+                }
+            }
+        }
+
+        effects
+    }
+
+    /// Applies a panel, overlay, toast, or layout metric event and returns coalesced effects.
+    pub fn apply_widget(&mut self, event: WidgetEvent, now: Instant) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let ctx = SessionCtx::at(now);
+
+        match event {
+            WidgetEvent::SetSidebarVisibleRows(rows) => {
+                self.sidebar.last_visible_rows = rows;
+            }
+            WidgetEvent::SetGridCols(cols) => {
+                self.last_grid_cols = cols.max(1);
+            }
+            WidgetEvent::DismissConfigError => {
+                self.config_error = None;
+            }
+            WidgetEvent::DismissExecuteToast => {
+                self.clear_execute_feedback();
+            }
+            WidgetEvent::CloseHelp => {
+                self.help_open = false;
+            }
+            WidgetEvent::ToggleSidebar => {
+                return self.apply_action(Action::ToggleSidebar, ctx);
+            }
+            WidgetEvent::ToggleHistogram => {
+                return self.apply_action(Action::ToggleHistogram, ctx);
+            }
+            WidgetEvent::ToggleGrid => {
+                return self.apply_action(Action::ToggleGrid, ctx);
+            }
+            WidgetEvent::EnterCropFromStatusBar => {
+                self.sidebar.focused = false;
+                return self.apply_action(Action::EnterCrop, ctx);
+            }
+            WidgetEvent::CycleFilter => {
+                return self.apply_action(Action::CycleFilter, ctx);
+            }
+            WidgetEvent::RequestExecute => {
+                return self.apply_action(Action::Execute, ctx);
+            }
+            WidgetEvent::ToggleHelp => {
+                return self.apply_action(Action::ToggleHelp, ctx);
+            }
+            WidgetEvent::SidebarOpenShoot(path) => {
+                self.sidebar.selected_path = Some(path.clone());
+                effects.push_command(SessionCommand::OpenTarget {
+                    path,
+                    hide_sidebar: false,
+                });
+            }
+            WidgetEvent::SidebarRefreshLibrary => {
+                effects.push_command(SessionCommand::ReloadCurrent);
+            }
+            WidgetEvent::SidebarCollapse => {
+                self.sidebar.open = false;
+                self.sidebar.focused = false;
+            }
+            WidgetEvent::UnfocusSidebar => {
+                self.sidebar.focused = false;
+            }
+            WidgetEvent::GridClickPhoto(idx) => {
+                self.sidebar.focused = false;
+                self.active_idx = Some(idx);
+                self.exit_crop_if_uneditable();
+                effects.cache.active_exif = true;
+                effects.cache.decode_window = true;
+            }
+            WidgetEvent::GridOpenSingle => {
+                self.grid_view = false;
+                effects.set_viewport(ViewportEffect::Reset);
+            }
+            WidgetEvent::SetStraightenDragging(dragging) => {
+                self.straighten_dragging = dragging;
+            }
+            WidgetEvent::CloseCropToolbar => {
+                self.exit_crop_mode();
+            }
+            WidgetEvent::ToggleHistogramMode => {
+                return self.apply_action(Action::ToggleHistogramMode, ctx);
+            }
+            WidgetEvent::RequestAutoLevels => {
+                self.request_auto_levels(now, &mut effects);
+            }
+            WidgetEvent::CloseHistogram => {
+                self.histogram_open = false;
+            }
+            WidgetEvent::SetEdit(edit) => {
+                self.set_active_edit_direct(edit, now);
+            }
+        }
+
+        effects
+    }
+
+    /// Applies the result of an asynchronous/host-computed Auto Levels analysis (`None` when the
+    /// active photo has not finished decoding yet).
+    pub fn apply_auto_levels(&mut self, levels: Option<(u8, u8)>, now: Instant) -> SessionEffects {
+        if self.execute.in_flight {
+            self.set_status(
+                "Execute in progress; wait for completion before editing",
+                now,
+            );
+            return SessionEffects::default();
+        }
+        let Some(photo) = self.active_photo() else {
+            return SessionEffects::default();
+        };
+        if photo.jpeg_path.is_none() {
+            self.exit_crop_mode();
+            self.set_status("RAW-only photo: editing disabled (no JPEG)", now);
+            return SessionEffects::default();
+        }
+        let Some((b, w)) = levels else {
+            self.set_status("Wait for photo to decode before Auto Levels", now);
+            return SessionEffects::default();
+        };
+        self.mutate_active_edit(SessionCtx::at(now), |edit, _| {
+            edit.black_point = f32::from(b) / 255.0;
+            edit.white_point = f32::from(w) / 255.0;
+            edit.clamp_levels();
+        });
+        SessionEffects::default()
+    }
+
+    fn request_auto_levels(&mut self, now: Instant, effects: &mut SessionEffects) {
+        if self.execute.in_flight {
+            self.set_status(
+                "Execute in progress; wait for completion before editing",
+                now,
+            );
+            return;
+        }
+        let Some(photo) = self.active_photo() else {
+            return;
+        };
+        if photo.jpeg_path.is_none() {
+            self.exit_crop_mode();
+            self.set_status("RAW-only photo: editing disabled (no JPEG)", now);
+            return;
+        }
+        effects.push_command(SessionCommand::ComputeAutoLevels);
+    }
+
+    fn mark_active_photo(&mut self, mark: Mark, now: Instant, effects: &mut SessionEffects) {
+        if self.execute.in_flight {
+            self.set_status(
+                "Execute in progress; wait for completion before marking",
+                now,
+            );
+            return;
+        }
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+
+        let filtered_before = self.filtered_indices();
+        let pos_before = filtered_before.iter().position(|&p| p == idx);
+        let auto_advance = self.config.ux.auto_advance_on_mark;
+        let grid_view = self.grid_view;
+
+        let Some(shoot) = &mut self.shoot else {
+            return;
+        };
+        let was_dirty = shoot.manifest_dirty;
+        let prev_mark = shoot.photos.get(idx).map(|p| p.mark);
+        shoot.set_mark(idx, mark);
+        if shoot.manifest_dirty && (!was_dirty || prev_mark != Some(mark)) {
+            self.last_edit_at = Some(now);
+        }
+
+        let filtered_after = self.filtered_indices();
+        if filtered_after.is_empty() {
+            self.active_idx = None;
+        } else if !filtered_after.contains(&idx) {
+            let fallback = pos_before
+                .and_then(|pos| {
+                    filtered_before[pos + 1..]
+                        .iter()
+                        .copied()
+                        .find(|cand| filtered_after.contains(cand))
+                        .or_else(|| {
+                            filtered_before[..pos]
+                                .iter()
+                                .rev()
+                                .copied()
+                                .find(|cand| filtered_after.contains(cand))
+                        })
+                })
+                .unwrap_or(filtered_after[0]);
+            self.active_idx = Some(fallback);
+            effects.set_viewport(ViewportEffect::Reset);
+            self.scroll_grid_to_active = true;
+        } else if auto_advance
+            && !grid_view
+            && let Some(pos) = filtered_after.iter().position(|&p| p == idx)
+            && pos + 1 < filtered_after.len()
+        {
+            self.active_idx = Some(filtered_after[pos + 1]);
+            effects.set_viewport(ViewportEffect::Reset);
+        }
+
+        self.sync_active_shoot_counts_into_drives();
+        self.recompute_pending_count();
+        self.exit_crop_if_uneditable();
+        if self.active_idx.is_some() {
+            effects.cache.active_exif = true;
+        }
+        effects.cache.decode_window = true;
+    }
+
+    fn mutate_active_edit(
+        &mut self,
+        ctx: SessionCtx,
+        mut f: impl FnMut(&mut EditParams, (u32, u32)),
+    ) {
+        if self.execute.in_flight {
+            self.set_status(
+                "Execute in progress; wait for completion before editing",
+                ctx.now,
+            );
+            return;
+        }
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+        let Some(photo) = self.shoot.as_ref().and_then(|s| s.photos.get(idx)) else {
+            return;
+        };
+        if photo.jpeg_path.is_none() {
+            self.exit_crop_mode();
+            self.set_status("RAW-only photo: editing disabled (no JPEG)", ctx.now);
+            return;
+        }
+        let current = photo.edit;
+        let mut next = current;
+        f(&mut next, ctx.active_dims);
+        if next != current {
+            if let Some(shoot) = &mut self.shoot {
+                shoot.set_edit(idx, next);
+            }
+            self.last_edit_at = Some(ctx.now);
+            self.recompute_pending_count();
+        }
+    }
+
+    fn set_active_edit_direct(&mut self, next: EditParams, now: Instant) {
+        if self.execute.in_flight {
+            self.set_status(
+                "Execute in progress; wait for completion before editing",
+                now,
+            );
+            return;
+        }
+        let Some(idx) = self.active_idx else {
+            return;
+        };
+        let Some(photo) = self.shoot.as_ref().and_then(|s| s.photos.get(idx)) else {
+            return;
+        };
+        if photo.jpeg_path.is_none() {
+            self.exit_crop_mode();
+            self.set_status("RAW-only photo: editing disabled (no JPEG)", now);
+            return;
+        }
+        let current = photo.edit;
+        if next != current {
+            if let Some(shoot) = &mut self.shoot {
+                shoot.set_edit(idx, next);
+            }
+            self.last_edit_at = Some(now);
+            self.recompute_pending_count();
+        }
+    }
+
+    fn open_and_focus_sidebar(&mut self, effects: &mut SessionEffects) {
+        self.sidebar.open = true;
+        self.sidebar.focused = true;
+        self.sync_sidebar_selection();
+        self.sidebar.scroll_to_selected = true;
+        if self.drives.is_empty() && !self.config.library_roots.is_empty() {
+            effects.push_command(SessionCommand::StartLibraryScan);
+        }
+    }
+
+    fn apply_filter(&mut self, filter: Filter, effects: &mut SessionEffects) {
+        self.filter = filter;
+        self.ensure_active_in_filter();
+        effects.set_viewport(ViewportEffect::Reset);
+        self.scroll_grid_to_active = true;
+        if self.active_idx.is_some() {
+            effects.cache.active_exif = true;
+        }
+        effects.cache.decode_window = true;
+    }
+
+    fn move_in_filtered(&mut self, delta: isize, effects: &mut SessionEffects) {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            self.active_idx = None;
+            return;
+        }
+        let current_pos = self
+            .active_idx
+            .and_then(|idx| filtered.iter().position(|&p| p == idx))
+            .unwrap_or(0);
+        let next_pos = if delta >= 0 {
+            current_pos
+                .saturating_add(delta as usize)
+                .min(filtered.len() - 1)
+        } else {
+            current_pos.saturating_sub((-delta) as usize)
+        };
+        self.active_idx = Some(filtered[next_pos]);
+        effects.set_viewport(ViewportEffect::Reset);
+        self.scroll_grid_to_active = true;
+        self.exit_crop_if_uneditable();
+        effects.cache.active_exif = true;
+        effects.cache.decode_window = true;
+    }
+
+    fn jump_filtered(&mut self, first: bool, effects: &mut SessionEffects) {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            self.active_idx = None;
+            self.exit_crop_mode();
+            return;
+        }
+        let idx = if first {
+            filtered[0]
+        } else {
+            *filtered.last().unwrap()
+        };
+        self.active_idx = Some(idx);
+        effects.set_viewport(ViewportEffect::Reset);
+        self.scroll_grid_to_active = true;
+        self.exit_crop_if_uneditable();
+        effects.cache.active_exif = true;
+        effects.cache.decode_window = true;
+    }
+
+    fn move_sidebar_selection(&mut self, delta: isize) {
+        let online = self.online_shoot_paths();
+        if online.is_empty() {
+            self.sidebar.selected_path = None;
+            return;
+        }
+        let cur = self
+            .sidebar
+            .selected_path
+            .as_ref()
+            .and_then(|sel| online.iter().position(|p| p == sel))
+            .unwrap_or(0);
+        let next = if delta >= 0 {
+            cur.saturating_add(delta as usize).min(online.len() - 1)
+        } else {
+            cur.saturating_sub((-delta) as usize)
+        };
+        self.sidebar.selected_path = Some(online[next].clone());
+        self.sidebar.scroll_to_selected = true;
+    }
+
+    fn jump_sidebar_selection(&mut self, first: bool) {
+        let online = self.online_shoot_paths();
+        if online.is_empty() {
+            self.sidebar.selected_path = None;
+            return;
+        }
+        self.sidebar.selected_path = if first {
+            online.into_iter().next()
+        } else {
+            online.into_iter().last()
+        };
+        self.sidebar.scroll_to_selected = true;
+    }
+
+    // --- Internal transition bridge methods (used by IvApp and tests until Issues 04-05) ---
+
+    pub(super) fn set_status(&mut self, msg: impl Into<String>, now: Instant) {
+        self.status_message = Some((msg.into(), now));
+    }
+
+    pub(super) fn expire_status_if_older_than(&mut self, now: Instant, ttl: Duration) {
+        if let Some((_, at)) = &self.status_message
+            && now.saturating_duration_since(*at) > ttl
+        {
+            self.status_message = None;
+        }
+    }
+
+    pub(super) fn clear_last_edit_at(&mut self) {
+        self.last_edit_at = None;
+    }
+
+    pub(super) fn recompute_pending_count(&mut self) {
+        let presets = &self.config.presets;
+        self.execute.pending_count = self
+            .shoot
+            .as_ref()
+            .map_or(0, |s| s.pending_change_count(presets));
+    }
+
+    pub(super) fn set_execute_started(&mut self) {
+        self.execute.in_flight = true;
+        self.execute.progress = Some(ExecuteProgress {
+            stage: "starting".to_string(),
+            completed: 0,
+            total: 0,
+        });
+        self.execute.last_summary = None;
+        self.execute.last_finished_at = None;
+        self.execute.last_error = None;
+    }
+
+    pub(super) fn set_execute_progress(&mut self, progress: ExecuteProgress) {
+        self.execute.progress = Some(progress);
+    }
+
+    pub(super) fn finish_execute_ok(&mut self, summary: ExecuteSummary, now: Instant) {
+        self.execute.in_flight = false;
+        self.execute.progress = None;
+        self.execute.last_finished_at = if summary.conflicts.is_empty() && summary.errors.is_empty()
+        {
+            Some(now)
+        } else {
+            None
+        };
+        self.execute.last_summary = Some(summary);
+        self.execute.last_error = None;
+    }
+
+    pub(super) fn finish_execute_err(&mut self, err_msg: String) {
+        self.execute.in_flight = false;
+        self.execute.progress = None;
+        self.execute.last_finished_at = None;
+        self.execute.last_error = Some(err_msg);
+    }
+
+    pub(super) fn expire_execute_toast_if_older_than(
+        &mut self,
+        now: Instant,
+        ttl: Duration,
+    ) -> bool {
+        if let Some(finished_at) = self.execute.last_finished_at
+            && now.saturating_duration_since(finished_at) >= ttl
+        {
+            self.execute.last_summary = None;
+            self.execute.last_finished_at = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn clear_execute_feedback(&mut self) {
+        self.execute.last_summary = None;
+        self.execute.last_finished_at = None;
+        self.execute.last_error = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_execute_in_flight(&mut self, in_flight: bool) {
+        self.execute.in_flight = in_flight;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_execute_summary_for_test(
+        &mut self,
+        summary: ExecuteSummary,
+        finished_at: Option<Instant>,
+    ) {
+        self.execute.last_summary = Some(summary);
+        self.execute.last_finished_at = finished_at;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_execute_finished_at_for_test(&mut self, finished_at: Option<Instant>) {
+        self.execute.last_finished_at = finished_at;
+    }
+
+    pub(super) fn exit_crop_mode(&mut self) {
+        if self.mode == Mode::Crop {
+            self.mode = Mode::Normal;
+            self.key_router.clear_pending_input();
+        }
+        self.straighten_dragging = false;
+    }
+
+    pub(super) fn exit_crop_if_uneditable(&mut self) {
+        if self.mode == Mode::Crop && self.active_photo().is_none_or(|p| p.jpeg_path.is_none()) {
+            self.exit_crop_mode();
+        }
+    }
+
+    pub(super) fn ensure_active_in_filter(&mut self) {
+        let filtered = self.filtered_indices();
+        if filtered.is_empty() {
+            self.active_idx = None;
+            self.exit_crop_mode();
+            return;
+        }
+        if self.active_idx.is_none_or(|idx| !filtered.contains(&idx)) {
+            self.active_idx = Some(filtered[0]);
+        }
+        self.exit_crop_if_uneditable();
+    }
+
+    pub(super) fn sync_sidebar_selection(&mut self) {
+        let online = self.online_shoot_paths();
+        if online.is_empty() {
+            self.sidebar.selected_path = None;
+            return;
+        }
+        if let Some(sel) = &self.sidebar.selected_path
+            && online.iter().any(|p| p == sel)
+        {
+            return;
+        }
+        if let Some(shoot) = &self.shoot
+            && online.iter().any(|p| p == &shoot.root)
+        {
+            self.sidebar.selected_path = Some(shoot.root.clone());
+            return;
+        }
+        self.sidebar.selected_path = online.into_iter().next();
+    }
+
+    pub(super) fn sync_active_shoot_counts_into_drives(&mut self) {
+        let Some(shoot) = &self.shoot else {
+            return;
+        };
+        let counts = shoot.counts();
+        for drive in &mut self.drives {
+            for summary in &mut drive.shoots {
+                if summary.abs_path == shoot.root {
+                    summary.counts = counts;
+                }
+            }
+        }
+    }
+
+    pub(super) fn shoot_mut(&mut self) -> Option<&mut Shoot> {
+        self.shoot.as_mut()
+    }
+
+    pub(super) fn set_shoot_and_active(&mut self, shoot: Option<Shoot>, active_idx: Option<usize>) {
+        self.shoot = shoot;
+        self.active_idx = active_idx;
+    }
+
+    pub(super) fn set_active_idx(&mut self, active_idx: Option<usize>) {
+        self.active_idx = active_idx;
+    }
+
+    pub(super) fn set_drives(&mut self, drives: Vec<LibraryDriveState>) {
+        self.drives = drives;
+    }
+
+    pub(super) fn clear_drives(&mut self) {
+        self.drives.clear();
+    }
+
+    pub(super) fn set_config(&mut self, config: Config) {
+        self.config = config;
+    }
+
+    pub(super) fn set_config_error(&mut self, err: Option<String>) {
+        self.config_error = err;
+    }
+
+    pub(super) fn reload_keymap(&mut self) {
+        self.key_router.reload_ux(&self.config.ux);
+    }
+
+    #[cfg(test)]
+    pub(super) fn key_router_mut(&mut self) -> &mut KeyRouter {
+        &mut self.key_router
+    }
+
+    pub(super) fn set_filter_raw(&mut self, filter: Filter) {
+        self.filter = filter;
+    }
+
+    pub(super) fn set_grid_view(&mut self, grid_view: bool) {
+        self.grid_view = grid_view;
+    }
+
+    pub(super) fn take_scroll_grid_to_active(&mut self) -> bool {
+        std::mem::take(&mut self.scroll_grid_to_active)
+    }
+
+    pub(super) fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar.open = open;
+    }
+
+    pub(super) fn set_sidebar_focused(&mut self, focused: bool) {
+        self.sidebar.focused = focused;
+    }
+
+    pub(super) fn clear_sidebar_selected_path(&mut self) {
+        self.sidebar.selected_path = None;
+    }
+
+    pub(super) fn take_scroll_sidebar_to_selected(&mut self) -> bool {
+        std::mem::take(&mut self.sidebar.scroll_to_selected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::model::{EditParams, ExifSummary, FolderSlot};
+
+    fn key(k: &str) -> KeyEvent {
+        KeyEvent {
+            key: k.to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    fn ctrl(k: &str) -> KeyEvent {
+        KeyEvent {
+            key: k.to_string(),
+            ctrl: true,
+            shift: false,
+            alt: false,
+        }
+    }
+
+    fn make_photo(stem: &str, has_jpeg: bool, mark: Mark, edit: EditParams) -> PhotoItem {
+        PhotoItem {
+            key: stem.to_lowercase(),
+            stem: stem.to_string(),
+            jpeg_path: has_jpeg.then(|| PathBuf::from(format!("/shoot/{stem}.JPG"))),
+            raw_path: Some(PathBuf::from(format!("/shoot/{stem}.RAF"))),
+            physical_folder: FolderSlot::Root,
+            mark,
+            last_executed_folder: None,
+            mark_dirty: false,
+            capture_time: None,
+            exif: ExifSummary::default(),
+            edit,
+            exports: BTreeMap::new(),
+        }
+    }
+
+    fn make_shoot(photos: Vec<PhotoItem>) -> Shoot {
+        Shoot {
+            root: PathBuf::from("/shoot"),
+            photos,
+            manifest_dirty: false,
+            had_manifest_on_disk: false,
+            stale_exports_to_clean: Vec::new(),
+        }
+    }
+
+    fn t0() -> SessionCtx {
+        SessionCtx::at(Instant::now())
+    }
+
+    #[test]
+    fn mode_transitions_and_exit_crop_preserve_command_buffer_and_pending_chords() {
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let shoot = make_shoot(vec![
+            make_photo("IMG_1", true, Mark::Unmarked, EditParams::default()),
+            make_photo("IMG_2", false, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut session = UiSession::with_shoot(Config::default(), shoot);
+
+        // Normal -> Crop on JPEG photo
+        let fx = session.handle_key_event(key("c"), ctx);
+        assert_eq!(session.mode(), Mode::Crop);
+        assert_eq!(fx.viewport, Some(ViewportEffect::Reset));
+
+        // Escape exits Crop -> Normal
+        session.handle_key_event(key("Escape"), ctx);
+        assert_eq!(session.mode(), Mode::Normal);
+
+        // Normal -> Command -> :bogus -> Normal with status message
+        session.handle_key_event(key(":"), ctx);
+        assert_eq!(session.mode(), Mode::Command);
+        for ch in ["b", "o", "g", "u", "s"] {
+            session.handle_key_event(key(ch), ctx);
+        }
+        session.handle_key_event(key("Enter"), ctx);
+        assert_eq!(session.mode(), Mode::Normal);
+        assert_eq!(session.status_message(), Some("Unknown command: bogus"));
+
+        // RAW-only photo rejects EnterCrop from Command mode and settles in Normal
+        session.apply_action(Action::MoveNext(1), ctx);
+        assert_eq!(session.active_photo().unwrap().stem, "IMG_2");
+        session.handle_key_event(key(":"), ctx);
+        assert_eq!(session.mode(), Mode::Command);
+        session.apply_action(Action::EnterCrop, ctx);
+        assert_eq!(session.mode(), Mode::Normal);
+        assert!(
+            session
+                .status_message()
+                .is_some_and(|m| m.contains("RAW-only"))
+        );
+
+        // exit_crop_mode preserves Command buffer
+        session.handle_key_event(key(":"), ctx);
+        session.handle_key_event(key("o"), ctx);
+        assert_eq!(session.mode(), Mode::Command);
+        assert_eq!(session.command_buffer(), "o");
+        session.exit_crop_mode();
+        assert_eq!(session.mode(), Mode::Command);
+        assert_eq!(session.command_buffer(), "o");
+
+        // exit_crop_mode preserves Normal pending leader chord
+        session.handle_key_event(key("Escape"), ctx);
+        assert_eq!(session.mode(), Mode::Normal);
+        session.handle_key_event(key(" "), ctx);
+        assert_eq!(session.pending_sequence(), "<leader>");
+        session.exit_crop_mode();
+        assert_eq!(session.pending_sequence(), "<leader>");
+
+        // Empty shoot rejects EnterCrop cleanly
+        let mut empty_session = UiSession::new(Config::default(), None, Vec::new(), false);
+        empty_session.apply_action(Action::EnterCrop, ctx);
+        assert_eq!(empty_session.mode(), Mode::Normal);
+        assert_eq!(
+            empty_session.status_message(),
+            Some("No photo selected to crop")
+        );
+    }
+
+    #[test]
+    fn sidebar_focus_blocks_c_key_while_command_crop_clears_sidebar_focus() {
+        let ctx = t0();
+        let shoot = make_shoot(vec![make_photo(
+            "IMG_1",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        let mut session = UiSession::with_shoot(Config::default(), shoot);
+        session.set_sidebar_open(true);
+        session.set_sidebar_focused(true);
+
+        // Pressing 'c' while sidebar is focused is blocked and keeps sidebar focus.
+        session.handle_key_event(key("c"), ctx);
+        assert_eq!(session.mode(), Mode::Normal);
+        assert!(session.sidebar_focused());
+
+        // Edit actions are also suppressed while sidebar owns focus.
+        let edit_fx = session.apply_action(Action::RotateCw, ctx);
+        assert!(edit_fx.is_empty());
+
+        // ':crop' from Command mode clears sidebar focus and enters Crop.
+        for ch in [":", "c", "r", "o", "p", "Enter"] {
+            session.handle_key_event(key(ch), ctx);
+        }
+        assert_eq!(session.mode(), Mode::Crop);
+        assert!(!session.sidebar_focused());
+    }
+
+    #[test]
+    fn filter_switching_cycling_clamping_and_crop_auto_exit() {
+        let ctx = t0();
+        let shoot = make_shoot(vec![
+            make_photo("A_JPEG", true, Mark::Keep, EditParams::default()),
+            make_photo("B_RAW", false, Mark::Unmarked, EditParams::default()),
+            make_photo("C_JPEG", true, Mark::Reject, EditParams::default()),
+        ]);
+        let mut session = UiSession::with_shoot(Config::default(), shoot);
+
+        // Enter Crop on A_JPEG, then switch to Unhandled (only B_RAW matches) -> exits Crop.
+        session.handle_key_event(key("c"), ctx);
+        assert_eq!(session.mode(), Mode::Crop);
+        let fx = session.apply_action(Action::SetFilter(Filter::Unhandled), ctx);
+        assert_eq!(session.filter(), Filter::Unhandled);
+        assert_eq!(session.active_photo().unwrap().stem, "B_RAW");
+        assert_eq!(session.mode(), Mode::Normal);
+        assert_eq!(fx.viewport, Some(ViewportEffect::Reset));
+        assert!(fx.cache.active_exif);
+        assert!(fx.cache.decode_window);
+
+        // Cycle through all remaining filters in canonical order.
+        session.apply_action(Action::CycleFilter, ctx);
+        assert_eq!(session.filter(), Filter::Kept);
+        assert_eq!(session.active_photo().unwrap().stem, "A_JPEG");
+
+        session.apply_action(Action::CycleFilter, ctx);
+        assert_eq!(session.filter(), Filter::Rejected);
+        assert_eq!(session.active_photo().unwrap().stem, "C_JPEG");
+
+        // Trash has no matching photos -> active_idx becomes None and Crop exits if active.
+        session.handle_key_event(key("c"), ctx);
+        assert_eq!(session.mode(), Mode::Crop);
+        session.apply_action(Action::CycleFilter, ctx);
+        assert_eq!(session.filter(), Filter::Trash);
+        assert!(session.active_photo().is_none());
+        assert_eq!(session.mode(), Mode::Normal);
+
+        // Wrapping back to All selects the first photo again.
+        session.apply_action(Action::CycleFilter, ctx);
+        assert_eq!(session.filter(), Filter::All);
+        assert_eq!(session.active_photo().unwrap().stem, "A_JPEG");
+    }
+
+    #[test]
+    fn escape_cascades_in_strict_priority_order() {
+        let now = Instant::now();
+        let zoomed_ctx = SessionCtx {
+            now,
+            active_dims: (3, 2),
+            zoom_toggle: true,
+            is_zoomed: true,
+        };
+        let unzoomed_ctx = SessionCtx::at(now);
+        let shoot = make_shoot(vec![make_photo(
+            "IMG_1",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        let mut session = UiSession::with_shoot(Config::default(), shoot);
+
+        // Layer everything: Crop + Sidebar open/focused + Zoom + Command + Help.
+        session.handle_key_event(key("c"), unzoomed_ctx);
+        session.set_sidebar_open(true);
+        session.set_sidebar_focused(true);
+        session.handle_key_event(key(":"), zoomed_ctx);
+        session.apply_widget(WidgetEvent::ToggleHelp, now);
+
+        // 1. Help closes first.
+        session.apply_action(Action::ExitToNormal, zoomed_ctx);
+        assert!(!session.help_open());
+        assert_eq!(session.mode(), Mode::Command);
+
+        // 2. Command exits to Normal without dropping sidebar focus.
+        session.apply_action(Action::ExitToNormal, zoomed_ctx);
+        assert_eq!(session.mode(), Mode::Normal);
+        assert!(session.sidebar_focused());
+
+        // 3. Sidebar unfocuses next.
+        session.apply_action(Action::ExitToNormal, zoomed_ctx);
+        assert!(!session.sidebar_focused());
+
+        // 4. Zoom resets next.
+        let fx_zoom = session.apply_action(Action::ExitToNormal, zoomed_ctx);
+        assert_eq!(fx_zoom.viewport, Some(ViewportEffect::Reset));
+
+        // 5. Crop exits to Normal when unzoomed.
+        session.handle_key_event(key("c"), unzoomed_ctx);
+        assert_eq!(session.mode(), Mode::Crop);
+        session.apply_action(Action::ExitToNormal, unzoomed_ctx);
+        assert_eq!(session.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn zoomed_viewport_routes_directional_keys_to_pan_and_ignores_paging() {
+        let now = Instant::now();
+        let zoomed_ctx = SessionCtx {
+            now,
+            active_dims: (3, 2),
+            zoom_toggle: true,
+            is_zoomed: true,
+        };
+        let shoot = make_shoot(vec![
+            make_photo("A", true, Mark::Unmarked, EditParams::default()),
+            make_photo("B", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut session = UiSession::with_shoot(Config::default(), shoot);
+
+        // ToggleZoom emits ViewportEffect::ToggleZoom.
+        let toggle_fx = session.apply_action(Action::ToggleZoom, SessionCtx::at(now));
+        assert_eq!(toggle_fx.viewport, Some(ViewportEffect::ToggleZoom));
+
+        // h/j/k/l and counts emit PanBy without switching photos.
+        let right = session.handle_key_event(key("l"), zoomed_ctx);
+        assert_eq!(right.viewport, Some(ViewportEffect::PanBy([-0.08, 0.0])));
+        assert_eq!(session.active_photo().unwrap().stem, "A");
+
+        let left = session.handle_key_event(key("h"), zoomed_ctx);
+        assert_eq!(left.viewport, Some(ViewportEffect::PanBy([0.08, 0.0])));
+
+        let down = session.handle_key_event(key("j"), zoomed_ctx);
+        assert_eq!(down.viewport, Some(ViewportEffect::PanBy([0.0, -0.08])));
+
+        let up = session.handle_key_event(key("k"), zoomed_ctx);
+        assert_eq!(up.viewport, Some(ViewportEffect::PanBy([0.0, 0.08])));
+
+        // Count prefix scales pan step.
+        assert!(session.handle_key_event(key("3"), zoomed_ctx).is_empty());
+        let scaled = session.handle_key_event(key("Left"), zoomed_ctx);
+        assert_eq!(scaled.viewport, Some(ViewportEffect::PanBy([0.24, 0.0])));
+        assert_eq!(session.active_photo().unwrap().stem, "A");
+
+        // PageDown / PageUp are no-ops while zoomed.
+        assert!(session.handle_key_event(ctrl("d"), zoomed_ctx).is_empty());
+        assert!(session.handle_key_event(ctrl("u"), zoomed_ctx).is_empty());
+    }
+
+    #[test]
+    fn backslash_peek_eligibility_and_state() {
+        let ctx = t0();
+        let edited = EditParams {
+            exposure_ev: 0.5,
+            ..Default::default()
+        };
+        let shoot = make_shoot(vec![
+            make_photo("EDITED", true, Mark::Unmarked, edited),
+            make_photo("PLAIN", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut session = UiSession::with_shoot(Config::default(), shoot);
+
+        assert!(session.can_peek_backslash(false));
+        assert!(session.is_peeking_original(false, true));
+        assert!(!session.is_peeking_original(false, false));
+
+        // Text edit focus disables peek.
+        assert!(!session.can_peek_backslash(true));
+        assert!(!session.is_peeking_original(true, true));
+
+        // Grid view disables is_peeking_original even when can_peek_backslash is true.
+        session.set_grid_view(true);
+        assert!(session.can_peek_backslash(false));
+        assert!(!session.is_peeking_original(false, true));
+        session.set_grid_view(false);
+
+        // Help modal disables peek.
+        session.apply_widget(WidgetEvent::ToggleHelp, ctx.now);
+        assert!(!session.can_peek_backslash(false));
+        session.apply_widget(WidgetEvent::CloseHelp, ctx.now);
+
+        // Command mode disables peek.
+        session.handle_key_event(key(":"), ctx);
+        assert!(!session.can_peek_backslash(false));
+        session.handle_key_event(key("Escape"), ctx);
+
+        // Identity edit reports false for is_peeking_original.
+        session.apply_action(Action::MoveNext(1), ctx);
+        assert_eq!(session.active_photo().unwrap().stem, "PLAIN");
+        assert!(!session.is_peeking_original(false, true));
+
+        // Backslash as leader or localleader disables peek.
+        let mut leader_cfg = Config::default();
+        leader_cfg.ux.leader = "\\".to_string();
+        let leader_session = UiSession::new(leader_cfg, None, Vec::new(), false);
+        assert!(!leader_session.can_peek_backslash(false));
+
+        let mut local_cfg = Config::default();
+        local_cfg.ux.localleader = "\\".to_string();
+        let local_session = UiSession::new(local_cfg, None, Vec::new(), false);
+        assert!(!local_session.can_peek_backslash(false));
+    }
+
+    #[test]
+    fn input_consumption_retain_key_matches_modal_and_sidebar_precedence() {
+        let ctx = t0();
+        let shoot = make_shoot(vec![make_photo(
+            "IMG_1",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        let mut session = UiSession::with_shoot(Config::default(), shoot);
+
+        let tab = KeyRetentionQuery {
+            is_tab: true,
+            ascii_char: None,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            command: false,
+        };
+        let ctrl_d = KeyRetentionQuery {
+            is_tab: false,
+            ascii_char: Some('d'),
+            ctrl: true,
+            alt: false,
+            shift: false,
+            command: false,
+        };
+        let ctrl_x = KeyRetentionQuery {
+            is_tab: false,
+            ascii_char: Some('x'),
+            ctrl: true,
+            alt: false,
+            shift: false,
+            command: false,
+        };
+
+        // Inactive when not in Command and no keys pressed.
+        let idle = session.input_consumption(false, false);
+        assert!(!idle.should_filter());
+        assert!(idle.retain_key(tab));
+        assert!(idle.retain_key(ctrl_d));
+
+        // Normal mode with sidebar closed retains Tab, consumes bound Ctrl+d, retains unbound Ctrl+x.
+        let closed = session.input_consumption(false, true);
+        assert!(closed.should_filter());
+        assert!(closed.retain_key(tab));
+        assert!(!closed.retain_key(ctrl_d));
+        assert!(closed.retain_key(ctrl_x));
+
+        // Normal mode with sidebar open consumes Tab.
+        session.set_sidebar_open(true);
+        let open = session.input_consumption(false, true);
+        assert!(!open.retain_key(tab));
+        assert!(!open.retain_key(ctrl_d));
+
+        // Help open retains Tab and bound Ctrl+d.
+        session.apply_widget(WidgetEvent::ToggleHelp, ctx.now);
+        let help = session.input_consumption(false, true);
+        assert!(help.retain_key(tab));
+        assert!(help.retain_key(ctrl_d));
+        session.apply_widget(WidgetEvent::CloseHelp, ctx.now);
+
+        // Command mode consumes Tab and Ctrl keys when entered/active.
+        session.handle_key_event(key(":"), ctx);
+        let cmd = session.input_consumption(true, true);
+        assert!(!cmd.retain_key(tab));
+        assert!(!cmd.retain_key(ctrl_d));
+        assert!(!cmd.retain_key(ctrl_x));
+    }
+
+    #[test]
+    fn session_effects_merge_coalesces_viewport_cache_commands_and_repaint_deadline() {
+        let mut a = SessionEffects {
+            viewport: Some(ViewportEffect::PanBy([0.1, -0.2])),
+            cache: CacheSync {
+                active_exif: true,
+                ..Default::default()
+            },
+            commands: vec![SessionCommand::FlushManifest],
+            repaint: false,
+            repaint_after: Some(Duration::from_millis(250)),
+        };
+        let b = SessionEffects {
+            viewport: Some(ViewportEffect::PanBy([0.05, 0.3])),
+            cache: CacheSync {
+                decode_window: true,
+                pending_count: true,
+                ..Default::default()
+            },
+            commands: vec![SessionCommand::StartExecute],
+            repaint: true,
+            repaint_after: Some(Duration::from_millis(50)),
+        };
+        a.merge(b);
+        match a.viewport {
+            Some(ViewportEffect::PanBy([x, y])) => {
+                assert!((x - 0.15).abs() < 1e-6, "got x={x}");
+                assert!((y - 0.1).abs() < 1e-6, "got y={y}");
+            }
+            other => panic!("expected PanBy, got {other:?}"),
+        }
+        assert!(a.cache.active_exif && a.cache.decode_window && a.cache.pending_count);
+        assert!(!a.cache.clear_all_caches);
+        assert_eq!(
+            a.commands,
+            vec![SessionCommand::FlushManifest, SessionCommand::StartExecute]
+        );
+        assert!(a.repaint);
+        assert_eq!(a.repaint_after, Some(Duration::from_millis(50)));
+
+        // Reset supersedes PanBy in either order.
+        let mut pan_then_reset = SessionEffects {
+            viewport: Some(ViewportEffect::PanBy([0.2, 0.2])),
+            ..Default::default()
+        };
+        pan_then_reset.merge(SessionEffects {
+            viewport: Some(ViewportEffect::Reset),
+            ..Default::default()
+        });
+        assert_eq!(pan_then_reset.viewport, Some(ViewportEffect::Reset));
+
+        let mut reset_then_pan = SessionEffects {
+            viewport: Some(ViewportEffect::Reset),
+            ..Default::default()
+        };
+        reset_then_pan.merge(SessionEffects {
+            viewport: Some(ViewportEffect::PanBy([0.2, 0.2])),
+            ..Default::default()
+        });
+        assert_eq!(reset_then_pan.viewport, Some(ViewportEffect::Reset));
+    }
+
+    #[test]
+    fn marking_handles_filter_ejection_fallback_auto_advance_and_counts() {
+        use crate::shoot::ShootCounts;
+        use crate::shoot::library::{DriveStatus, LibraryDriveState, ShootSummary};
+
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let shoot = make_shoot(vec![
+            make_photo("P0", true, Mark::Unmarked, EditParams::default()),
+            make_photo("P1", true, Mark::Unmarked, EditParams::default()),
+            make_photo("P2", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let drive = LibraryDriveState {
+            name: "Lib".to_string(),
+            root_path: PathBuf::from("/"),
+            status: DriveStatus::Online,
+            shoots: vec![ShootSummary {
+                abs_path: PathBuf::from("/shoot"),
+                rel_path: "shoot".to_string(),
+                counts: ShootCounts::default(),
+            }],
+        };
+
+        // 1. In Unhandled filter, marking P1 Keep ejects it and selects next matching (P2).
+        let mut s = UiSession::new(Config::default(), None, vec![drive], false);
+        s.set_shoot_and_active(Some(shoot), Some(1));
+        s.apply_action(Action::SetFilter(Filter::Unhandled), ctx);
+        let fx = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert_eq!(s.active_photo().unwrap().stem, "P2");
+        assert_eq!(fx.viewport, Some(ViewportEffect::Reset));
+        assert!(fx.cache.active_exif && fx.cache.decode_window);
+        assert_eq!(s.last_edit_at(), Some(now));
+        assert!(s.shoot().unwrap().manifest_dirty);
+        assert!(s.shoot().unwrap().photos[1].mark_dirty);
+        assert_eq!(s.drives()[0].shoots[0].counts.kept, 1);
+        assert_eq!(s.drives()[0].shoots[0].counts.unhandled, 2);
+        assert_eq!(
+            s.execute_pending_count(),
+            s.shoot().unwrap().pending_change_count(&s.config().presets)
+        );
+
+        // 2. Marking last matching photo (P2) ejects it and falls back to previous (P0).
+        s.apply_action(Action::SetMark(Mark::Reject), ctx);
+        assert_eq!(s.active_photo().unwrap().stem, "P0");
+
+        // 3. Marking the final remaining matching photo leaves active_photo as None.
+        s.apply_action(Action::SetMark(Mark::Trash), ctx);
+        assert!(s.active_photo().is_none());
+
+        // 4. auto_advance_on_mark advances in single view, not in grid view.
+        let mut adv_cfg = Config::default();
+        adv_cfg.ux.auto_advance_on_mark = true;
+        let adv_shoot = make_shoot(vec![
+            make_photo("A", true, Mark::Unmarked, EditParams::default()),
+            make_photo("B", true, Mark::Unmarked, EditParams::default()),
+            make_photo("C", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut adv = UiSession::with_shoot(adv_cfg, adv_shoot);
+        adv.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert_eq!(adv.active_photo().unwrap().stem, "B");
+        adv.apply_action(Action::ToggleGrid, ctx);
+        adv.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert_eq!(adv.active_photo().unwrap().stem, "B");
+
+        // 5. auto_advance_on_mark = false stays on same photo in single view.
+        let mut no_adv_cfg = Config::default();
+        no_adv_cfg.ux.auto_advance_on_mark = false;
+        let no_adv_shoot = make_shoot(vec![
+            make_photo("A", true, Mark::Unmarked, EditParams::default()),
+            make_photo("B", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut no_adv = UiSession::with_shoot(no_adv_cfg, no_adv_shoot);
+        no_adv.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert_eq!(no_adv.active_photo().unwrap().stem, "A");
+    }
+
+    #[test]
+    fn geometry_and_tone_edits_use_supplied_active_dims_and_clamp_bounds() {
+        use crate::model::{AspectPreset, NormalizedTransform};
+
+        let now = Instant::now();
+        let dims = (3000, 2000);
+        let ctx = SessionCtx {
+            now,
+            active_dims: dims,
+            zoom_toggle: false,
+            is_zoomed: false,
+        };
+        let shoot = make_shoot(vec![make_photo(
+            "LANDSCAPE",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        let mut s = UiSession::with_shoot(Config::default(), shoot);
+
+        s.apply_action(Action::SetAspect(AspectPreset::Ratio16x9), ctx);
+        s.apply_action(Action::AdjustStraighten(8.0), ctx);
+        s.apply_action(Action::RotateCw, ctx);
+        let edit = s.active_photo().unwrap().edit;
+        assert_eq!(edit.rotate_90, 1);
+        let tf = NormalizedTransform::from_edit(dims.0, dims.1, &edit);
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let [su, sv] = tf.output_uv_to_source_uv(u, v);
+            assert!((-1e-4..=1.0 + 1e-4).contains(&su));
+            assert!((-1e-4..=1.0 + 1e-4).contains(&sv));
+        }
+
+        s.apply_action(Action::CycleAspect, ctx);
+        assert_eq!(s.active_photo().unwrap().edit.aspect, AspectPreset::Free);
+        s.apply_action(Action::SetAspect(AspectPreset::Ratio4x5), ctx);
+        s.apply_action(Action::FlipAspect, ctx);
+        assert!(s.active_photo().unwrap().edit.aspect_portrait);
+        s.apply_action(Action::RotateCcw, ctx);
+        assert_eq!(s.active_photo().unwrap().edit.rotate_90, 0);
+
+        // Tone clamping and resets.
+        s.apply_action(Action::AdjustExposure(10.0), ctx);
+        assert!((s.active_photo().unwrap().edit.exposure_ev - 6.0).abs() < 1e-4);
+        s.apply_action(Action::AdjustExposure(-20.0), ctx);
+        assert!((s.active_photo().unwrap().edit.exposure_ev + 6.0).abs() < 1e-4);
+        s.apply_action(Action::SetBlackPoint(12), ctx);
+        s.apply_action(Action::AdjustBlackPoint(4), ctx);
+        assert_eq!(s.active_photo().unwrap().edit.black_level_u8(), 16);
+        s.apply_action(Action::SetWhitePoint(240), ctx);
+        s.apply_action(Action::AdjustWhitePoint(-4), ctx);
+        assert_eq!(s.active_photo().unwrap().edit.white_level_u8(), 236);
+        s.apply_action(Action::ResetLevels, ctx);
+        assert_eq!(s.active_photo().unwrap().edit.black_level_u8(), 0);
+        assert_eq!(s.active_photo().unwrap().edit.white_level_u8(), 255);
+        s.apply_action(Action::ResetCrop, ctx);
+        assert_eq!(s.active_photo().unwrap().edit.aspect, AspectPreset::Free);
+        assert!(s.active_photo().unwrap().edit.is_full_crop());
+        s.apply_action(Action::ResetEdits, ctx);
+        assert!(s.active_photo().unwrap().edit.is_identity());
+    }
+
+    #[test]
+    fn raw_only_and_in_flight_guards_reject_edits_auto_levels_and_quit() {
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let shoot = make_shoot(vec![
+            make_photo("JPEG", true, Mark::Unmarked, EditParams::default()),
+            make_photo("RAW_ONLY", false, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut s = UiSession::with_shoot(Config::default(), shoot);
+
+        // Execute-in-flight rejects mark, edit, SetEdit, AutoLevels, and Quit.
+        s.set_execute_in_flight(true);
+        s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert_eq!(s.active_photo().unwrap().mark, Mark::Unmarked);
+        s.apply_action(Action::AdjustExposure(0.5), ctx);
+        s.apply_widget(
+            WidgetEvent::SetEdit(EditParams {
+                exposure_ev: 0.5,
+                ..Default::default()
+            }),
+            now,
+        );
+        let auto_fx = s.apply_action(Action::AutoLevels, ctx);
+        assert!(auto_fx.commands.is_empty());
+        let quit_fx = s.apply_action(Action::Quit, ctx);
+        assert!(quit_fx.commands.is_empty());
+        assert!(s.status_message().is_some_and(|m| m.contains("Execute")));
+        assert!(s.active_photo().unwrap().edit.is_identity());
+
+        // Normal Quit emits FlushManifest before CloseWindow.
+        s.set_execute_in_flight(false);
+        let ok_quit = s.apply_action(Action::Quit, ctx);
+        assert_eq!(
+            ok_quit.commands,
+            vec![SessionCommand::FlushManifest, SessionCommand::CloseWindow]
+        );
+
+        // RAW-only photo rejects edits and AutoLevels without emitting ComputeAutoLevels.
+        s.apply_action(Action::MoveNext(1), ctx);
+        assert_eq!(s.active_photo().unwrap().stem, "RAW_ONLY");
+        s.apply_action(Action::RotateCw, ctx);
+        assert!(s.active_photo().unwrap().edit.is_identity());
+        let raw_auto = s.apply_action(Action::AutoLevels, ctx);
+        assert!(raw_auto.commands.is_empty());
+        assert!(s.status_message().is_some_and(|m| m.contains("RAW-only")));
+        s.apply_auto_levels(Some((10, 240)), now);
+        assert!(s.active_photo().unwrap().edit.is_identity());
+
+        // RAW-only edit guard preserves Command buffer and Normal pending chords.
+        s.handle_key_event(key(":"), ctx);
+        s.handle_key_event(key("q"), ctx);
+        s.apply_action(Action::AutoLevels, ctx);
+        assert_eq!(s.mode(), Mode::Command);
+        assert_eq!(s.command_buffer(), "q");
+        s.handle_key_event(key("Escape"), ctx);
+        s.handle_key_event(key(" "), ctx);
+        s.apply_action(Action::RotateCw, ctx);
+        assert_eq!(s.pending_sequence(), "<leader>");
+    }
+
+    #[test]
+    fn auto_levels_preflight_and_result_application() {
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let shoot = make_shoot(vec![make_photo(
+            "IMG",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        let mut s = UiSession::with_shoot(Config::default(), shoot);
+
+        // Preflight emits ComputeAutoLevels.
+        let fx = s.apply_action(Action::AutoLevels, ctx);
+        assert_eq!(fx.commands, vec![SessionCommand::ComputeAutoLevels]);
+
+        // None result informs user to wait for decode without modifying edit.
+        s.apply_auto_levels(None, now);
+        assert!(
+            s.status_message()
+                .is_some_and(|m| m.contains("Wait for photo to decode"))
+        );
+        assert!(s.active_photo().unwrap().edit.is_identity());
+
+        // Some((b, w)) updates black and white points and marks last_edit_at.
+        s.apply_auto_levels(Some((20, 230)), now);
+        assert_eq!(s.active_photo().unwrap().edit.black_level_u8(), 20);
+        assert_eq!(s.active_photo().unwrap().edit.white_level_u8(), 230);
+        assert_eq!(s.last_edit_at(), Some(now));
+    }
+
+    #[test]
+    fn apply_widget_routes_panels_overlays_and_layout_metrics() {
+        let now = Instant::now();
+        let shoot = make_shoot(vec![
+            make_photo("IMG_0", true, Mark::Unmarked, EditParams::default()),
+            make_photo("IMG_1", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut s = UiSession::new(
+            Config::default(),
+            Some("bad config".into()),
+            Vec::new(),
+            true,
+        );
+        s.set_shoot_and_active(Some(shoot), Some(0));
+
+        assert_eq!(s.config_error(), Some("bad config"));
+        s.apply_widget(WidgetEvent::DismissConfigError, now);
+        assert!(s.config_error().is_none());
+
+        s.finish_execute_err("boom".into());
+        assert!(s.has_execute_toast());
+        s.apply_widget(WidgetEvent::DismissExecuteToast, now);
+        assert!(!s.has_execute_toast());
+
+        s.apply_widget(WidgetEvent::SetSidebarVisibleRows(12), now);
+        s.apply_widget(WidgetEvent::SetGridCols(5), now);
+
+        let open_fx = s.apply_widget(WidgetEvent::SidebarOpenShoot(PathBuf::from("/other")), now);
+        assert_eq!(
+            open_fx.commands,
+            vec![SessionCommand::OpenTarget {
+                path: PathBuf::from("/other"),
+                hide_sidebar: false,
+            }]
+        );
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/other")));
+
+        let refresh_fx = s.apply_widget(WidgetEvent::SidebarRefreshLibrary, now);
+        assert_eq!(refresh_fx.commands, vec![SessionCommand::ReloadCurrent]);
+
+        s.apply_widget(WidgetEvent::EnterCropFromStatusBar, now);
+        assert_eq!(s.mode(), Mode::Crop);
+        assert!(!s.sidebar_focused());
+        s.apply_widget(WidgetEvent::SetStraightenDragging(true), now);
+        assert!(s.straighten_dragging());
+        s.apply_widget(WidgetEvent::CloseCropToolbar, now);
+        assert_eq!(s.mode(), Mode::Normal);
+        assert!(!s.straighten_dragging());
+
+        s.apply_widget(WidgetEvent::ToggleHistogram, now);
+        assert!(s.histogram_open());
+        s.apply_widget(WidgetEvent::ToggleHistogramMode, now);
+        assert_eq!(s.histogram_mode(), HistogramMode::LumaOnly);
+        let auto_fx = s.apply_widget(WidgetEvent::RequestAutoLevels, now);
+        assert_eq!(auto_fx.commands, vec![SessionCommand::ComputeAutoLevels]);
+        s.apply_widget(WidgetEvent::CloseHistogram, now);
+        assert!(!s.histogram_open());
+
+        s.apply_widget(WidgetEvent::ToggleGrid, now);
+        assert!(s.grid_view());
+        let click_fx = s.apply_widget(WidgetEvent::GridClickPhoto(1), now);
+        assert_eq!(s.active_photo().unwrap().stem, "IMG_1");
+        assert!(click_fx.cache.active_exif && click_fx.cache.decode_window);
+        let single_fx = s.apply_widget(WidgetEvent::GridOpenSingle, now);
+        assert!(!s.grid_view());
+        assert_eq!(single_fx.viewport, Some(ViewportEffect::Reset));
+
+        s.apply_widget(WidgetEvent::SidebarCollapse, now);
+        assert!(!s.sidebar_open());
+        assert!(!s.sidebar_focused());
+
+        let edited = EditParams {
+            exposure_ev: 0.75,
+            ..Default::default()
+        };
+        s.apply_widget(WidgetEvent::SetEdit(edited), now);
+        assert_eq!(s.active_photo().unwrap().edit.exposure_ev, 0.75);
+    }
+}

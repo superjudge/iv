@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::config::UxConfig;
-use crate::model::{AspectPreset, Mark};
+use crate::model::Mark;
 
 pub use crate::ui::command::{
     Action, COMMANDS, CommandSpec, Filter, command_requires_arg, complete_command, parse_command,
@@ -37,14 +37,12 @@ pub struct CheatsheetEntry {
 /// Pure Vi/Vim/Neovim modal keymap and `:` command-line router.
 #[derive(Debug, Clone)]
 pub struct KeyRouter {
-    mode: Mode,
     command_buffer: String,
     pending_sequence: String,
     count: Option<usize>,
     chord: Vec<String>,
     leader: String,
     localleader: String,
-    current_aspect: AspectPreset,
     normal_bindings: BTreeMap<Vec<String>, Action>,
     crop_bindings: BTreeMap<Vec<String>, Action>,
     warnings: Vec<String>,
@@ -80,25 +78,18 @@ impl KeyRouter {
         );
 
         Self {
-            mode: Mode::Normal,
             command_buffer: String::new(),
             pending_sequence: String::new(),
             count: None,
             chord: Vec::new(),
             leader,
             localleader,
-            current_aspect: AspectPreset::Free,
             normal_bindings,
             crop_bindings,
             warnings,
             completion_candidates: Vec::new(),
             completion_index: 0,
         }
-    }
-
-    /// Returns the active interaction mode.
-    pub fn mode(&self) -> Mode {
-        self.mode
     }
 
     /// Returns the current `:` command-line input buffer.
@@ -116,10 +107,10 @@ impl KeyRouter {
         &self.warnings
     }
 
-    /// Returns `true` if the active mode has a `C-<ch>` binding or prefix for `ch`.
-    pub fn wants_ctrl_key(&self, ch: char) -> bool {
+    /// Returns `true` if `mode` has a `C-<ch>` binding or prefix for `ch`.
+    pub fn wants_ctrl_key(&self, mode: Mode, ch: char) -> bool {
         let token = format!("C-{}", ch.to_ascii_lowercase());
-        let table = match self.mode {
+        let table = match mode {
             Mode::Normal => &self.normal_bindings,
             Mode::Crop => &self.crop_bindings,
             Mode::Command => return false,
@@ -134,24 +125,8 @@ impl KeyRouter {
         }
     }
 
-    /// Synchronizes the tracked aspect preset (e.g. when switching photos).
-    pub fn set_aspect(&mut self, aspect: AspectPreset) {
-        self.current_aspect = aspect;
-    }
-
-    /// Enters Crop mode directly and clears any pending chord, count, or command state.
-    pub fn enter_crop(&mut self) {
-        self.mode = Mode::Crop;
-        self.clear_pending_input();
-    }
-
-    /// Exits directly to Normal mode and clears any pending chord, count, or command state.
-    pub fn exit_to_normal(&mut self) {
-        self.mode = Mode::Normal;
-        self.clear_pending_input();
-    }
-
-    fn clear_pending_input(&mut self) {
+    /// Clears any pending chord, count, command buffer, and completion state.
+    pub fn clear_pending_input(&mut self) {
         self.command_buffer.clear();
         self.pending_sequence.clear();
         self.count = None;
@@ -160,21 +135,18 @@ impl KeyRouter {
         self.completion_index = 0;
     }
 
-    /// Reloads leader keys and keymap overrides from `ux` while preserving active mode and aspect.
+    /// Reloads leader keys and keymap overrides from `ux`.
     pub fn reload_ux(&mut self, ux: &UxConfig) {
-        let mut updated = Self::new(ux);
-        updated.mode = self.mode;
-        updated.current_aspect = self.current_aspect;
-        *self = updated;
+        *self = Self::new(ux);
     }
 
-    /// Processes one key event and returns zero or more semantic actions.
-    pub fn handle_key(&mut self, ev: KeyEvent) -> Vec<Action> {
+    /// Processes one key event in `mode` and returns zero or more semantic actions.
+    pub fn handle_key(&mut self, mode: Mode, ev: KeyEvent) -> Vec<Action> {
         let Some(k) = normalize_event_key(&ev) else {
             return Vec::new();
         };
 
-        match self.mode {
+        match mode {
             Mode::Normal => self.handle_table_key(&k, false),
             Mode::Crop => self.handle_table_key(&k, true),
             Mode::Command => self.handle_command(&k),
@@ -331,12 +303,10 @@ impl KeyRouter {
         match k {
             "Escape" => {
                 self.command_buffer.clear();
-                self.mode = Mode::Normal;
                 vec![Action::ExitToNormal]
             }
             "Enter" => {
                 let raw = std::mem::take(&mut self.command_buffer);
-                self.mode = Mode::Normal;
                 if raw.trim().is_empty() {
                     return vec![Action::ExitToNormal];
                 }
@@ -395,36 +365,11 @@ impl KeyRouter {
             Action::MovePrev(base) => Action::MovePrev(base.saturating_mul(count.max(1))),
             Action::MoveUp(base) => Action::MoveUp(base.saturating_mul(count.max(1))),
             Action::MoveDown(base) => Action::MoveDown(base.saturating_mul(count.max(1))),
-            Action::EnterCrop => {
-                self.mode = Mode::Crop;
-                Action::EnterCrop
-            }
-            Action::ResetCrop => {
-                self.current_aspect = AspectPreset::Free;
-                Action::ResetCrop
-            }
             Action::EnterCommand => {
                 self.command_buffer.clear();
                 self.completion_candidates.clear();
                 self.completion_index = 0;
-                self.mode = Mode::Command;
                 Action::EnterCommand
-            }
-            Action::ExitToNormal => {
-                self.mode = Mode::Normal;
-                Action::ExitToNormal
-            }
-            Action::CycleAspect => {
-                self.current_aspect = self.current_aspect.next();
-                Action::SetAspect(self.current_aspect)
-            }
-            Action::SetAspect(preset) => {
-                self.current_aspect = preset;
-                Action::SetAspect(preset)
-            }
-            Action::ResetEdits => {
-                self.current_aspect = AspectPreset::Free;
-                Action::ResetEdits
             }
             other => other,
         }
@@ -797,6 +742,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::model::AspectPreset;
 
     fn key(k: &str) -> KeyEvent {
         KeyEvent {
@@ -828,27 +774,63 @@ mod tests {
     #[test]
     fn vi_navigation_counts_and_gg_g() {
         let mut r = KeyRouter::new(&UxConfig::default());
-        assert_eq!(r.handle_key(key("l")), vec![Action::MoveNext(1)]);
-        assert_eq!(r.handle_key(key("h")), vec![Action::MovePrev(1)]);
-        assert_eq!(r.handle_key(key("j")), vec![Action::MoveDown(1)]);
-        assert_eq!(r.handle_key(key("k")), vec![Action::MoveUp(1)]);
-        assert_eq!(r.handle_key(key("Right")), vec![Action::MoveNext(1)]);
-        assert_eq!(r.handle_key(key("Left")), vec![Action::MovePrev(1)]);
-        assert_eq!(r.handle_key(key("Up")), vec![Action::MoveUp(1)]);
-        assert_eq!(r.handle_key(key("Down")), vec![Action::MoveDown(1)]);
-        assert!(r.handle_key(key("5")).is_empty());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("l")),
+            vec![Action::MoveNext(1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("h")),
+            vec![Action::MovePrev(1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("j")),
+            vec![Action::MoveDown(1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("k")),
+            vec![Action::MoveUp(1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("Right")),
+            vec![Action::MoveNext(1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("Left")),
+            vec![Action::MovePrev(1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("Up")),
+            vec![Action::MoveUp(1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("Down")),
+            vec![Action::MoveDown(1)]
+        );
+        assert!(r.handle_key(Mode::Normal, key("5")).is_empty());
         assert_eq!(r.pending_sequence(), "5");
-        assert_eq!(r.handle_key(key("l")), vec![Action::MoveNext(5)]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("l")),
+            vec![Action::MoveNext(5)]
+        );
         assert_eq!(r.pending_sequence(), "");
-        assert!(r.handle_key(key("1")).is_empty());
-        assert!(r.handle_key(key("0")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key("1")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key("0")).is_empty());
         assert_eq!(r.pending_sequence(), "10");
-        assert_eq!(r.handle_key(key("Up")), vec![Action::MoveUp(10)]);
-        assert!(r.handle_key(key("g")).is_empty());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("Up")),
+            vec![Action::MoveUp(10)]
+        );
+        assert!(r.handle_key(Mode::Normal, key("g")).is_empty());
         assert_eq!(r.pending_sequence(), "g");
-        assert_eq!(r.handle_key(key("g")), vec![Action::JumpFirst]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("g")),
+            vec![Action::JumpFirst]
+        );
         assert_eq!(r.pending_sequence(), "");
-        assert_eq!(r.handle_key(shift("G")), vec![Action::JumpLast]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, shift("G")),
+            vec![Action::JumpLast]
+        );
     }
 
     #[test]
@@ -859,21 +841,28 @@ mod tests {
             ..Default::default()
         };
         let mut r = KeyRouter::new(&ux);
-        assert!(r.handle_key(key(" ")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key(" ")).is_empty());
         assert_eq!(r.pending_sequence(), "<leader>");
-        assert_eq!(r.handle_key(key("x")), vec![Action::Execute]);
+        assert_eq!(r.handle_key(Mode::Normal, key("x")), vec![Action::Execute]);
         assert_eq!(r.pending_sequence(), "");
 
-        assert!(r.handle_key(key(",")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key(",")).is_empty());
         assert_eq!(r.pending_sequence(), "<localleader>");
-        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
-        assert_eq!(r.mode(), Mode::Crop);
-        assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
-        assert_eq!(r.mode(), Mode::Normal);
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("c")),
+            vec![Action::EnterCrop]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Crop, key("Escape")),
+            vec![Action::ExitToNormal]
+        );
 
         // <localleader>h switches histogram mode directly
-        assert!(r.handle_key(key(",")).is_empty());
-        assert_eq!(r.handle_key(key("h")), vec![Action::ToggleHistogramMode]);
+        assert!(r.handle_key(Mode::Normal, key(",")).is_empty());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("h")),
+            vec![Action::ToggleHistogramMode]
+        );
 
         // Custom leader and all filter chords
         let custom = UxConfig {
@@ -889,22 +878,31 @@ mod tests {
             ("r", Filter::Rejected),
             ("t", Filter::Trash),
         ] {
-            assert!(r2.handle_key(key(";")).is_empty());
+            assert!(r2.handle_key(Mode::Normal, key(";")).is_empty());
             assert_eq!(r2.pending_sequence(), "<leader>");
-            assert!(r2.handle_key(key("f")).is_empty());
+            assert!(r2.handle_key(Mode::Normal, key("f")).is_empty());
             assert_eq!(r2.pending_sequence(), "<leader>f");
-            assert_eq!(r2.handle_key(key(ch)), vec![Action::SetFilter(expected)]);
+            assert_eq!(
+                r2.handle_key(Mode::Normal, key(ch)),
+                vec![Action::SetFilter(expected)]
+            );
             assert_eq!(r2.pending_sequence(), "");
         }
 
-        assert!(r2.handle_key(key(";")).is_empty());
-        assert_eq!(r2.handle_key(key("s")), vec![Action::ToggleSidebar]);
+        assert!(r2.handle_key(Mode::Normal, key(";")).is_empty());
+        assert_eq!(
+            r2.handle_key(Mode::Normal, key("s")),
+            vec![Action::ToggleSidebar]
+        );
 
-        assert!(r2.handle_key(key(";")).is_empty());
-        assert_eq!(r2.handle_key(key("r")), vec![Action::Reload]);
+        assert!(r2.handle_key(Mode::Normal, key(";")).is_empty());
+        assert_eq!(r2.handle_key(Mode::Normal, key("r")), vec![Action::Reload]);
 
-        assert!(r2.handle_key(key("\\")).is_empty());
-        assert_eq!(r2.handle_key(key("c")), vec![Action::EnterCrop]);
+        assert!(r2.handle_key(Mode::Normal, key("\\")).is_empty());
+        assert_eq!(
+            r2.handle_key(Mode::Normal, key("c")),
+            vec![Action::EnterCrop]
+        );
 
         // Same leader and localleader still supports <localleader>c
         let same = UxConfig {
@@ -913,43 +911,57 @@ mod tests {
             ..Default::default()
         };
         let mut r3 = KeyRouter::new(&same);
-        assert!(r3.handle_key(key(",")).is_empty());
-        assert_eq!(r3.handle_key(key("c")), vec![Action::EnterCrop]);
+        assert!(r3.handle_key(Mode::Normal, key(",")).is_empty());
+        assert_eq!(
+            r3.handle_key(Mode::Normal, key("c")),
+            vec![Action::EnterCrop]
+        );
     }
 
     #[test]
     fn command_line_mode_parses_execute_filter_open_quit_and_esc_cancels() {
         let mut r = KeyRouter::new(&UxConfig::default());
-        assert_eq!(r.handle_key(key(":")), vec![Action::EnterCommand]);
-        assert_eq!(r.mode(), Mode::Command);
+        assert_eq!(
+            r.handle_key(Mode::Normal, key(":")),
+            vec![Action::EnterCommand]
+        );
         for ch in ["e", "x", "e", "c", "u", "t", "e"] {
-            assert!(r.handle_key(key(ch)).is_empty());
+            assert!(r.handle_key(Mode::Command, key(ch)).is_empty());
         }
         assert_eq!(r.command_buffer(), "execute");
-        assert_eq!(r.handle_key(key("Enter")), vec![Action::Execute]);
-        assert_eq!(r.mode(), Mode::Normal);
+        assert_eq!(
+            r.handle_key(Mode::Command, key("Enter")),
+            vec![Action::Execute]
+        );
         assert_eq!(r.command_buffer(), "");
 
         // Esc cancels command mode without executing
-        assert_eq!(r.handle_key(key(":")), vec![Action::EnterCommand]);
-        r.handle_key(key("q"));
-        r.handle_key(key("x"));
-        r.handle_key(key("Backspace"));
+        assert_eq!(
+            r.handle_key(Mode::Normal, key(":")),
+            vec![Action::EnterCommand]
+        );
+        r.handle_key(Mode::Command, key("q"));
+        r.handle_key(Mode::Command, key("x"));
+        r.handle_key(Mode::Command, key("Backspace"));
         assert_eq!(r.command_buffer(), "q");
-        assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
-        assert_eq!(r.mode(), Mode::Normal);
+        assert_eq!(
+            r.handle_key(Mode::Command, key("Escape")),
+            vec![Action::ExitToNormal]
+        );
         assert_eq!(r.command_buffer(), "");
 
-        // Invalid command returns StatusMessage and returns to Normal
-        assert_eq!(r.handle_key(key(":")), vec![Action::EnterCommand]);
+        // Invalid command returns StatusMessage
+        assert_eq!(
+            r.handle_key(Mode::Normal, key(":")),
+            vec![Action::EnterCommand]
+        );
         for ch in ["b", "o", "g", "u", "s"] {
-            r.handle_key(key(ch));
+            r.handle_key(Mode::Command, key(ch));
         }
         assert_eq!(
-            r.handle_key(key("Enter")),
+            r.handle_key(Mode::Command, key("Enter")),
             vec![Action::StatusMessage("Unknown command: bogus".to_string())]
         );
-        assert_eq!(r.mode(), Mode::Normal);
 
         assert_eq!(KeyRouter::parse_command("w"), Ok(Action::Execute));
         assert_eq!(KeyRouter::parse_command("exec"), Ok(Action::Execute));
@@ -989,21 +1001,54 @@ mod tests {
     #[test]
     fn normal_mode_marks_toggles_and_esc_clearing() {
         let mut r = KeyRouter::new(&UxConfig::default());
-        assert_eq!(r.handle_key(key("a")), vec![Action::SetMark(Mark::Keep)]);
-        assert_eq!(r.handle_key(key("p")), vec![Action::SetMark(Mark::Keep)]);
-        assert_eq!(r.handle_key(key("x")), vec![Action::SetMark(Mark::Reject)]);
-        assert_eq!(r.handle_key(key("d")), vec![Action::SetMark(Mark::Trash)]);
         assert_eq!(
-            r.handle_key(key("u")),
+            r.handle_key(Mode::Normal, key("a")),
+            vec![Action::SetMark(Mark::Keep)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("p")),
+            vec![Action::SetMark(Mark::Keep)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("x")),
+            vec![Action::SetMark(Mark::Reject)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("d")),
+            vec![Action::SetMark(Mark::Trash)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("u")),
             vec![Action::SetMark(Mark::Unmarked)]
         );
-        assert_eq!(r.handle_key(key("z")), vec![Action::ToggleZoom]);
-        assert_eq!(r.handle_key(key("v")), vec![Action::ToggleGrid]);
-        assert_eq!(r.handle_key(shift("H")), vec![Action::ToggleHistogram]);
-        assert_eq!(r.handle_key(key("s")), vec![Action::ToggleSidebar]);
-        assert_eq!(r.handle_key(key("Tab")), vec![Action::ToggleSidebarFocus]);
-        assert_eq!(r.handle_key(key("Enter")), vec![Action::Confirm]);
-        assert_eq!(r.handle_key(key("?")), vec![Action::ToggleHelp]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("z")),
+            vec![Action::ToggleZoom]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("v")),
+            vec![Action::ToggleGrid]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, shift("H")),
+            vec![Action::ToggleHistogram]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("s")),
+            vec![Action::ToggleSidebar]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("Tab")),
+            vec![Action::ToggleSidebarFocus]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("Enter")),
+            vec![Action::Confirm]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("?")),
+            vec![Action::ToggleHelp]
+        );
         assert_eq!(
             KeyRouter::parse_command("sidebar"),
             Ok(Action::ToggleSidebar)
@@ -1011,38 +1056,54 @@ mod tests {
         assert!(KeyRouter::parse_command("sidebar extra").is_err());
 
         // Esc clears pending sequence without emitting ExitToNormal
-        assert!(r.handle_key(key("g")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key("g")).is_empty());
         assert_eq!(r.pending_sequence(), "g");
-        assert!(r.handle_key(key("Escape")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key("Escape")).is_empty());
         assert_eq!(r.pending_sequence(), "");
 
         // Unknown chord clears pending sequence cleanly
-        assert!(r.handle_key(key(" ")).is_empty());
-        assert!(r.handle_key(key("z")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key(" ")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key("z")).is_empty());
         assert_eq!(r.pending_sequence(), "");
 
         // Esc when nothing is pending emits ExitToNormal (e.g. exit zoom/help)
-        assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("Escape")),
+            vec![Action::ExitToNormal]
+        );
 
         // Ctrl/Alt modifiers do not trigger plain single-key bindings
-        assert!(r.handle_key(ctrl("x")).is_empty());
+        assert!(r.handle_key(Mode::Normal, ctrl("x")).is_empty());
 
         // Ctrl+d / Ctrl+u / Ctrl+w emit PageDown / PageUp / SwitchFocus in Normal mode
-        assert_eq!(r.handle_key(ctrl("d")), vec![Action::PageDown]);
-        assert_eq!(r.handle_key(ctrl("u")), vec![Action::PageUp]);
-        assert_eq!(r.handle_key(ctrl("w")), vec![Action::SwitchFocus]);
-        assert!(r.wants_ctrl_key('d'));
-        assert!(r.wants_ctrl_key('u'));
-        assert!(r.wants_ctrl_key('w'));
-        assert!(!r.wants_ctrl_key('x'));
+        assert_eq!(
+            r.handle_key(Mode::Normal, ctrl("d")),
+            vec![Action::PageDown]
+        );
+        assert_eq!(r.handle_key(Mode::Normal, ctrl("u")), vec![Action::PageUp]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, ctrl("w")),
+            vec![Action::SwitchFocus]
+        );
+        assert!(r.wants_ctrl_key(Mode::Normal, 'd'));
+        assert!(r.wants_ctrl_key(Mode::Normal, 'u'));
+        assert!(r.wants_ctrl_key(Mode::Normal, 'w'));
+        assert!(!r.wants_ctrl_key(Mode::Normal, 'x'));
+        assert!(!r.wants_ctrl_key(Mode::Command, 'd'));
 
         // Ctrl chords do not leak into Command mode buffer
-        assert_eq!(r.handle_key(key(":")), vec![Action::EnterCommand]);
-        assert!(r.handle_key(ctrl("d")).is_empty());
-        assert!(r.handle_key(ctrl("u")).is_empty());
-        assert!(r.handle_key(ctrl("w")).is_empty());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key(":")),
+            vec![Action::EnterCommand]
+        );
+        assert!(r.handle_key(Mode::Command, ctrl("d")).is_empty());
+        assert!(r.handle_key(Mode::Command, ctrl("u")).is_empty());
+        assert!(r.handle_key(Mode::Command, ctrl("w")).is_empty());
         assert_eq!(r.command_buffer(), "");
-        assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
+        assert_eq!(
+            r.handle_key(Mode::Command, key("Escape")),
+            vec![Action::ExitToNormal]
+        );
     }
 
     #[test]
@@ -1050,62 +1111,79 @@ mod tests {
         let mut r = KeyRouter::new(&UxConfig::default());
 
         // Direct tonal, rotation, and straighten keys work in Normal mode without entering a mode
-        assert_eq!(r.handle_key(key("r")), vec![Action::RotateCw]);
-        assert_eq!(r.handle_key(shift("R")), vec![Action::RotateCcw]);
-        assert_eq!(r.handle_key(key("+")), vec![Action::AdjustExposure(0.1)]);
-        assert_eq!(r.handle_key(key("-")), vec![Action::AdjustExposure(-0.1)]);
-        assert_eq!(r.handle_key(key("b")), vec![Action::AdjustBlackPoint(2)]);
-        assert_eq!(r.handle_key(shift("B")), vec![Action::AdjustBlackPoint(-2)]);
-        assert_eq!(r.handle_key(key("w")), vec![Action::AdjustWhitePoint(-2)]);
-        assert_eq!(r.handle_key(shift("W")), vec![Action::AdjustWhitePoint(2)]);
-        assert_eq!(r.handle_key(shift("A")), vec![Action::AutoLevels]);
-        assert_eq!(r.handle_key(key("]")), vec![Action::AdjustStraighten(0.5)]);
-        assert_eq!(r.handle_key(key("[")), vec![Action::AdjustStraighten(-0.5)]);
+        assert_eq!(r.handle_key(Mode::Normal, key("r")), vec![Action::RotateCw]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, shift("R")),
+            vec![Action::RotateCcw]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("+")),
+            vec![Action::AdjustExposure(0.1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("-")),
+            vec![Action::AdjustExposure(-0.1)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("b")),
+            vec![Action::AdjustBlackPoint(2)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, shift("B")),
+            vec![Action::AdjustBlackPoint(-2)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("w")),
+            vec![Action::AdjustWhitePoint(-2)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, shift("W")),
+            vec![Action::AdjustWhitePoint(2)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, shift("A")),
+            vec![Action::AutoLevels]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("]")),
+            vec![Action::AdjustStraighten(0.5)]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("[")),
+            vec![Action::AdjustStraighten(-0.5)]
+        );
         // Bare '0' does nothing so accidental taps never reset edits
-        assert!(r.handle_key(key("0")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key("0")).is_empty());
 
-        // 'c' enters Crop & Straighten mode
-        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
-        assert_eq!(r.mode(), Mode::Crop);
+        // 'c' emits EnterCrop in Normal mode and CycleAspect verbatim in Crop mode
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("c")),
+            vec![Action::EnterCrop]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Crop, key("c")),
+            vec![Action::CycleAspect]
+        );
+        assert_eq!(r.handle_key(Mode::Crop, key("f")), vec![Action::FlipAspect]);
+        assert_eq!(
+            r.handle_key(Mode::Crop, shift("H")),
+            vec![Action::ToggleHistogram]
+        );
+        assert!(r.handle_key(Mode::Crop, key("0")).is_empty());
+        assert_eq!(
+            r.handle_key(Mode::Crop, key("Enter")),
+            vec![Action::ExitToNormal]
+        );
 
+        // Esc also emits ExitToNormal in Crop mode
         assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Original)]
+            r.handle_key(Mode::Normal, key("c")),
+            vec![Action::EnterCrop]
         );
         assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Ratio4x5)]
+            r.handle_key(Mode::Crop, key("Escape")),
+            vec![Action::ExitToNormal]
         );
-        assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Ratio1x1)]
-        );
-        assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Ratio4x3)]
-        );
-        assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Ratio3x2)]
-        );
-        assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Ratio16x9)]
-        );
-        assert_eq!(
-            r.handle_key(key("c")),
-            vec![Action::SetAspect(AspectPreset::Free)]
-        );
-        assert_eq!(r.handle_key(key("f")), vec![Action::FlipAspect]);
-        assert_eq!(r.handle_key(shift("H")), vec![Action::ToggleHistogram]);
-        assert!(r.handle_key(key("0")).is_empty());
-        assert_eq!(r.handle_key(key("Enter")), vec![Action::ExitToNormal]);
-        assert_eq!(r.mode(), Mode::Normal);
-
-        // Esc also exits Crop mode
-        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
-        assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
-        assert_eq!(r.mode(), Mode::Normal);
     }
 
     #[test]
@@ -1159,15 +1237,24 @@ mod tests {
 
         let mut r = KeyRouter::new(&ux);
         assert_eq!(r.warnings().len(), 1);
-        assert_eq!(r.handle_key(key("n")), vec![Action::MoveNext(1)]);
-        assert!(r.handle_key(key("3")).is_empty());
-        assert_eq!(r.handle_key(key("n")), vec![Action::MoveNext(3)]);
-        assert!(r.handle_key(key(" ")).is_empty());
-        assert_eq!(r.handle_key(key("q")), vec![Action::Quit]);
-        assert_eq!(r.handle_key(ctrl("n")), vec![Action::MoveNext(5)]);
-        assert!(r.wants_ctrl_key('n'));
-        assert!(r.handle_key(key("d")).is_empty());
-        assert!(r.handle_key(key("x")).is_empty());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("n")),
+            vec![Action::MoveNext(1)]
+        );
+        assert!(r.handle_key(Mode::Normal, key("3")).is_empty());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("n")),
+            vec![Action::MoveNext(3)]
+        );
+        assert!(r.handle_key(Mode::Normal, key(" ")).is_empty());
+        assert_eq!(r.handle_key(Mode::Normal, key("q")), vec![Action::Quit]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, ctrl("n")),
+            vec![Action::MoveNext(5)]
+        );
+        assert!(r.wants_ctrl_key(Mode::Normal, 'n'));
+        assert!(r.handle_key(Mode::Normal, key("d")).is_empty());
+        assert!(r.handle_key(Mode::Normal, key("x")).is_empty());
 
         // Dynamic cheatsheet reflects remaps & unbinds
         let sheet = r.cheatsheet_entries();
@@ -1189,39 +1276,47 @@ mod tests {
         );
 
         // Crop mode override works cleanly
-        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
         assert_eq!(
-            r.handle_key(key("s")),
+            r.handle_key(Mode::Normal, key("c")),
+            vec![Action::EnterCrop]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Crop, key("s")),
             vec![Action::SetAspect(AspectPreset::Ratio1x1)]
         );
-        assert_eq!(r.handle_key(key("Escape")), vec![Action::ExitToNormal]);
+        assert_eq!(
+            r.handle_key(Mode::Crop, key("Escape")),
+            vec![Action::ExitToNormal]
+        );
     }
 
     #[test]
     fn command_mode_tab_completes_verbs_and_cycles_arguments() {
         let mut r = KeyRouter::new(&UxConfig::default());
-        assert_eq!(r.handle_key(key(":")), vec![Action::EnterCommand]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, key(":")),
+            vec![Action::EnterCommand]
+        );
         for ch in ["f", "i", "l"] {
-            r.handle_key(key(ch));
+            r.handle_key(Mode::Command, key(ch));
         }
         // Single match for "fil" -> "filter " (with trailing space because arg is required)
-        r.handle_key(key("Tab"));
+        r.handle_key(Mode::Command, key("Tab"));
         assert_eq!(r.command_buffer(), "filter ");
 
         // Pressing Tab on "filter " cycles through filter arguments
-        r.handle_key(key("Tab"));
+        r.handle_key(Mode::Command, key("Tab"));
         assert_eq!(r.command_buffer(), "filter all");
-        r.handle_key(key("Tab"));
+        r.handle_key(Mode::Command, key("Tab"));
         assert_eq!(r.command_buffer(), "filter cycle");
-        r.handle_key(key("Tab"));
+        r.handle_key(Mode::Command, key("Tab"));
         assert_eq!(r.command_buffer(), "filter kept");
 
         // Running the completed command works immediately
         assert_eq!(
-            r.handle_key(key("Enter")),
+            r.handle_key(Mode::Command, key("Enter")),
             vec![Action::SetFilter(Filter::Kept)]
         );
-        assert_eq!(r.mode(), Mode::Normal);
     }
 
     #[test]
@@ -1244,9 +1339,12 @@ s = "aspect 1:1"
         assert_eq!(parse_command("enter_edit"), Ok(Action::EnterCrop));
 
         let mut r = KeyRouter::new(&cfg.ux);
-        assert_eq!(r.handle_key(key("c")), vec![Action::EnterCrop]);
         assert_eq!(
-            r.handle_key(key("s")),
+            r.handle_key(Mode::Normal, key("c")),
+            vec![Action::EnterCrop]
+        );
+        assert_eq!(
+            r.handle_key(Mode::Crop, key("s")),
             vec![Action::SetAspect(AspectPreset::Ratio1x1)]
         );
     }

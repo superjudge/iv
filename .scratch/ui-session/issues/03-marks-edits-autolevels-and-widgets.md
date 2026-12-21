@@ -4,11 +4,11 @@
 
 **Blocked by:** 02: Core `UiSession` seam for Shoot, Mode, Filter, focus, and input policy
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Photo marking preserves active-selection fallback (next matching photo, else previous) when leaving the active **Filter**, and respects `auto_advance_on_mark` outside grid view.
-- [ ] Geometry edits (90-degree rotation, straighten clamping, aspect preset selection, aspect flip) take caller-supplied upright `active_dims` (default `(3, 2)`) and never reach into the decode cache.
-- [ ] RAW-only and execute-in-flight guards reject marks/edits and `AutoLevels` inside **UI Session** without emitting `ComputeAutoLevels`, exiting `Crop` **Mode** cleanly without disturbing `Command` buffers or pending chords.
-- [ ] Status bar, sidebar, grid, crop toolbar, histogram, help modal, toast dismissal, config-error dismissal, and layout metric updates flow into **UI Session** through one `apply_widget(WidgetEvent, now)` method rather than scattered field mutations.
-- [ ] The superseded desktop shell actions module is removed with zero behavior loss, and pure in-process tests cover marking, filter ejection, auto-advance, edit clamping, RAW-only/in-flight guards, `AutoLevels` gating, and widget events.
-- [ ] `just verify` passes cleanly.
+- [x] Photo marking preserves active-selection fallback (next matching photo, else previous) when leaving the active **Filter**, and respects `auto_advance_on_mark` outside grid view.
+- [x] Geometry edits (90-degree rotation, straighten clamping, aspect preset selection, aspect flip) take caller-supplied upright `active_dims` (default `(3, 2)`) and never reach into the decode cache.
+- [x] RAW-only and execute-in-flight guards reject marks/edits and `AutoLevels` inside **UI Session** without emitting `ComputeAutoLevels`, exiting `Crop` **Mode** cleanly without disturbing `Command` buffers or pending chords.
+- [x] Status bar, sidebar, grid, crop toolbar, histogram, help modal, toast dismissal, config-error dismissal, and layout metric updates flow into **UI Session** through one `apply_widget(WidgetEvent, now)` method rather than scattered field mutations.
+- [x] The superseded desktop shell actions module is removed with zero behavior loss, and pure in-process tests cover marking, filter ejection, auto-advance, edit clamping, RAW-only/in-flight guards, `AutoLevels` gating, and widget events.
+- [x] `just verify` passes cleanly.

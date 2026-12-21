@@ -57,9 +57,9 @@ fn show_ui_renders_modes_debounces_manifest_and_never_writes_on_view_only() {
 
     // Open help with '?', enter Crop with 'c' (closes help), exit Crop with Escape
     step(&ctx, &mut app, vec![egui::Event::Text("?".to_string())]);
-    assert!(app.help_open);
+    assert!(app.session.help_open());
     step(&ctx, &mut app, vec![egui::Event::Text("c".to_string())]);
-    assert!(!app.help_open);
+    assert!(!app.session.help_open());
     assert_eq!(app.mode(), Mode::Crop);
     step(
         &ctx,
@@ -145,7 +145,7 @@ fn rotate_90_in_crop_mode_reapplies_aspect_and_clamps_crop_to_rotated_bounds() {
 
     // Case B: Free wide crop + 10° straighten on 3:2 -> rotate 90° CCW ('R') back to 0° then 3
     app.apply_action(Action::ResetEdits);
-    app.set_active_edit_direct(EditParams {
+    app.apply_widget(WidgetEvent::SetEdit(EditParams {
         rotate_90: 0,
         straighten_deg: 10.0,
         crop: CropRect {
@@ -158,7 +158,7 @@ fn rotate_90_in_crop_mode_reapplies_aspect_and_clamps_crop_to_rotated_bounds() {
         aspect_portrait: false,
         exposure_ev: 0.0,
         ..Default::default()
-    });
+    }));
     app.handle_key_event(KeyEvent {
         key: "R".to_string(),
         ctrl: false,
@@ -425,9 +425,9 @@ fn raw_only_photo_disables_crop_mode_mutations_and_exits_crop_on_navigation() {
     });
     assert_eq!(app.mode(), Mode::Normal);
     assert!(
-        app.status_message
-            .as_ref()
-            .is_some_and(|(m, _)| m.contains("RAW-only"))
+        app.session
+            .status_message()
+            .is_some_and(|m| m.contains("RAW-only"))
     );
 
     app.handle_key_event(KeyEvent {
@@ -445,12 +445,12 @@ fn raw_only_photo_disables_crop_mode_mutations_and_exits_crop_on_navigation() {
     assert_eq!(app.mode(), Mode::Normal);
 
     // Programmatic edit mutations must do nothing and keep manifest clean
-    app.mutate_active_edit(|edit, _| edit.exposure_ev = 1.0);
+    app.apply_action(Action::AdjustExposure(1.0));
     app.apply_action(Action::RotateCw);
-    app.set_active_edit_direct(EditParams {
+    app.apply_widget(WidgetEvent::SetEdit(EditParams {
         exposure_ev: 0.5,
         ..Default::default()
-    });
+    }));
     assert!(app.active_photo().unwrap().edit.is_identity());
     assert!(!app.shoot().unwrap().manifest_dirty);
     assert!(!shoot_dir.join(".iv.json").exists());
@@ -779,12 +779,12 @@ fn quit_is_refused_while_execute_is_in_flight() {
     init_out.textures_delta.clear();
 
     // Simulate in-flight execute
-    app.execute.in_flight = true;
+    app.session.set_execute_in_flight(true);
     app.apply_action(Action::Quit);
     assert!(
-        app.status_message
-            .as_ref()
-            .is_some_and(|(m, _)| m.contains("Execute in progress"))
+        app.session
+            .status_message()
+            .is_some_and(|m| m.contains("Execute in progress"))
     );
 
     let raw2 = egui::RawInput {
@@ -844,7 +844,7 @@ enabled = true
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(app.execute.pending_count, 0);
+    assert_eq!(app.session.execute_pending_count(), 0);
 
     // Edit preset quality in config.toml and run :reload
     std::fs::write(
@@ -863,35 +863,41 @@ enabled = true
     )
     .unwrap();
     app.apply_action(Action::Reload);
-    assert!(app.config_error.is_none());
-    assert_eq!(app.config.presets[0].quality, 72);
-    assert_eq!(app.config.presets[0].max_long_edge, 1024);
-    assert_eq!(app.config.ux.leader, ";");
-    assert!(app.execute.pending_count > 0);
+    assert!(app.session.config_error().is_none());
+    assert_eq!(app.session.config().presets[0].quality, 72);
+    assert_eq!(app.session.config().presets[0].max_long_edge, 1024);
+    assert_eq!(app.session.config().ux.leader, ";");
+    assert!(app.session.execute_pending_count() > 0);
     // KeyRouter updated leader to ';'
     assert_eq!(
-        app.key_router.handle_key(KeyEvent {
-            key: ";".to_string(),
-            ctrl: false,
-            shift: false,
-            alt: false,
-        }),
+        app.session.key_router_mut().handle_key(
+            Mode::Normal,
+            KeyEvent {
+                key: ";".to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            }
+        ),
         Vec::<Action>::new()
     );
     assert_eq!(
-        app.key_router.handle_key(KeyEvent {
-            key: "x".to_string(),
-            ctrl: false,
-            shift: false,
-            alt: false,
-        }),
+        app.session.key_router_mut().handle_key(
+            Mode::Normal,
+            KeyEvent {
+                key: "x".to_string(),
+                ctrl: false,
+                shift: false,
+                alt: false,
+            }
+        ),
         vec![Action::Execute]
     );
 
     // Malformed TOML on :reload surfaces error banner without crashing
     std::fs::write(&config_path, "[[presets]\nbroken = [").unwrap();
     app.apply_action(Action::Reload);
-    assert!(app.config_error.is_some());
+    assert!(app.session.config_error().is_some());
 }
 
 #[test]
@@ -960,7 +966,7 @@ fn open_target_opens_immediately_and_hydrates_exif_in_background_preserving_acti
     assert_eq!(app.shoot().unwrap().photos[0].stem, "B_EARLY");
     assert_eq!(app.shoot().unwrap().photos[1].stem, "A_LATE");
     assert_eq!(app.active_photo().unwrap().stem, "A_LATE");
-    assert_eq!(app.active_idx, Some(1));
+    assert_eq!(app.session.active_idx(), Some(1));
 }
 
 #[test]
@@ -1387,16 +1393,17 @@ fn exposure_clamps_to_six_ev_and_clean_execute_toast_auto_closes_after_ttl() {
         conflicts: Vec::new(),
         errors: Vec::new(),
     };
-    app.execute.last_summary = Some(clean_summary.clone());
-    app.execute.last_finished_at = Some(Instant::now());
+    app.session
+        .set_execute_summary_for_test(clean_summary.clone(), Some(Instant::now()));
     app.poll_background();
     assert!(app.last_execute_summary().is_some());
 
-    app.execute.last_finished_at =
-        Some(Instant::now() - EXECUTE_TOAST_TTL - Duration::from_millis(50));
+    app.session.set_execute_finished_at_for_test(Some(
+        Instant::now() - EXECUTE_TOAST_TTL - Duration::from_millis(50),
+    ));
     assert!(app.poll_background());
     assert!(app.last_execute_summary().is_none());
-    assert!(app.execute.last_finished_at.is_none());
+    assert!(app.session.execute_last_finished_at().is_none());
 
     // Execute summary with conflicts/errors keeps finished_at unset so it does not auto-close
     let warn_summary = ExecuteSummary {
@@ -1406,8 +1413,7 @@ fn exposure_clamps_to_six_ev_and_clean_execute_toast_auto_closes_after_ttl() {
         }],
         ..clean_summary
     };
-    app.execute.last_summary = Some(warn_summary);
-    app.execute.last_finished_at = None;
+    app.session.set_execute_summary_for_test(warn_summary, None);
     app.poll_background();
     assert!(app.last_execute_summary().is_some());
 }
@@ -1449,15 +1455,15 @@ fn crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer() {
         None,
         dir.path().join("cache2.json"),
     );
-    app_default.sidebar.open = true;
-    app_default.sidebar.focused = true;
+    app_default.session.set_sidebar_open(true);
+    app_default.session.set_sidebar_focused(true);
     app_default.handle_key_event(KeyEvent {
         key: "c".to_string(),
         ctrl: false,
         shift: false,
         alt: false,
     });
-    assert_eq!(app_default.key_router.mode(), Mode::Normal);
+    assert_eq!(app_default.mode(), Mode::Normal);
 
     // EDGE-6 / TR-3: :crop while sidebar focused clears sidebar.focused and enters Crop
     for ch in [":", "c", "r", "o", "p", "Enter"] {
@@ -1468,19 +1474,18 @@ fn crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer() {
             alt: false,
         });
     }
-    assert_eq!(app_default.key_router.mode(), Mode::Crop);
+    assert_eq!(app_default.mode(), Mode::Crop);
     assert!(!app_default.sidebar_focused());
 
-    // EDGE-7 / EDGE-9 / TR-5: direct ToggleCrop / exit_crop_mode work when 'c' and 'Escape' are nop
-    app.sidebar.open = true;
-    app.sidebar.focused = true;
+    // EDGE-7 / EDGE-9 / TR-5: direct ToggleCrop / CloseCropToolbar work when 'c' and 'Escape' are nop
+    app.session.set_sidebar_open(true);
+    app.session.set_sidebar_focused(true);
     // Simulate StatusBarAction::ToggleCrop path
-    app.sidebar.focused = false;
-    app.apply_action(Action::EnterCrop);
-    assert_eq!(app.key_router.mode(), Mode::Crop);
+    app.apply_widget(WidgetEvent::EnterCropFromStatusBar);
+    assert_eq!(app.mode(), Mode::Crop);
     assert!(!app.sidebar_focused());
-    app.exit_crop_mode();
-    assert_eq!(app.key_router.mode(), Mode::Normal);
+    app.apply_widget(WidgetEvent::CloseCropToolbar);
+    assert_eq!(app.mode(), Mode::Normal);
 
     // EDGE-8 / TR-4: RAW-only photo from Mode::Command settles cleanly in Mode::Normal
     app.apply_action(Action::MoveNext(1));
@@ -1491,11 +1496,11 @@ fn crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer() {
         shift: false,
         alt: false,
     });
-    assert_eq!(app.key_router.mode(), Mode::Command);
+    assert_eq!(app.mode(), Mode::Command);
     app.apply_action(Action::EnterCrop);
-    assert_eq!(app.key_router.mode(), Mode::Normal);
+    assert_eq!(app.mode(), Mode::Normal);
 
-    // EDGE-10 / TR-5: exit_crop_mode preserves active Mode::Command buffer & Normal pending chord
+    // EDGE-10 / TR-5: CloseCropToolbar preserves active Mode::Command buffer & Normal pending chord
     app.handle_key_event(KeyEvent {
         key: ":".to_string(),
         ctrl: false,
@@ -1508,22 +1513,22 @@ fn crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer() {
         shift: false,
         alt: false,
     });
-    assert_eq!(app.key_router.mode(), Mode::Command);
-    assert_eq!(app.key_router.command_buffer(), "o");
-    app.exit_crop_mode();
-    assert_eq!(app.key_router.mode(), Mode::Command);
-    assert_eq!(app.key_router.command_buffer(), "o");
+    assert_eq!(app.mode(), Mode::Command);
+    assert_eq!(app.session.command_buffer(), "o");
+    app.apply_widget(WidgetEvent::CloseCropToolbar);
+    assert_eq!(app.mode(), Mode::Command);
+    assert_eq!(app.session.command_buffer(), "o");
 
-    app.key_router.exit_to_normal();
+    app.apply_action(Action::ExitToNormal);
     app.handle_key_event(KeyEvent {
         key: " ".to_string(),
         ctrl: false,
         shift: false,
         alt: false,
     });
-    assert_eq!(app.key_router.pending_sequence(), "<leader>");
-    app.exit_crop_mode();
-    assert_eq!(app.key_router.pending_sequence(), "<leader>");
+    assert_eq!(app.session.pending_sequence(), "<leader>");
+    app.apply_widget(WidgetEvent::CloseCropToolbar);
+    assert_eq!(app.session.pending_sequence(), "<leader>");
 }
 
 // CR-0001 INV-6, EDGE-15
@@ -1565,10 +1570,10 @@ fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
     app.reload_current();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
     out.textures_delta.clear();
-    assert_eq!(app.shoot.as_ref().unwrap().photos.len(), 1);
+    assert_eq!(app.shoot().unwrap().photos.len(), 1);
 
     // Also test show_grid_view directly against stale out-of-bounds indices.
-    let shoot_photos = &app.shoot.as_ref().unwrap().photos;
+    let shoot_photos = &app.session.shoot().unwrap().photos;
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let _ = show_grid_view(
             ui,
@@ -1641,8 +1646,7 @@ fn active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file(
     assert!(reloaded_full.rgba[2] > 180 && reloaded_full.rgba[0] < 60);
 
     // EDGE-17: reload_current with no shoot open does not desync DecodeCache current_generation.
-    app.shoot = None;
-    app.active_idx = None;
+    app.session.set_shoot_and_active(None, None);
     let gen_before = app.decode_generation;
     app.reload_current();
     app.reload_current();
@@ -1659,8 +1663,8 @@ fn poll_background_adopts_progressed_shoot_on_accessible_err_and_ignores_panic_s
     write_solid_jpeg(&shoot_dir.join("A.JPG"), 20, 20, [100, 120, 140]);
 
     let mut app = IvApp::new_headless(Some(shoot_dir.clone()), Config::default(), None, cache_path);
-    app.shoot.as_mut().unwrap().set_mark(0, Mark::Keep);
-    let initial_shoot = app.shoot.clone().unwrap();
+    app.session.shoot_mut().unwrap().set_mark(0, Mark::Keep);
+    let initial_shoot = app.shoot().cloned().unwrap();
 
     // Case 1: synthetic empty-root panic sentinel must NOT replace self.shoot.
     let (tx1, rx1) = crossbeam_channel::bounded(1);
@@ -1675,16 +1679,16 @@ fn poll_background_adopts_progressed_shoot_on_accessible_err_and_ignores_panic_s
         Err("execute worker panicked".to_string()),
     ))
     .unwrap();
-    app.execute.in_flight = true;
+    app.session.set_execute_in_flight(true);
     app.execute.done_rx = Some(rx1);
     assert!(app.poll_background());
-    assert_eq!(app.shoot.as_ref().unwrap().root, shoot_dir);
-    assert_eq!(app.shoot.as_ref().unwrap().photos.len(), 1);
+    assert_eq!(app.shoot().unwrap().root, shoot_dir);
+    assert_eq!(app.shoot().unwrap().photos.len(), 1);
     assert_eq!(
-        app.execute.last_error.as_deref(),
+        app.session.execute_last_error(),
         Some("execute worker panicked")
     );
-    assert!(app.execute.last_finished_at.is_none());
+    assert!(app.session.execute_last_finished_at().is_none());
 
     // Case 2: accessible root with progressed Shoot (checkpointed post-move state) MUST be adopted
     // so subsequent flush_if_dirty() does not overwrite checkpointed `.iv.json`.
@@ -1699,17 +1703,17 @@ fn poll_background_adopts_progressed_shoot_on_accessible_err_and_ignores_panic_s
     let (tx2, rx2) = crossbeam_channel::bounded(1);
     tx2.send((progressed.clone(), Err("ENOSPC: disk full".to_string())))
         .unwrap();
-    app.execute.in_flight = true;
+    app.session.set_execute_in_flight(true);
     app.execute.done_rx = Some(rx2);
     assert!(app.poll_background());
     assert_eq!(
-        app.shoot.as_ref().unwrap().photos[0].physical_folder,
+        app.shoot().unwrap().photos[0].physical_folder,
         crate::model::FolderSlot::Selected
     );
-    assert!(!app.shoot.as_ref().unwrap().photos[0].mark_dirty);
-    assert!(!app.shoot.as_ref().unwrap().manifest_dirty);
-    assert_eq!(app.execute.last_error.as_deref(), Some("ENOSPC: disk full"));
-    assert!(app.execute.last_finished_at.is_none());
+    assert!(!app.shoot().unwrap().photos[0].mark_dirty);
+    assert!(!app.shoot().unwrap().manifest_dirty);
+    assert_eq!(app.session.execute_last_error(), Some("ENOSPC: disk full"));
+    assert!(app.session.execute_last_finished_at().is_none());
     app.flush_if_dirty();
     let disk_manifest = crate::shoot::manifest::load_manifest(&shoot_dir)
         .unwrap()
@@ -1727,9 +1731,85 @@ fn poll_background_adopts_progressed_shoot_on_accessible_err_and_ignores_panic_s
     std::fs::remove_dir_all(&shoot_dir).unwrap();
     let (tx3, rx3) = crossbeam_channel::bounded(1);
     tx3.send((detached, Err("ENODEV".to_string()))).unwrap();
-    app.execute.in_flight = true;
+    app.session.set_execute_in_flight(true);
     app.execute.done_rx = Some(rx3);
     assert!(app.poll_background());
-    assert_eq!(app.shoot.as_ref().unwrap().photos[0].mark, Mark::Keep);
-    assert_eq!(app.execute.last_error.as_deref(), Some("ENODEV"));
+    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Keep);
+    assert_eq!(app.session.execute_last_error(), Some("ENODEV"));
+}
+
+#[test]
+fn crop_aspect_cycles_from_active_photo_and_command_escape_preserves_sidebar_focus() {
+    let dir = TempDir::new().unwrap();
+    let shoot_dir = dir.path().join("shoot");
+    write_solid_jpeg(&shoot_dir.join("A.JPG"), 30, 20, [120, 120, 120]);
+    write_solid_jpeg(&shoot_dir.join("B.JPG"), 30, 20, [120, 120, 120]);
+
+    let mut app = IvApp::new_headless(
+        Some(shoot_dir),
+        Config::default(),
+        None,
+        dir.path().join("cache.json"),
+    );
+
+    let press = |app: &mut IvApp, key: &str| {
+        app.handle_key_event(KeyEvent {
+            key: key.to_string(),
+            ctrl: false,
+            shift: false,
+            alt: false,
+        });
+    };
+
+    // Enter Crop Mode and cycle through all aspect presets starting from Free.
+    press(&mut app, "c");
+    assert_eq!(app.mode(), Mode::Crop);
+    for expected in [
+        AspectPreset::Original,
+        AspectPreset::Ratio4x5,
+        AspectPreset::Ratio1x1,
+        AspectPreset::Ratio4x3,
+        AspectPreset::Ratio3x2,
+        AspectPreset::Ratio16x9,
+        AspectPreset::Free,
+    ] {
+        press(&mut app, "c");
+        assert_eq!(app.active_photo().unwrap().edit.aspect, expected);
+    }
+
+    // Set photo A to 16:9, switch to photo B (still Free), and verify cycling starts from B's Free.
+    app.apply_action(Action::SetAspect(AspectPreset::Ratio16x9));
+    assert_eq!(
+        app.active_photo().unwrap().edit.aspect,
+        AspectPreset::Ratio16x9
+    );
+    app.apply_action(Action::MoveNext(1));
+    assert_eq!(app.active_photo().unwrap().stem, "B");
+    assert_eq!(app.active_photo().unwrap().edit.aspect, AspectPreset::Free);
+    press(&mut app, "c");
+    assert_eq!(
+        app.active_photo().unwrap().edit.aspect,
+        AspectPreset::Original
+    );
+
+    // After :crop reset, cycling again starts from Free -> Original.
+    app.apply_action(Action::ResetCrop);
+    assert_eq!(app.active_photo().unwrap().edit.aspect, AspectPreset::Free);
+    press(&mut app, "c");
+    assert_eq!(
+        app.active_photo().unwrap().edit.aspect,
+        AspectPreset::Original
+    );
+
+    // Escape in Command Mode exits Command Mode to Normal without dropping sidebar focus.
+    press(&mut app, "Escape");
+    assert_eq!(app.mode(), Mode::Normal);
+    app.session.set_sidebar_open(true);
+    app.session.set_sidebar_focused(true);
+    press(&mut app, ":");
+    assert_eq!(app.mode(), Mode::Command);
+    assert!(app.sidebar_focused());
+    press(&mut app, "Escape");
+    assert_eq!(app.mode(), Mode::Normal);
+    assert!(app.sidebar_focused());
 }
