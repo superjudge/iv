@@ -1,8 +1,9 @@
 pub mod execute;
 pub mod library;
 pub mod manifest;
+pub(crate) mod plan;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 
@@ -11,9 +12,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{ExportPreset, is_safe_path_component};
+use crate::config::ExportPreset;
 use crate::decode::{ExifHeader, is_jpeg_ext, is_raw_ext, is_supported_ext, read_exif_header};
-use crate::export::{compute_export_fingerprint, export_filename};
 use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
 
 use self::manifest::{
@@ -119,6 +119,33 @@ pub(crate) fn ensure_slot_dir_no_symlink(root: &Path, slot: FolderSlot) -> std::
         Some(sub) => ensure_no_symlink_components(root, &[sub], TargetLeafKind::Dir),
         None => Ok(()),
     }
+}
+
+/// Returns `true` for OS errors indicating the shoot storage is gone, read-only, full, or unhealthy.
+pub(crate) fn is_fatal_storage_error(root: &Path, err: &std::io::Error) -> bool {
+    if !root.is_dir() {
+        return true;
+    }
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::BrokenPipe
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        if matches!(
+            err.raw_os_error(),
+            Some(
+                libc::EIO | libc::ENODEV | libc::ENXIO | libc::EROFS | libc::ENOSPC | libc::ESTALE
+            )
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Logical photo item formed by pairing case-insensitive stems across JPEG and RAW files.
@@ -766,128 +793,10 @@ impl Shoot {
         counts
     }
 
-    /// Counts pending execute work: pending moves, enabled presets needing export,
-    /// and stale tracked exports queued for cleanup.
+    /// Counts pending execute work: actionable moves, enabled presets needing export,
+    /// and actionable stale tracked exports queued for cleanup.
     pub fn pending_change_count(&self, presets: &[ExportPreset]) -> usize {
-        // CR-0002 INV-2 / EDGE-1 + CR-0003 INV-6 / EDGE-7: count only stale cleanup pairs with safe non-symlink paths.
-        let mut count = self
-            .stale_exports_to_clean
-            .iter()
-            .filter(|(preset_name, filename)| {
-                is_safe_path_component(preset_name)
-                    && is_safe_path_component(filename)
-                    && ensure_no_symlink_components(
-                        &self.root,
-                        &["exported", preset_name, filename],
-                        TargetLeafKind::RegularFile,
-                    )
-                    .is_ok()
-            })
-            .count();
-
-        let mut seen_names = HashSet::new();
-        let enabled_presets: Vec<&ExportPreset> = presets
-            .iter()
-            .filter(|p| {
-                // CR-0002 INV-2 / EDGE-2: ignore unsafe preset names so exported/ escapes are never probed.
-                p.enabled && is_safe_path_component(&p.name) && seen_names.insert(p.name.as_str())
-            })
-            .collect();
-
-        for photo in &self.photos {
-            let target = photo.mark.target_folder();
-            let jpeg_needs_move = photo
-                .jpeg_path
-                .as_deref()
-                .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
-            let raw_needs_move = photo
-                .raw_path
-                .as_deref()
-                .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
-            if jpeg_needs_move || raw_needs_move {
-                // CR-0003 INV-6 / EDGE-6: exclude moves traversing a symlinked slot directory (source or target).
-                let mut blocked_by_symlink =
-                    ensure_slot_dir_no_symlink(&self.root, target).is_err();
-                if !blocked_by_symlink {
-                    for path in [photo.jpeg_path.as_deref(), photo.raw_path.as_deref()]
-                        .into_iter()
-                        .flatten()
-                    {
-                        if let Some(src_slot) = path_folder_slot(&self.root, path)
-                            && src_slot != target
-                            && ensure_slot_dir_no_symlink(&self.root, src_slot).is_err()
-                        {
-                            blocked_by_symlink = true;
-                            break;
-                        }
-                    }
-                }
-                if !blocked_by_symlink {
-                    count += 1;
-                }
-            }
-
-            if photo.mark == Mark::Keep
-                && let Some(src_jpeg) = photo.jpeg_path.as_deref()
-            {
-                for &preset in &enabled_presets {
-                    let expected_filename = export_filename(&photo.stem, preset.format);
-                    if !is_safe_path_component(&expected_filename) {
-                        continue;
-                    }
-                    if ensure_no_symlink_components(
-                        &self.root,
-                        &["exported", &preset.name, &expected_filename],
-                        TargetLeafKind::RegularFile,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    // CR-0002 EDGE-3 + CR-0003 EDGE-7: skip unsafe or symlinked existing tracked filename.
-                    if let Some(existing) = photo.exports.get(&preset.name)
-                        && (!is_safe_path_component(&existing.filename)
-                            || ensure_no_symlink_components(
-                                &self.root,
-                                &["exported", &preset.name, &existing.filename],
-                                TargetLeafKind::RegularFile,
-                            )
-                            .is_err())
-                    {
-                        continue;
-                    }
-                    let out_dir = self.root.join("exported").join(&preset.name);
-                    let is_up_to_date = photo.exports.get(&preset.name).is_some_and(|rec| {
-                        !rec.fingerprint.is_empty()
-                            && rec.filename == expected_filename
-                            && compute_export_fingerprint(src_jpeg, &photo.edit, preset)
-                                .is_ok_and(|fp| rec.fingerprint == fp)
-                            && out_dir.join(&rec.filename).is_file()
-                    });
-                    if !is_up_to_date {
-                        count += 1;
-                    }
-                }
-            } else if !photo.exports.is_empty() {
-                // CR-0002 EDGE-4 + CR-0003 EDGE-7: skip unsafe or symlinked cleanup targets.
-                count += photo
-                    .exports
-                    .iter()
-                    .filter(|(preset_name, rec)| {
-                        is_safe_path_component(preset_name)
-                            && is_safe_path_component(&rec.filename)
-                            && ensure_no_symlink_components(
-                                &self.root,
-                                &["exported", preset_name, &rec.filename],
-                                TargetLeafKind::RegularFile,
-                            )
-                            .is_ok()
-                    })
-                    .count();
-            }
-        }
-
-        count
+        plan::ShootPlan::summarize(self, presets).pending_count()
     }
 
     /// Stages a culling mark change at `index`.
@@ -946,6 +855,7 @@ impl Shoot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::compute_export_fingerprint;
     use crate::shoot::manifest::{
         MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, save_manifest_atomic,
     };
@@ -1603,49 +1513,46 @@ mod tests {
     }
 
     #[test]
-    fn pending_change_count_skips_unsafe_paths_matching_execute_refusals() {
-        // CR-0002 INV-2 / EDGE-1 / EDGE-2 / EDGE-3 / EDGE-4
+    fn pending_change_count_delegates_to_shoot_plan_excluding_refusals_and_collisions() {
         let dir = TempDir::new().unwrap();
-        write_jpeg(&dir.path().join("selected/IMG_1.JPG"), None);
-        write_jpeg(&dir.path().join("rejected/IMG_2.JPG"), None);
+        let root = dir.path();
+        write_jpeg(&root.join("MOVE.JPG"), None);
+        write_jpeg(&root.join("COLLIDE.JPG"), None);
 
         let mut presets = sample_presets();
-        presets[0].name = "../escape".to_string(); // EDGE-2: unsafe preset name
+        presets[0].name = "../escape".to_string();
+        presets[1].enabled = false;
 
-        let mut shoot = open_shoot(dir.path()).unwrap();
-        // EDGE-1: unsafe stale export entries are ignored
-        shoot.stale_exports_to_clean = vec![
-            ("../bad".to_string(), "a.jpg".to_string()),
-            ("ok".to_string(), "../b.jpg".to_string()),
-        ];
+        let mut shoot = open_shoot(root).unwrap();
+        let move_idx = shoot.photos.iter().position(|p| p.stem == "MOVE").unwrap();
+        let collide_idx = shoot
+            .photos
+            .iter()
+            .position(|p| p.stem == "COLLIDE")
+            .unwrap();
+        shoot.set_mark(move_idx, Mark::Reject);
+        shoot.set_mark(collide_idx, Mark::Keep);
+        // Destination collision on COLLIDE is excluded by ShootPlan.
+        write_jpeg(&root.join("selected/COLLIDE.JPG"), None);
+        // Unsafe stale export is excluded by ShootPlan.
+        shoot.stale_exports_to_clean = vec![("../bad".to_string(), "a.jpg".to_string())];
+        // Safe stale export IS counted.
+        shoot
+            .stale_exports_to_clean
+            .push(("social".to_string(), "orphan.jpg".to_string()));
 
-        // EDGE-3: Keep photo with safe enabled preset ("web") whose tracked filename is unsafe -> skipped
-        presets[1].enabled = true;
-        shoot.photos[0].exports.insert(
-            presets[1].name.clone(),
-            ExportRecord {
-                filename: "../../victim.jpg".to_string(),
-                fingerprint: "fp".to_string(),
-            },
-        );
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(root.join("exported/social")).unwrap();
+            let victim = root.join("victim.jpg");
+            std::fs::write(&victim, b"keep").unwrap();
+            std::os::unix::fs::symlink(&victim, root.join("exported/social/LINK.jpg")).unwrap();
+            shoot
+                .stale_exports_to_clean
+                .push(("social".to_string(), "LINK.jpg".to_string()));
+        }
 
-        // EDGE-4: Non-Keep photo with unsafe tracked preset key and unsafe tracked filename -> ignored
-        shoot.photos[1].exports.insert(
-            "../bad_preset".to_string(),
-            ExportRecord {
-                filename: "ok.jpg".to_string(),
-                fingerprint: "fp".to_string(),
-            },
-        );
-        shoot.photos[1].exports.insert(
-            presets[1].name.clone(),
-            ExportRecord {
-                filename: "../bad_file.jpg".to_string(),
-                fingerprint: "fp".to_string(),
-            },
-        );
-
-        assert_eq!(shoot.pending_change_count(&presets), 0);
+        assert_eq!(shoot.pending_change_count(&presets), 2); // 1 move (MOVE) + 1 safe orphan
     }
 
     #[test]
@@ -1753,63 +1660,5 @@ mod tests {
         shoot.photos[0].mark = Mark::Keep;
         shoot.set_mark(0, Mark::Unmarked);
         assert!(shoot.photos[0].mark_dirty);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn pending_change_count_excludes_symlinked_slots_and_exports() {
-        // CR-0003 INV-6 / EDGE-6 / EDGE-7
-        let dir = TempDir::new().unwrap();
-        let root = dir.path().join("shoot");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-
-        // Split pair: A.JPG in Root, A.RAF inside symlinked `selected/`
-        write_jpeg(&root.join("A.JPG"), None);
-        std::fs::write(outside.join("A.RAF"), b"RAW").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("selected")).unwrap();
-
-        // B.JPG in Root with symlinked `exported/social/` target AND superseded symlink leaf
-        write_jpeg(&root.join("B.JPG"), None);
-        std::fs::create_dir_all(root.join("exported")).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("exported/social")).unwrap();
-
-        let mut presets = sample_presets();
-        presets[0].enabled = true;
-        presets[1].enabled = false;
-
-        let mut shoot = open_shoot(&root).unwrap();
-        // Split pair A (`Unmarked`, `target = Root`) has RAW inside symlinked `selected/` -> move excluded
-        assert_eq!(shoot.photos[0].stem, "A");
-        assert!(shoot.photos[0].raw_path.is_some());
-
-        // Stale cleanup through symlink leaf `exported/web/C.jpg` -> excluded
-        std::fs::create_dir_all(root.join("exported/web")).unwrap();
-        let target_c = dir.path().join("c_target.jpg");
-        std::fs::write(&target_c, b"keep").unwrap();
-        std::os::unix::fs::symlink(&target_c, root.join("exported/web/C.jpg")).unwrap();
-        shoot
-            .stale_exports_to_clean
-            .push(("web".into(), "C.jpg".into()));
-
-        // B is `Keep` in Root, `exported/social/` is symlinked, and `exported/web/B.webp` (superseded export) is a symlink -> both excluded
-        std::os::unix::fs::symlink(&target_c, root.join("exported/web/B.webp")).unwrap();
-        presets[1].enabled = true;
-        shoot.photos[1].mark = Mark::Keep;
-        shoot.photos[1].physical_folder = FolderSlot::Root;
-        shoot.photos[1].last_executed_folder = Some(FolderSlot::Root);
-        shoot.photos[1].exports.insert(
-            "web".into(),
-            ExportRecord {
-                filename: "B.webp".into(),
-                fingerprint: "fp".into(),
-            },
-        );
-        assert_eq!(shoot.pending_change_count(&presets), 0);
-
-        // Marking A `Keep` when targeting symlinked `selected/` and symlinked `exported/social/` -> still excluded
-        shoot.set_mark(0, Mark::Keep);
-        assert_eq!(shoot.pending_change_count(&[presets[0].clone()]), 0);
     }
 }
