@@ -19,3 +19,13 @@ _Avoid_: Pending changes, work list
 **Stale Export**:
 A tracked export file under `exported/` that no longer belongs on disk—either orphaned (its photo disappeared) or superseded (the photo is no longer kept, became RAW-only, or changed export format).
 _Avoid_: Orphan export, old export
+
+**UI Session**:
+The headless interaction state of `iv`—owning the active **Shoot**, **Mode**, **Filter**, focus, viewport state, sidebar state, and execute status—that consumes inputs and emits effects without `egui` or threads.
+_Avoid_: App state, controller
+
+**Mode**:
+One of the three modal input states (`Normal`, `Crop`, `Command`) governing how keystrokes are interpreted.
+
+**Filter**:
+The visibility predicate (`All`, `Unhandled`, `Kept`, `Rejected`, `Trash`) narrowing which photos in the active **Shoot** are navigable.
