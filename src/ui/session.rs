@@ -23,6 +23,8 @@ use crate::shoot::manifest::Manifest;
 use crate::shoot::{PhotoItem, Shoot, ShootCounts, apply_hydrated_exif};
 
 use super::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
+pub use super::sidebar_tree::{FuzzyShootMatch, SidebarRowKind, SidebarTarget, SidebarTreeRow};
+use super::sidebar_tree::{build_visible_sidebar_rows, fuzzy_match_shoots, shoot_ancestor_targets};
 
 const ZOOM_PAN_STEP: f32 = 0.08;
 pub const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -150,6 +152,10 @@ pub enum WidgetEvent {
     ToggleHelp,
     SidebarOpenShoot(PathBuf),
     SidebarOpenIngestSource(PathBuf),
+    SidebarToggleNode(SidebarTarget),
+    SidebarStartFilter,
+    SidebarClearFilter,
+    SidebarJumpToShoot(PathBuf),
     SidebarRefreshLibrary,
     SidebarCollapse,
     UnfocusSidebar,
@@ -255,6 +261,7 @@ pub struct KeyRetentionQuery {
 pub struct InputConsumption<'a> {
     active: bool,
     was_in_command: bool,
+    in_sidebar_filter: bool,
     consume_tab: bool,
     consume_ctrl: bool,
     mode: Mode,
@@ -271,6 +278,9 @@ impl<'a> InputConsumption<'a> {
     pub fn retain_key(&self, query: KeyRetentionQuery) -> bool {
         if !self.active {
             return true;
+        }
+        if self.in_sidebar_filter {
+            return false;
         }
         if self.consume_ctrl
             && query.ctrl
@@ -295,23 +305,32 @@ enum FocusOwner {
     CommandLine,
     IngestModal,
     Crop,
+    SidebarFilter,
     Sidebar,
     ZoomedViewport,
     Grid,
     Viewport,
 }
 
-/// Navigable target row inside the library sidebar.
+/// Read-only notice displayed when selecting a **Shoot** whose **Library Root** is offline.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SidebarTarget {
-    IngestSource(PathBuf),
-    Shoot(PathBuf),
+pub struct OfflineShootNotice {
+    pub drive_name: String,
+    pub root_path: PathBuf,
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+    pub counts: ShootCounts,
 }
 
 struct SidebarState {
     open: bool,
     focused: bool,
     selected_target: Option<SidebarTarget>,
+    expanded_nodes: HashSet<SidebarTarget>,
+    initialized_roots: HashSet<PathBuf>,
+    filter_active: bool,
+    filter_query: String,
+    filter_selected_idx: usize,
     scroll_to_selected: bool,
     last_visible_rows: usize,
 }
@@ -531,6 +550,7 @@ pub struct UiSession {
     drives: Vec<LibraryDriveState>,
     detected_sources: Vec<DetectedIngestSource>,
     shoot: Option<Shoot>,
+    offline_shoot_notice: Option<OfflineShootNotice>,
     active_idx: Option<usize>,
     filter: Filter,
     mode: Mode,
@@ -567,6 +587,7 @@ impl UiSession {
             drives,
             detected_sources: Vec::new(),
             shoot: None,
+            offline_shoot_notice: None,
             active_idx: None,
             filter: Filter::All,
             mode: Mode::Normal,
@@ -578,6 +599,11 @@ impl UiSession {
                 open: sidebar_open,
                 focused: sidebar_open,
                 selected_target: None,
+                expanded_nodes: HashSet::new(),
+                initialized_roots: HashSet::new(),
+                filter_active: false,
+                filter_query: String::new(),
+                filter_selected_idx: 0,
                 scroll_to_selected: false,
                 last_visible_rows: 20,
             },
@@ -592,6 +618,7 @@ impl UiSession {
             library_scanning: false,
             lazy_exif_checked: HashSet::new(),
         };
+        session.init_sidebar_tree_defaults();
         session.sync_sidebar_selection();
         session
     }
@@ -762,6 +789,30 @@ impl UiSession {
         &self.detected_sources
     }
 
+    pub fn offline_shoot_notice(&self) -> Option<&OfflineShootNotice> {
+        self.offline_shoot_notice.as_ref()
+    }
+
+    pub fn sidebar_tree_rows(&self) -> Vec<SidebarTreeRow> {
+        build_visible_sidebar_rows(&self.drives, &self.sidebar.expanded_nodes)
+    }
+
+    pub fn sidebar_filter_active(&self) -> bool {
+        self.sidebar.filter_active
+    }
+
+    pub fn sidebar_filter_query(&self) -> &str {
+        &self.sidebar.filter_query
+    }
+
+    pub fn sidebar_filter_selected_idx(&self) -> usize {
+        self.sidebar.filter_selected_idx
+    }
+
+    pub fn sidebar_fuzzy_matches(&self) -> Vec<FuzzyShootMatch> {
+        fuzzy_match_shoots(&self.drives, &self.sidebar.filter_query)
+    }
+
     pub fn help_open(&self) -> bool {
         self.help_open
     }
@@ -825,7 +876,10 @@ impl UiSession {
         !text_edit_focused
             && !matches!(
                 self.focus_owner_modal(),
-                FocusOwner::Help | FocusOwner::CommandLine | FocusOwner::IngestModal
+                FocusOwner::Help
+                    | FocusOwner::CommandLine
+                    | FocusOwner::IngestModal
+                    | FocusOwner::SidebarFilter
             )
             && self.config.ux.leader != "\\"
             && self.config.ux.localleader != "\\"
@@ -841,16 +895,19 @@ impl UiSession {
 
     /// Returns the pure event-retention policy governing `Tab` and `Ctrl+<key>` consumption.
     pub fn input_consumption(&self, was_in_command: bool, had_keys: bool) -> InputConsumption<'_> {
-        let active = was_in_command || had_keys;
+        let in_sidebar_filter = self.sidebar.open && self.sidebar.filter_active;
+        let active = was_in_command || had_keys || in_sidebar_filter;
         let focus = self.focus_owner_modal();
         let in_cmd_now = focus == FocusOwner::CommandLine;
         let consume_tab = was_in_command
             || in_cmd_now
+            || in_sidebar_filter
             || (self.mode == Mode::Normal && self.sidebar.open && focus != FocusOwner::Help);
         let consume_ctrl = !was_in_command && !in_cmd_now && focus != FocusOwner::Help;
         InputConsumption {
             active,
             was_in_command,
+            in_sidebar_filter,
             consume_tab,
             consume_ctrl,
             mode: self.mode,
@@ -873,6 +930,8 @@ impl UiSession {
             FocusOwner::IngestModal
         } else if self.mode == Mode::Crop {
             FocusOwner::Crop
+        } else if self.sidebar.open && self.sidebar.filter_active {
+            FocusOwner::SidebarFilter
         } else if self.sidebar.open && self.sidebar.focused {
             FocusOwner::Sidebar
         } else if !self.grid_view && ctx.zoom_toggle {
@@ -893,6 +952,8 @@ impl UiSession {
             FocusOwner::IngestModal
         } else if self.mode == Mode::Crop {
             FocusOwner::Crop
+        } else if self.sidebar.open && self.sidebar.filter_active {
+            FocusOwner::SidebarFilter
         } else if self.sidebar.open && self.sidebar.focused {
             FocusOwner::Sidebar
         } else if self.grid_view {
@@ -906,6 +967,9 @@ impl UiSession {
     pub fn handle_key_event(&mut self, ev: KeyEvent, ctx: SessionCtx) -> SessionEffects {
         let prev_mode = self.mode;
         let prev_focus = self.focus_owner(ctx);
+        if prev_mode == Mode::Normal && prev_focus == FocusOwner::SidebarFilter {
+            return self.handle_sidebar_filter_key(ev, ctx.now);
+        }
         if prev_mode == Mode::Normal
             && prev_focus == FocusOwner::Sidebar
             && ev.key == "r"
@@ -952,7 +1016,7 @@ impl UiSession {
         match action {
             Action::MoveNext(n) => match focus {
                 FocusOwner::Sidebar => {
-                    self.activate_selected_sidebar_target(false, ctx.now, &mut effects);
+                    self.expand_or_open_sidebar_target(false, ctx.now, &mut effects);
                 }
                 FocusOwner::ZoomedViewport => {
                     effects.set_viewport(ViewportEffect::PanBy([
@@ -966,7 +1030,7 @@ impl UiSession {
             },
             Action::MovePrev(n) => match focus {
                 FocusOwner::Sidebar => {
-                    // Left/h in focused sidebar leaves shoot selection untouched.
+                    self.collapse_or_jump_parent_sidebar_target();
                 }
                 FocusOwner::ZoomedViewport => {
                     effects.set_viewport(ViewportEffect::PanBy([
@@ -1074,6 +1138,8 @@ impl UiSession {
                     if self.sidebar.focused {
                         self.sync_sidebar_selection();
                         self.sidebar.scroll_to_selected = true;
+                    } else {
+                        self.clear_sidebar_filter();
                     }
                 } else {
                     self.open_and_focus_sidebar(&mut effects);
@@ -1092,6 +1158,8 @@ impl UiSession {
                     if self.sidebar.focused {
                         self.sync_sidebar_selection();
                         self.sidebar.scroll_to_selected = true;
+                    } else {
+                        self.clear_sidebar_filter();
                     }
                 }
             }
@@ -1140,6 +1208,7 @@ impl UiSession {
                 if self.sidebar.open {
                     self.sidebar.open = false;
                     self.sidebar.focused = false;
+                    self.clear_sidebar_filter();
                 } else {
                     self.open_and_focus_sidebar(&mut effects);
                 }
@@ -1150,6 +1219,19 @@ impl UiSession {
             Action::HideSidebar => {
                 self.sidebar.open = false;
                 self.sidebar.focused = false;
+                self.clear_sidebar_filter();
+            }
+            Action::JumpShoot(initial_query) => {
+                self.sidebar.open = true;
+                self.sidebar.focused = true;
+                if self.drives.is_empty() && !self.config.library_roots.is_empty() {
+                    effects.push_command(SessionCommand::StartLibraryScan);
+                }
+                self.sidebar.filter_active = true;
+                self.sidebar.filter_query = initial_query.unwrap_or_default();
+                self.sidebar.filter_selected_idx = 0;
+                self.sidebar.scroll_to_selected = true;
+                effects.repaint = true;
             }
             Action::EnterCrop => {
                 self.help_open = false;
@@ -1200,6 +1282,9 @@ impl UiSession {
                     } else {
                         self.exit_crop_mode();
                     }
+                }
+                FocusOwner::SidebarFilter => {
+                    self.clear_sidebar_filter();
                 }
                 FocusOwner::Sidebar => {
                     self.sidebar.focused = false;
@@ -1496,12 +1581,36 @@ impl UiSession {
                 return self.apply_action(Action::ToggleHelp, ctx);
             }
             WidgetEvent::SidebarOpenShoot(path) => {
+                self.expand_ancestors_of_shoot(&path);
                 self.sidebar.selected_target = Some(SidebarTarget::Shoot(path.clone()));
-                self.request_open_target(path, false, now, &mut effects);
+                self.open_sidebar_shoot(path, false, now, &mut effects);
             }
             WidgetEvent::SidebarOpenIngestSource(path) => {
                 self.sidebar.selected_target = Some(SidebarTarget::IngestSource(path.clone()));
                 self.request_open_ingest(Some(path), now, &mut effects);
+            }
+            WidgetEvent::SidebarToggleNode(target) => {
+                self.sidebar.selected_target = Some(target.clone());
+                self.toggle_sidebar_node(&target);
+                effects.repaint = true;
+            }
+            WidgetEvent::SidebarStartFilter => {
+                self.sidebar.open = true;
+                self.sidebar.focused = true;
+                self.sidebar.filter_active = true;
+                self.sidebar.filter_selected_idx = 0;
+                self.sidebar.scroll_to_selected = true;
+                effects.repaint = true;
+            }
+            WidgetEvent::SidebarClearFilter => {
+                self.clear_sidebar_filter();
+                effects.repaint = true;
+            }
+            WidgetEvent::SidebarJumpToShoot(path) => {
+                self.clear_sidebar_filter();
+                self.expand_ancestors_of_shoot(&path);
+                self.sidebar.selected_target = Some(SidebarTarget::Shoot(path.clone()));
+                self.open_sidebar_shoot(path, true, now, &mut effects);
             }
             WidgetEvent::SidebarRefreshLibrary => {
                 effects.push_command(SessionCommand::ScanIngestSources);
@@ -1510,9 +1619,11 @@ impl UiSession {
             WidgetEvent::SidebarCollapse => {
                 self.sidebar.open = false;
                 self.sidebar.focused = false;
+                self.clear_sidebar_filter();
             }
             WidgetEvent::UnfocusSidebar => {
                 self.sidebar.focused = false;
+                self.clear_sidebar_filter();
             }
             WidgetEvent::GridClickPhoto(idx) => {
                 self.sidebar.focused = false;
@@ -1631,8 +1742,7 @@ impl UiSession {
                             effects.push_command(SessionCommand::CloseWindow);
                         }
                         PendingIngestDiscard::OpenShoot { path, hide_sidebar } => {
-                            effects.push_command(SessionCommand::FlushManifest);
-                            effects.push_command(SessionCommand::OpenTarget { path, hide_sidebar });
+                            self.open_sidebar_shoot(path, hide_sidebar, now, &mut effects);
                         }
                         PendingIngestDiscard::OpenNewIngest { path } => {
                             self.request_open_ingest(path, now, &mut effects);
@@ -1994,17 +2104,124 @@ impl UiSession {
         effects.cache.decode_window = true;
     }
 
+    fn clear_sidebar_filter(&mut self) {
+        self.sidebar.filter_active = false;
+        self.sidebar.filter_query.clear();
+        self.sidebar.filter_selected_idx = 0;
+    }
+
+    fn init_sidebar_tree_defaults(&mut self) {
+        for drive in &self.drives {
+            if self
+                .sidebar
+                .initialized_roots
+                .insert(drive.root_path.clone())
+                && drive.status == DriveStatus::Online
+            {
+                self.sidebar
+                    .expanded_nodes
+                    .insert(SidebarTarget::LibraryRoot(drive.root_path.clone()));
+            }
+        }
+    }
+
+    fn expand_ancestors_of_shoot(&mut self, abs_path: &Path) {
+        for ancestor in shoot_ancestor_targets(&self.drives, abs_path) {
+            self.sidebar.expanded_nodes.insert(ancestor);
+        }
+    }
+
+    fn toggle_sidebar_node(&mut self, target: &SidebarTarget) {
+        if !matches!(
+            target,
+            SidebarTarget::LibraryRoot(_) | SidebarTarget::Directory { .. }
+        ) {
+            return;
+        }
+        if !self.sidebar.expanded_nodes.remove(target) {
+            self.sidebar.expanded_nodes.insert(target.clone());
+        }
+    }
+
+    fn handle_sidebar_filter_key(&mut self, ev: KeyEvent, now: Instant) -> SessionEffects {
+        let mut effects = SessionEffects {
+            repaint: true,
+            ..Default::default()
+        };
+
+        if ev.key == "Escape" {
+            self.clear_sidebar_filter();
+            return effects;
+        }
+
+        if ev.key == "Enter" {
+            let matches = self.sidebar_fuzzy_matches();
+            if !matches.is_empty() {
+                let idx = self.sidebar.filter_selected_idx.min(matches.len() - 1);
+                let path = matches[idx].abs_path.clone();
+                self.clear_sidebar_filter();
+                self.expand_ancestors_of_shoot(&path);
+                self.sidebar.selected_target = Some(SidebarTarget::Shoot(path.clone()));
+                self.open_sidebar_shoot(path, true, now, &mut effects);
+            }
+            return effects;
+        }
+
+        let is_next = (ev.key == "Down" && !ev.ctrl && !ev.alt)
+            || (ev.ctrl && !ev.alt && matches!(ev.key.as_str(), "j" | "n"))
+            || (ev.key == "Tab" && !ev.shift && !ev.ctrl && !ev.alt);
+        if is_next {
+            let len = self.sidebar_fuzzy_matches().len();
+            if len > 0 {
+                self.sidebar.filter_selected_idx =
+                    (self.sidebar.filter_selected_idx + 1).min(len - 1);
+                self.sidebar.scroll_to_selected = true;
+            }
+            return effects;
+        }
+
+        let is_prev = (ev.key == "Up" && !ev.ctrl && !ev.alt)
+            || (ev.ctrl && !ev.alt && matches!(ev.key.as_str(), "k" | "p"))
+            || (ev.key == "Tab" && ev.shift && !ev.ctrl && !ev.alt);
+        if is_prev {
+            self.sidebar.filter_selected_idx = self.sidebar.filter_selected_idx.saturating_sub(1);
+            self.sidebar.scroll_to_selected = true;
+            return effects;
+        }
+
+        if ev.key == "Backspace" && !ev.ctrl && !ev.alt {
+            self.sidebar.filter_query.pop();
+            self.sidebar.filter_selected_idx = 0;
+            self.sidebar.scroll_to_selected = true;
+            return effects;
+        }
+
+        if ev.ctrl && !ev.alt && ev.key == "u" {
+            self.sidebar.filter_query.clear();
+            self.sidebar.filter_selected_idx = 0;
+            self.sidebar.scroll_to_selected = true;
+            return effects;
+        }
+
+        if !ev.ctrl && !ev.alt && ev.key.chars().count() == 1 {
+            let ch = ev.key.chars().next().unwrap();
+            if !ch.is_control() {
+                self.sidebar.filter_query.push(ch);
+                self.sidebar.filter_selected_idx = 0;
+                self.sidebar.scroll_to_selected = true;
+            }
+        }
+
+        effects
+    }
+
     fn navigable_sidebar_targets(&self) -> Vec<SidebarTarget> {
         let mut targets: Vec<SidebarTarget> = self
             .detected_sources
             .iter()
             .map(|s| SidebarTarget::IngestSource(s.root_path.clone()))
             .collect();
-        targets.extend(
-            self.online_shoot_paths()
-                .into_iter()
-                .map(SidebarTarget::Shoot),
-        );
+        targets.extend(self.sidebar_tree_rows().into_iter().map(|row| row.target));
         targets
     }
 
@@ -2018,10 +2235,68 @@ impl UiSession {
             Some(SidebarTarget::IngestSource(path)) => {
                 self.request_open_ingest(Some(path), now, effects);
             }
+            Some(
+                ref target @ (SidebarTarget::LibraryRoot(_) | SidebarTarget::Directory { .. }),
+            ) => {
+                self.toggle_sidebar_node(target);
+                effects.repaint = true;
+            }
             Some(SidebarTarget::Shoot(path)) => {
-                self.request_open_target(path, hide_sidebar, now, effects);
+                self.open_sidebar_shoot(path, hide_sidebar, now, effects);
             }
             None => {}
+        }
+    }
+
+    fn expand_or_open_sidebar_target(
+        &mut self,
+        hide_sidebar: bool,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        match self.sidebar.selected_target.clone() {
+            Some(SidebarTarget::IngestSource(path)) => {
+                self.request_open_ingest(Some(path), now, effects);
+            }
+            Some(target @ (SidebarTarget::LibraryRoot(_) | SidebarTarget::Directory { .. })) => {
+                if !self.sidebar.expanded_nodes.contains(&target) {
+                    self.sidebar.expanded_nodes.insert(target);
+                } else {
+                    let rows = self.sidebar_tree_rows();
+                    if let Some(pos) = rows.iter().position(|r| r.target == target)
+                        && let Some(next) = rows.get(pos + 1)
+                        && next.parent.as_ref() == Some(&target)
+                    {
+                        self.sidebar.selected_target = Some(next.target.clone());
+                        self.sidebar.scroll_to_selected = true;
+                    }
+                }
+                effects.repaint = true;
+            }
+            Some(SidebarTarget::Shoot(path)) => {
+                self.open_sidebar_shoot(path, hide_sidebar, now, effects);
+            }
+            None => {}
+        }
+    }
+
+    fn collapse_or_jump_parent_sidebar_target(&mut self) {
+        let Some(current) = self.sidebar.selected_target.clone() else {
+            return;
+        };
+        if matches!(
+            current,
+            SidebarTarget::LibraryRoot(_) | SidebarTarget::Directory { .. }
+        ) && self.sidebar.expanded_nodes.remove(&current)
+        {
+            return;
+        }
+        let rows = self.sidebar_tree_rows();
+        if let Some(row) = rows.iter().find(|r| r.target == current)
+            && let Some(parent) = row.parent.clone()
+        {
+            self.sidebar.selected_target = Some(parent);
+            self.sidebar.scroll_to_selected = true;
         }
     }
 
@@ -2161,9 +2436,11 @@ impl UiSession {
         let switching_shoot = self.shoot.as_ref().is_none_or(|s| s.root != shoot.root);
 
         self.shoot = Some(shoot);
+        self.offline_shoot_notice = None;
         self.active_idx = selected_idx;
         self.ingest = None;
         self.sidebar.focused = false;
+        self.clear_sidebar_filter();
         if hide_sidebar {
             self.sidebar.open = false;
         }
@@ -2290,6 +2567,7 @@ impl UiSession {
     pub fn adopt_library_scan(&mut self, drives: Vec<LibraryDriveState>) -> SessionEffects {
         self.drives = drives;
         self.library_scanning = false;
+        self.init_sidebar_tree_defaults();
         self.sync_active_shoot_counts_into_drives();
         self.sync_sidebar_selection();
         SessionEffects {
@@ -2584,6 +2862,73 @@ impl UiSession {
         }
     }
 
+    fn find_offline_shoot(&self, abs_path: &Path) -> Option<OfflineShootNotice> {
+        for drive in &self.drives {
+            if drive.status == DriveStatus::Offline
+                && let Some(shoot) = drive.shoots.iter().find(|s| s.abs_path == abs_path)
+            {
+                return Some(OfflineShootNotice {
+                    drive_name: drive.name.clone(),
+                    root_path: drive.root_path.clone(),
+                    rel_path: shoot.rel_path.clone(),
+                    abs_path: shoot.abs_path.clone(),
+                    counts: shoot.counts,
+                });
+            }
+        }
+        None
+    }
+
+    fn open_sidebar_shoot(
+        &mut self,
+        path: PathBuf,
+        hide_sidebar: bool,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        if let Some(notice) = self.find_offline_shoot(&path) {
+            if self.execute.in_flight {
+                self.report_open_blocked(now);
+                return;
+            }
+            if self.ingest_executing() {
+                self.set_status(
+                    "Ingest in progress; wait for completion before switching shoots",
+                    now,
+                );
+                return;
+            }
+            if self.ingest_has_unexecuted_changes() {
+                self.prompt_ingest_discard(PendingIngestDiscard::OpenShoot { path, hide_sidebar });
+                return;
+            }
+            effects.push_command(SessionCommand::FlushManifest);
+            self.shoot = None;
+            self.active_idx = None;
+            self.ingest = None;
+            self.offline_shoot_notice = Some(notice.clone());
+            self.grid_view = false;
+            self.exit_crop_mode();
+            self.help_open = false;
+            self.sidebar.focused = false;
+            self.clear_sidebar_filter();
+            if hide_sidebar {
+                self.sidebar.open = false;
+            }
+            self.set_status(
+                format!(
+                    "Drive '{}' is offline (read-only) — connect {} to view or edit",
+                    notice.drive_name,
+                    notice.root_path.display()
+                ),
+                now,
+            );
+            effects.repaint = true;
+            return;
+        }
+        self.request_open_target(path, hide_sidebar, now, effects);
+    }
+
     fn request_open_target(
         &mut self,
         path: PathBuf,
@@ -2635,6 +2980,8 @@ impl UiSession {
         self.help_open = false;
         self.exit_crop_mode();
         self.sidebar.focused = false;
+        self.clear_sidebar_filter();
+        self.offline_shoot_notice = None;
         if path.is_some() {
             self.sidebar.open = false;
         }
@@ -2981,6 +3328,13 @@ impl UiSession {
         }
         if let Some(shoot) = &self.shoot {
             let active = SidebarTarget::Shoot(shoot.root.clone());
+            if targets.iter().any(|t| t == &active) {
+                self.sidebar.selected_target = Some(active);
+                return;
+            }
+        }
+        if let Some(notice) = &self.offline_shoot_notice {
+            let active = SidebarTarget::Shoot(notice.abs_path.clone());
             if targets.iter().any(|t| t == &active) {
                 self.sidebar.selected_target = Some(active);
                 return;
@@ -4117,7 +4471,15 @@ mod tests {
         }]);
         assert!(fx.repaint);
         assert!(!s.library_scanning());
-        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/shoot")));
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::LibraryRoot(PathBuf::from("/")))
+        );
+        assert_eq!(s.sidebar_tree_rows().len(), 2);
+        assert_eq!(
+            s.sidebar_tree_rows()[1].target,
+            SidebarTarget::Shoot(PathBuf::from("/shoot"))
+        );
     }
 
     #[test]
@@ -4303,26 +4665,39 @@ mod tests {
         let mut s = UiSession::new(Config::default(), None, drives, true);
         assert!(s.sidebar_open() && s.sidebar_focused());
         assert_eq!(s.online_shoot_paths().len(), 25);
-        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_00")));
+        // Online root starts expanded 1 level; row 0 is the root node, followed by shoot_00..shoot_24,
+        // then the collapsed offline root node.
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::LibraryRoot(PathBuf::from("/lib")))
+        );
 
-        // j/k/gg/G navigation inside online shoots only.
+        // j/k/gg/G navigation traverses visible tree rows (including collapsed offline root).
+        s.handle_key_event(key("j"), ctx);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_00")));
         s.handle_key_event(key("j"), ctx);
         assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_01")));
         s.handle_key_event(key("k"), ctx);
         assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_00")));
         s.handle_key_event(key("G"), ctx);
-        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_24")));
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::LibraryRoot(PathBuf::from("/offline")))
+        );
         s.handle_key_event(key("g"), ctx);
         s.handle_key_event(key("g"), ctx);
-        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_00")));
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::LibraryRoot(PathBuf::from("/lib")))
+        );
 
         // Ctrl+d / Ctrl+u half-page paging (default last_visible_rows = 20 -> step 10).
         s.handle_key_event(ctrl("d"), ctx);
-        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_10")));
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_09")));
         s.handle_key_event(ctrl("d"), ctx);
-        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_20")));
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_19")));
         s.handle_key_event(ctrl("u"), ctx);
-        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_10")));
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_09")));
 
         // Enter emits [FlushManifest, OpenTarget { hide_sidebar: true }].
         let enter_fx = s.handle_key_event(key("Enter"), ctx);
@@ -4331,7 +4706,7 @@ mod tests {
             vec![
                 SessionCommand::FlushManifest,
                 SessionCommand::OpenTarget {
-                    path: PathBuf::from("/lib/shoot_10"),
+                    path: PathBuf::from("/lib/shoot_09"),
                     hide_sidebar: true,
                 },
             ]
@@ -4340,7 +4715,7 @@ mod tests {
             make_photo("A", true, Mark::Unmarked, EditParams::default()),
             make_photo("B", true, Mark::Unmarked, EditParams::default()),
         ]);
-        shoot_10.root = PathBuf::from("/lib/shoot_10");
+        shoot_10.root = PathBuf::from("/lib/shoot_09");
         s.adopt_opened_shoot(shoot_10, Some(0), true);
         assert!(!s.sidebar_open() && !s.sidebar_focused());
 
@@ -4358,7 +4733,7 @@ mod tests {
             vec![
                 SessionCommand::FlushManifest,
                 SessionCommand::OpenTarget {
-                    path: PathBuf::from("/lib/shoot_09"),
+                    path: PathBuf::from("/lib/shoot_08"),
                     hide_sidebar: false,
                 },
             ]
@@ -4369,7 +4744,7 @@ mod tests {
             Mark::Unmarked,
             EditParams::default(),
         )]);
-        shoot_09.root = PathBuf::from("/lib/shoot_09");
+        shoot_09.root = PathBuf::from("/lib/shoot_08");
         s.adopt_opened_shoot(shoot_09, Some(0), false);
         assert!(s.sidebar_open() && !s.sidebar_focused());
 
@@ -5085,17 +5460,23 @@ mod tests {
         );
         assert_eq!(s.sidebar_selected_path(), None);
 
-        // j steps across sources and into online shoots.
+        // j steps across sources, LibraryRoot("/lib"), and into online shoot_a.
         s.handle_key_event(key("j"), ctx);
         assert_eq!(
             s.sidebar_selected_source(),
             Some(Path::new("/media/FUJI_X100"))
         );
         s.handle_key_event(key("j"), ctx);
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::LibraryRoot(PathBuf::from("/lib")))
+        );
+        s.handle_key_event(key("j"), ctx);
         assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_a")));
         assert_eq!(s.sidebar_selected_source(), None);
 
-        // k returns to the second source; Enter opens it via OpenIngest.
+        // k steps back up to LibraryRoot, then second source; Enter opens it via OpenIngest.
+        s.handle_key_event(key("k"), ctx);
         s.handle_key_event(key("k"), ctx);
         let enter_fx = s.handle_key_event(key("Enter"), ctx);
         assert!(enter_fx.commands.contains(&SessionCommand::OpenIngest {
@@ -5122,10 +5503,13 @@ mod tests {
                 .contains(&SessionCommand::StartLibraryScan)
         );
 
-        // Disconnect all sources; stale source selection advances cleanly to online shoot.
+        // Disconnect all sources; stale source selection advances cleanly to the first tree row.
         let _ = s.adopt_detected_sources(Vec::new());
         assert_eq!(s.sidebar_selected_source(), None);
-        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_a")));
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::LibraryRoot(PathBuf::from("/lib")))
+        );
 
         // Mouse/widget activation on a source emits OpenIngest as well.
         let w_fx = s.apply_widget(
@@ -5135,5 +5519,219 @@ mod tests {
         assert!(w_fx.commands.contains(&SessionCommand::OpenIngest {
             path: Some(PathBuf::from("/media/NEW_CARD")),
         }));
+    }
+
+    #[test]
+    fn sidebar_tree_expand_collapse_vi_navigation_and_offline_notice() {
+        use crate::shoot::library::ShootSummary;
+
+        let ctx = t0();
+        let drives = vec![
+            LibraryDriveState {
+                name: "Main".into(),
+                root_path: PathBuf::from("/lib"),
+                status: DriveStatus::Online,
+                shoots: vec![
+                    ShootSummary {
+                        rel_path: "2020/2020-05-01".into(),
+                        abs_path: PathBuf::from("/lib/2020/2020-05-01"),
+                        counts: ShootCounts::default(),
+                    },
+                    ShootSummary {
+                        rel_path: "2026/2026-12-22-lofoten".into(),
+                        abs_path: PathBuf::from("/lib/2026/2026-12-22-lofoten"),
+                        counts: ShootCounts {
+                            total: 5,
+                            unhandled: 3,
+                            kept: 2,
+                            rejected: 0,
+                            trashed: 0,
+                        },
+                    },
+                ],
+            },
+            LibraryDriveState {
+                name: "Archive2019".into(),
+                root_path: PathBuf::from("/archive2019"),
+                status: DriveStatus::Offline,
+                shoots: vec![ShootSummary {
+                    rel_path: "2019/2019-08-01-alps".into(),
+                    abs_path: PathBuf::from("/archive2019/2019/2019-08-01-alps"),
+                    counts: ShootCounts {
+                        total: 8,
+                        unhandled: 0,
+                        kept: 8,
+                        rejected: 0,
+                        trashed: 0,
+                    },
+                }],
+            },
+        ];
+
+        let mut s = UiSession::new(Config::default(), None, drives, true);
+        // Online root starts expanded one level (Main, 2020/, 2026/); offline root starts collapsed.
+        assert_eq!(s.sidebar_tree_rows().len(), 4);
+
+        // Move to 2026/, press 'l' to expand, 'l' again to drill into first child, 'l' to open keeping sidebar.
+        s.handle_key_event(key("j"), ctx); // 2020/
+        s.handle_key_event(key("j"), ctx); // 2026/
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::Directory {
+                root_path: PathBuf::from("/lib"),
+                rel_dir: "2026".into(),
+            })
+        );
+        s.handle_key_event(key("l"), ctx); // expand 2026/
+        assert_eq!(s.sidebar_tree_rows().len(), 5);
+        s.handle_key_event(key("l"), ctx); // step into 2026-12-22-lofoten
+        assert_eq!(
+            s.sidebar_selected_path(),
+            Some(Path::new("/lib/2026/2026-12-22-lofoten"))
+        );
+
+        // 'h' jumps to parent directory (2026/), second 'h' collapses 2026/.
+        s.handle_key_event(key("h"), ctx);
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::Directory {
+                root_path: PathBuf::from("/lib"),
+                rel_dir: "2026".into(),
+            })
+        );
+        s.handle_key_event(key("h"), ctx);
+        assert_eq!(s.sidebar_tree_rows().len(), 4);
+
+        // Jump to collapsed offline root, expand with Enter, expand 2019/, activate offline shoot.
+        s.handle_key_event(key("G"), ctx);
+        assert_eq!(
+            s.sidebar_selected_target(),
+            Some(&SidebarTarget::LibraryRoot(PathBuf::from("/archive2019")))
+        );
+        s.handle_key_event(key("Enter"), ctx); // expand Archive2019
+        s.handle_key_event(key("j"), ctx); // 2019/
+        s.handle_key_event(key("Enter"), ctx); // expand 2019/
+        s.handle_key_event(key("j"), ctx); // 2019-08-01-alps
+        let off_fx = s.handle_key_event(key("Enter"), ctx);
+        assert!(off_fx.commands.contains(&SessionCommand::FlushManifest));
+        assert!(
+            !off_fx
+                .commands
+                .iter()
+                .any(|c| matches!(c, SessionCommand::OpenTarget { .. }))
+        );
+        let notice = s
+            .offline_shoot_notice()
+            .expect("offline notice should be set");
+        assert_eq!(notice.drive_name, "Archive2019");
+        assert_eq!(
+            notice.abs_path,
+            PathBuf::from("/archive2019/2019/2019-08-01-alps")
+        );
+        assert!(!s.sidebar_open());
+        let status = s.status_message().unwrap_or("");
+        assert!(status.contains("Archive2019"), "status={status}");
+        assert!(status.contains("offline"), "status={status}");
+    }
+
+    #[test]
+    fn sidebar_fuzzy_jump_filters_navigates_and_expands_ancestors() {
+        use crate::shoot::library::ShootSummary;
+
+        let ctx = t0();
+        let drives = vec![
+            LibraryDriveState {
+                name: "Main".into(),
+                root_path: PathBuf::from("/lib"),
+                status: DriveStatus::Online,
+                shoots: vec![
+                    ShootSummary {
+                        rel_path: "2020/2020-05-01-city".into(),
+                        abs_path: PathBuf::from("/lib/2020/2020-05-01-city"),
+                        counts: ShootCounts::default(),
+                    },
+                    ShootSummary {
+                        rel_path: "2026/2026-12-22-lofoten".into(),
+                        abs_path: PathBuf::from("/lib/2026/2026-12-22-lofoten"),
+                        counts: ShootCounts::default(),
+                    },
+                ],
+            },
+            LibraryDriveState {
+                name: "Archive2019".into(),
+                root_path: PathBuf::from("/archive2019"),
+                status: DriveStatus::Offline,
+                shoots: vec![ShootSummary {
+                    rel_path: "2019/2019-08-01-alps".into(),
+                    abs_path: PathBuf::from("/archive2019/2019/2019-08-01-alps"),
+                    counts: ShootCounts::default(),
+                }],
+            },
+        ];
+
+        let mut s = UiSession::new(Config::default(), None, drives, false);
+        assert!(!s.sidebar_open());
+
+        // '/' opens sidebar in fuzzy filter mode.
+        s.handle_key_event(key("/"), ctx);
+        assert!(s.sidebar_open() && s.sidebar_filter_active());
+        assert_eq!(s.sidebar_fuzzy_matches().len(), 3);
+
+        // InputConsumption blocks widget key leakage while filtering.
+        let cons = s.input_consumption(false, false);
+        assert!(cons.should_filter());
+        assert!(!cons.retain_key(KeyRetentionQuery {
+            is_tab: true,
+            ascii_char: None,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            command: false,
+        }));
+
+        // Navigate matches with Ctrl+n / Down / Ctrl+p / Up.
+        s.handle_key_event(ctrl("n"), ctx);
+        assert_eq!(s.sidebar_filter_selected_idx(), 1);
+        s.handle_key_event(key("Down"), ctx);
+        assert_eq!(s.sidebar_filter_selected_idx(), 2);
+        s.handle_key_event(ctrl("p"), ctx);
+        assert_eq!(s.sidebar_filter_selected_idx(), 1);
+
+        // Type "lof" and press Enter -> expands 2026/ and opens lofoten shoot.
+        for ch in ["l", "o", "f"] {
+            s.handle_key_event(key(ch), ctx);
+        }
+        assert_eq!(s.sidebar_filter_query(), "lof");
+        assert_eq!(s.sidebar_fuzzy_matches().len(), 1);
+        let fx = s.handle_key_event(key("Enter"), ctx);
+        assert!(!s.sidebar_filter_active());
+        assert!(fx.commands.contains(&SessionCommand::OpenTarget {
+            path: PathBuf::from("/lib/2026/2026-12-22-lofoten"),
+            hide_sidebar: true,
+        }));
+        assert!(s.sidebar_tree_rows().iter().any(|r| {
+            r.target == SidebarTarget::Shoot(PathBuf::from("/lib/2026/2026-12-22-lofoten"))
+        }));
+
+        // ':jump alps' jumps directly to the offline shoot and sets offline notice.
+        let off_fx = s.apply_action(Action::JumpShoot(Some("alps".into())), ctx);
+        assert!(off_fx.repaint);
+        assert_eq!(s.sidebar_fuzzy_matches().len(), 1);
+        s.handle_key_event(key("Enter"), ctx);
+        assert_eq!(
+            s.offline_shoot_notice().map(|n| n.drive_name.as_str()),
+            Some("Archive2019")
+        );
+        // Ancestors of the offline shoot were expanded automatically.
+        assert!(s.sidebar_tree_rows().iter().any(|r| {
+            r.target == SidebarTarget::Shoot(PathBuf::from("/archive2019/2019/2019-08-01-alps"))
+        }));
+
+        // Escape cancels filter without losing sidebar focus.
+        s.handle_key_event(key("/"), ctx);
+        s.handle_key_event(key("x"), ctx);
+        s.handle_key_event(key("Escape"), ctx);
+        assert!(s.sidebar_open() && s.sidebar_focused() && !s.sidebar_filter_active());
+        assert_eq!(s.sidebar_filter_query(), "");
     }
 }

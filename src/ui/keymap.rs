@@ -533,6 +533,7 @@ fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<Stri
     bind(&["]"], Action::AdjustStraighten(0.5));
     bind(&[":"], Action::EnterCommand);
     bind(&["?"], Action::ToggleHelp);
+    bind(&["/"], Action::JumpShoot(None));
 
     if !leader.is_empty() {
         bind(&[leader, "x"], Action::Execute);
@@ -577,6 +578,7 @@ fn default_crop_bindings() -> BTreeMap<Vec<String>, Action> {
     bind(&["H"], Action::ToggleHistogram);
     bind(&[":"], Action::EnterCommand);
     bind(&["?"], Action::ToggleHelp);
+    bind(&["/"], Action::JumpShoot(None));
 
     map
 }
@@ -645,7 +647,8 @@ fn classify_normal_section(
         | Action::Confirm
         | Action::OpenSelectedShoot { .. }
         | Action::ShowSidebar
-        | Action::HideSidebar => "Sidebar",
+        | Action::HideSidebar
+        | Action::JumpShoot(_) => "Sidebar",
         _ => "Normal",
     }
 }
@@ -1350,5 +1353,24 @@ s = "aspect 1:1"
             r.handle_key(Mode::Crop, key("s")),
             vec![Action::SetAspect(AspectPreset::Ratio1x1)]
         );
+    }
+
+    #[test]
+    fn slash_and_jump_command_route_to_jump_shoot() {
+        let mut r = KeyRouter::new(&UxConfig::default());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("/")),
+            vec![Action::JumpShoot(None)]
+        );
+        assert_eq!(parse_command("jump"), Ok(Action::JumpShoot(None)));
+        assert_eq!(
+            parse_command("jump 2026 lof"),
+            Ok(Action::JumpShoot(Some("2026 lof".into())))
+        );
+        assert_eq!(
+            parse_command("find lofoten"),
+            Ok(Action::JumpShoot(Some("lofoten".into())))
+        );
+        assert_eq!(parse_command("filter-shoots"), Ok(Action::JumpShoot(None)));
     }
 }

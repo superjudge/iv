@@ -76,6 +76,7 @@ pub enum Action {
     Reload,
     OpenPath(PathBuf),
     OpenIngest(Option<PathBuf>),
+    JumpShoot(Option<String>),
     ToggleSelect,
     ToggleSelectRange,
     SelectAll,
@@ -148,6 +149,8 @@ impl Action {
             Action::OpenPath(p) => format!(":open {}", p.display()),
             Action::OpenIngest(Some(p)) => format!(":ingest {}", p.display()),
             Action::OpenIngest(None) => ":ingest".to_string(),
+            Action::JumpShoot(Some(q)) => format!(":jump {q}"),
+            Action::JumpShoot(None) => ":jump".to_string(),
             Action::ToggleSelect => ":select".to_string(),
             Action::ToggleSelectRange => ":select range".to_string(),
             Action::SelectAll => ":select all".to_string(),
@@ -163,8 +166,8 @@ impl Action {
     /// Concise human-readable description for cheatsheets and command listings.
     pub fn description(&self) -> &'static str {
         match self {
-            Action::MoveNext(_) => "Next photo / pan right when zoomed / open shoot",
-            Action::MovePrev(_) => "Previous photo / pan left when zoomed",
+            Action::MoveNext(_) => "Next photo / pan right / expand node or open shoot",
+            Action::MovePrev(_) => "Previous photo / pan left / collapse or parent node",
             Action::MoveUp(_) => "Prev photo / grid up / sidebar up / pan up",
             Action::MoveDown(_) => "Next photo / grid down / sidebar down / pan down",
             Action::JumpFirst => "Jump to first photo or shoot",
@@ -226,6 +229,7 @@ impl Action {
             Action::Reload => "Reload current shoot & config",
             Action::OpenPath(_) => "Open shoot or image path",
             Action::OpenIngest(_) => "Open Ingest view for a mounted card or folder",
+            Action::JumpShoot(_) => "Quick fuzzy filter & jump to any Shoot",
             Action::ToggleSelect => "Toggle current photo in Ingest batch selection",
             Action::ToggleSelectRange => "Start or finish range selection in Ingest",
             Action::SelectAll => "Select all visible photos in Ingest",
@@ -464,6 +468,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         usage: ":reload",
         description: "Reload current shoot and config.toml",
+    },
+    CommandSpec {
+        name: "jump",
+        aliases: &["find", "filter-shoots"],
+        usage: ":jump [query]",
+        description: "Fuzzy filter and jump to any Shoot across Library Roots",
     },
     CommandSpec {
         name: "open",
@@ -788,6 +798,10 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
         "reload" => {
             reject_extra_args(&verb, rest)?;
             Ok(Action::Reload)
+        }
+        "jump" | "find" | "filter-shoots" => {
+            let query = (!rest.is_empty()).then(|| rest.to_string());
+            Ok(Action::JumpShoot(query))
         }
         "open" => {
             if rest.is_empty() {
@@ -1171,6 +1185,8 @@ mod tests {
             Action::OpenPath(PathBuf::from("/tmp/shoot")),
             Action::OpenIngest(None),
             Action::OpenIngest(Some(PathBuf::from("/mnt/card"))),
+            Action::JumpShoot(None),
+            Action::JumpShoot(Some("lofoten".into())),
             Action::ToggleSelect,
             Action::ToggleSelectRange,
             Action::SelectAll,

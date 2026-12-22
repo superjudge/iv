@@ -576,3 +576,126 @@ fn headless_iv_app_drives_vi_culling_edits_execute_and_flush() {
     assert!(shoot_dir.join("exported/web/DSCF0001.webp").is_file());
     let _: PathBuf = shoot_dir;
 }
+
+#[test]
+fn headless_iv_app_sidebar_tree_navigation_offline_notice_and_fuzzy_jump() {
+    let tmp = TempDir::new().unwrap();
+    let cache_path = tmp.path().join("library_cache.json");
+
+    let online_root = tmp.path().join("online_lib");
+    let shoot_2020 = online_root.join("2020/2020-05-01");
+    let shoot_lofoten = online_root.join("2026/2026-12-22-lofoten");
+    write_file(
+        &shoot_2020.join("A.JPG"),
+        &make_simple_rgb_jpeg(32, 24, "2020:05:01 10:00:00"),
+    );
+    write_file(
+        &shoot_lofoten.join("B.JPG"),
+        &make_simple_rgb_jpeg(32, 24, "2026:12:22 10:00:00"),
+    );
+
+    // Populate cache for an offline archive drive, then remove the folder to simulate disconnect.
+    let offline_root = tmp.path().join("archive_offline");
+    let shoot_2019 = offline_root.join("2019/2019-08-01-alps");
+    write_file(
+        &shoot_2019.join("C.JPG"),
+        &make_simple_rgb_jpeg(32, 24, "2019:08:01 10:00:00"),
+    );
+
+    let cfg = Config {
+        library_roots: vec![
+            LibraryRoot {
+                name: "MainLib".into(),
+                path: online_root.clone(),
+                ingest_default: false,
+            },
+            LibraryRoot {
+                name: "ArchiveOffline".into(),
+                path: offline_root.clone(),
+                ingest_default: false,
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Prime library_cache.json while both roots are mounted, then disconnect ArchiveOffline.
+    let _ = scan_library(&cfg.library_roots, &cache_path);
+    std::fs::remove_dir_all(&offline_root).unwrap();
+
+    let mut app = IvApp::new_headless(None, cfg, None, cache_path);
+    let ctx = egui::Context::default();
+    let collect_texts = |app: &mut IvApp| -> String {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.show_ui(ui),
+        );
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        out.textures_delta.clear();
+        texts
+    };
+
+    // Initial state: online root expanded 1 level (2020/, 2026/), offline root collapsed.
+    let initial = collect_texts(&mut app);
+    assert!(initial.contains("MainLib"), "initial={initial}");
+    assert!(initial.contains("2020/"), "initial={initial}");
+    assert!(initial.contains("2026/"), "initial={initial}");
+    assert!(initial.contains("ArchiveOffline"), "initial={initial}");
+    assert!(initial.contains("[offline]"), "initial={initial}");
+    assert!(!initial.contains("2026-12-22-lofoten"), "initial={initial}");
+    assert!(!initial.contains("2019/"), "initial={initial}");
+
+    // Vi navigation: j -> 2020/, j -> 2026/, l -> expand 2026/, l -> select leaf, Enter -> open.
+    app.handle_key_event(key("j"));
+    app.handle_key_event(key("j"));
+    app.handle_key_event(key("l"));
+    app.handle_key_event(key("l"));
+    assert_eq!(app.sidebar_selected_path(), Some(shoot_lofoten.as_path()));
+    app.handle_key_event(key("Enter"));
+    assert_eq!(app.active_photo().unwrap().stem, "B");
+    assert!(!app.sidebar_open());
+
+    // Fuzzy jump '/' -> "2019" -> Enter jumps to offline shoot and shows read-only notice.
+    app.handle_key_event(key("/"));
+    for ch in ["2", "0", "1", "9"] {
+        app.handle_key_event(key(ch));
+    }
+    app.handle_key_event(key("Enter"));
+    let notice = app
+        .offline_shoot_notice()
+        .expect("offline shoot notice should be shown");
+    assert_eq!(notice.drive_name, "ArchiveOffline");
+    assert_eq!(notice.abs_path, shoot_2019);
+
+    let offline_view = collect_texts(&mut app);
+    assert!(
+        offline_view.contains("OFFLINE SHOOT"),
+        "offline_view={offline_view}"
+    );
+    assert!(
+        offline_view.contains("ArchiveOffline"),
+        "offline_view={offline_view}"
+    );
+
+    // Fuzzy jump back to online shoot using slug.
+    app.handle_key_event(key("/"));
+    for ch in ["l", "o", "f"] {
+        app.handle_key_event(key(ch));
+    }
+    app.handle_key_event(key("Enter"));
+    assert!(app.offline_shoot_notice().is_none());
+    assert_eq!(app.active_photo().unwrap().stem, "B");
+}

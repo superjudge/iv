@@ -644,7 +644,9 @@ fn headless_iv_app_auto_detects_dcim_sources_activates_and_handles_disconnect() 
     assert!(texts.contains("FUJI_SD"), "texts={texts}");
     assert!(texts.contains("1 +V"), "texts={texts}");
 
-    // Press Enter in focused sidebar to open the detected source in Ingest.
+    // Jump to the top sidebar row (FUJI_SD under SOURCES) and press Enter to open it in Ingest.
+    app.handle_key_event(key("g"));
+    app.handle_key_event(key("g"));
     app.handle_key_event(key("Enter"));
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.ingest_state().is_some_and(|s| s.scanning) && Instant::now() < deadline {

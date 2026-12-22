@@ -6,6 +6,7 @@ pub mod keymap;
 pub mod overlays;
 pub mod session;
 pub mod sidebar;
+pub mod sidebar_tree;
 pub(crate) mod theme;
 pub mod viewport;
 
@@ -53,13 +54,13 @@ use self::overlays::{
     show_status_bar,
 };
 use self::session::{
-    ExecuteCompletion, KeyRetentionQuery, SessionCommand, SessionCtx, SessionEffects, UiSession,
-    ViewportEffect, WidgetEvent,
+    ExecuteCompletion, KeyRetentionQuery, OfflineShootNotice, SessionCommand, SessionCtx,
+    SessionEffects, UiSession, ViewportEffect, WidgetEvent,
 };
 use self::sidebar::{LibrarySidebarInput, SidebarAction, show_library_sidebar};
 use self::theme::{
-    CANVAS_BG, SKY_ACCENT, TEXT_MUTED_130, TEXT_MUTED_135, TEXT_MUTED_165, TEXT_PLACEHOLDER,
-    TITLE_SLATE,
+    AMBER_DEEP, CANVAS_BG, SKY_ACCENT, TEXT_MUTED_130, TEXT_MUTED_135, TEXT_MUTED_165,
+    TEXT_PLACEHOLDER, TITLE_SLATE,
 };
 use self::viewport::{PhotoViewportInput, ViewportState, show_photo_viewport};
 
@@ -333,6 +334,10 @@ impl IvApp {
 
     pub fn sidebar_selected_path(&self) -> Option<&Path> {
         self.session.sidebar_selected_path()
+    }
+
+    pub fn offline_shoot_notice(&self) -> Option<&OfflineShootNotice> {
+        self.session.offline_shoot_notice()
     }
 
     pub fn drives(&self) -> &[LibraryDriveState] {
@@ -1247,16 +1252,32 @@ impl IvApp {
         if self.session.sidebar_open() {
             let scroll_sidebar = self.session.take_scroll_sidebar_to_selected();
             let active_root = self.session.shoot().map(|s| s.root.as_path());
+            let active_offline_shoot = self
+                .session
+                .offline_shoot_notice()
+                .map(|n| n.abs_path.as_path());
             let active_ingest_source = self.session.ingest().and_then(|s| s.source_path.as_deref());
+            let tree_rows = self.session.sidebar_tree_rows();
+            let filter_active = self.session.sidebar_filter_active();
+            let fuzzy_matches = if filter_active {
+                self.session.sidebar_fuzzy_matches()
+            } else {
+                Vec::new()
+            };
             let sidebar_action = show_library_sidebar(
                 ui,
                 &LibrarySidebarInput {
                     drives: self.session.drives(),
+                    tree_rows: &tree_rows,
                     detected_sources: self.session.detected_sources(),
                     active_ingest_source,
-                    selected_source_path: self.session.sidebar_selected_source(),
                     active_shoot_root: active_root,
-                    selected_shoot_path: self.session.sidebar_selected_path(),
+                    active_offline_shoot,
+                    selected_target: self.session.sidebar_selected_target(),
+                    filter_active,
+                    filter_query: self.session.sidebar_filter_query(),
+                    filter_selected_idx: self.session.sidebar_filter_selected_idx(),
+                    fuzzy_matches: &fuzzy_matches,
                     sidebar_focused: self.session.sidebar_focused(),
                     scroll_to_selected: scroll_sidebar,
                     config_path: &self.config_path,
@@ -1270,6 +1291,18 @@ impl IvApp {
                 }
                 SidebarAction::OpenIngestSource(path) => {
                     self.apply_widget(WidgetEvent::SidebarOpenIngestSource(path));
+                }
+                SidebarAction::ToggleNode(target) => {
+                    self.apply_widget(WidgetEvent::SidebarToggleNode(target));
+                }
+                SidebarAction::StartFilter => {
+                    self.apply_widget(WidgetEvent::SidebarStartFilter);
+                }
+                SidebarAction::ClearFilter => {
+                    self.apply_widget(WidgetEvent::SidebarClearFilter);
+                }
+                SidebarAction::JumpToShoot(path) => {
+                    self.apply_widget(WidgetEvent::SidebarJumpToShoot(path));
                 }
                 SidebarAction::RefreshLibrary => {
                     self.apply_widget(WidgetEvent::SidebarRefreshLibrary);
@@ -1426,6 +1459,57 @@ impl IvApp {
             if self.session.active_photos().is_none() {
                 let rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(rect, 0.0, CANVAS_BG);
+                if let Some(notice) = self.session.offline_shoot_notice() {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(rect.height() * 0.25);
+                            ui.label(
+                                RichText::new("OFFLINE SHOOT — READ ONLY")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(AMBER_DEEP),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(&notice.rel_path)
+                                    .monospace()
+                                    .size(15.0)
+                                    .color(TITLE_SLATE),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Library Root '{}' is disconnected ({}).",
+                                    notice.drive_name,
+                                    notice.root_path.display()
+                                ))
+                                .size(13.5)
+                                .color(TEXT_MUTED_165),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Cached summary: {} total · {} new · {} kept",
+                                    notice.counts.total,
+                                    notice.counts.unhandled,
+                                    notice.counts.kept
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(TEXT_MUTED_135),
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(
+                                    "Connect the drive to view full-resolution photos, edit, or run :cache-drive for offline previews.",
+                                )
+                                .size(12.5)
+                                .color(SKY_ACCENT),
+                            );
+                        });
+                    });
+                    return;
+                }
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(rect.height() * 0.25);

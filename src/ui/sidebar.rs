@@ -2,13 +2,15 @@ use std::path::{Path, PathBuf};
 
 use egui::{Color32, Panel, RichText, ScrollArea, Sense, Stroke, vec2};
 
+use super::sidebar_tree::{FuzzyShootMatch, SidebarRowKind, SidebarTarget, SidebarTreeRow};
 use super::theme::{
     AMBER_DEEP, COMMAND_GREEN, FOCUS_BLUE, PILL_ACTIVE_BG, SKY_ACCENT, SLATE_MUTED, TEXT_LIGHT_205,
     TEXT_MUTED_115, TEXT_MUTED_130, TEXT_MUTED_135,
 };
 use crate::ingest::detect::DetectedIngestSource;
 use crate::shoot::ShootCounts;
-use crate::shoot::library::{DriveStatus, LibraryDriveState};
+use crate::shoot::library::DriveStatus;
+use crate::shoot::library::LibraryDriveState;
 
 /// Actions requested by user interaction in the library sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +18,10 @@ pub enum SidebarAction {
     None,
     OpenShoot(PathBuf),
     OpenIngestSource(PathBuf),
+    ToggleNode(SidebarTarget),
+    StartFilter,
+    ClearFilter,
+    JumpToShoot(PathBuf),
     RefreshLibrary,
     Collapse,
 }
@@ -74,26 +80,37 @@ pub fn format_shoot_counts_label(counts: &ShootCounts) -> String {
 /// Borrowed view state passed to [`show_library_sidebar`].
 pub struct LibrarySidebarInput<'a> {
     pub drives: &'a [LibraryDriveState],
+    pub tree_rows: &'a [SidebarTreeRow],
     pub detected_sources: &'a [DetectedIngestSource],
     pub active_ingest_source: Option<&'a Path>,
-    pub selected_source_path: Option<&'a Path>,
     pub active_shoot_root: Option<&'a Path>,
-    pub selected_shoot_path: Option<&'a Path>,
+    pub active_offline_shoot: Option<&'a Path>,
+    pub selected_target: Option<&'a SidebarTarget>,
+    pub filter_active: bool,
+    pub filter_query: &'a str,
+    pub filter_selected_idx: usize,
+    pub fuzzy_matches: &'a [FuzzyShootMatch],
     pub sidebar_focused: bool,
     pub scroll_to_selected: bool,
     pub config_path: &'a Path,
     pub library_scanning: bool,
 }
 
-/// Renders the collapsible library sidebar listing detected sources, configured drives, and shoot summaries.
+/// Renders the collapsible library sidebar with detected sources, fuzzy shoot jump, and
+/// collapsible directory tree (**Library Root** → directories → leaf **Shoots**).
 pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) -> SidebarAction {
     let LibrarySidebarInput {
         drives,
+        tree_rows,
         detected_sources,
         active_ingest_source,
-        selected_source_path,
         active_shoot_root,
-        selected_shoot_path,
+        active_offline_shoot,
+        selected_target,
+        filter_active,
+        filter_query,
+        filter_selected_idx,
+        fuzzy_matches,
         sidebar_focused,
         scroll_to_selected,
         config_path,
@@ -121,9 +138,16 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                             .size(12.0)
                             .color(header_color),
                     );
-                    if sidebar_focused {
+                    if filter_active {
                         ui.label(
-                            RichText::new("[j/k · Enter]")
+                            RichText::new("[↑/↓ · Enter · Esc]")
+                                .monospace()
+                                .size(9.5)
+                                .color(SKY_ACCENT),
+                        );
+                    } else if sidebar_focused {
+                        ui.label(
+                            RichText::new("[j/k/h/l · /]")
                                 .monospace()
                                 .size(10.0)
                                 .color(SKY_ACCENT),
@@ -152,7 +176,88 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
             );
             ui.separator();
 
-            if drives.is_empty() && detected_sources.is_empty() {
+            if !drives.is_empty() || filter_active {
+                let bar_w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 22.0), Sense::click());
+                let bg = if filter_active {
+                    Color32::from_rgb(28, 36, 48)
+                } else if resp.hovered() {
+                    Color32::from_rgb(30, 35, 44)
+                } else {
+                    Color32::from_rgb(24, 28, 34)
+                };
+                let stroke = if filter_active {
+                    Stroke::new(1.5, FOCUS_BLUE)
+                } else {
+                    Stroke::new(1.0, Color32::from_rgb(52, 60, 74))
+                };
+                ui.painter().rect_filled(rect, 4.0, bg);
+                ui.painter()
+                    .rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+
+                let font = egui::FontId::monospace(11.5);
+                if filter_active {
+                    let display = if filter_query.is_empty() {
+                        "/ type to filter shoots…".to_string()
+                    } else {
+                        format!("/ {filter_query}▌")
+                    };
+                    let color = if filter_query.is_empty() {
+                        TEXT_MUTED_130
+                    } else {
+                        Color32::WHITE
+                    };
+                    let clear_w = 20.0;
+                    let text_clip = egui::Rect::from_min_max(
+                        rect.min,
+                        egui::pos2((rect.max.x - clear_w).max(rect.min.x), rect.max.y),
+                    );
+                    ui.painter().with_clip_rect(text_clip).text(
+                        rect.left_center() + vec2(6.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        display,
+                        font,
+                        color,
+                    );
+                    let clear_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.max.x - clear_w, rect.min.y),
+                        rect.max,
+                    );
+                    let clear_resp = ui.interact(
+                        clear_rect,
+                        ui.id().with("sidebar_filter_clear"),
+                        Sense::click(),
+                    );
+                    ui.painter().text(
+                        clear_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        egui::FontId::monospace(13.0),
+                        if clear_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            TEXT_MUTED_135
+                        },
+                    );
+                    if clear_resp.on_hover_text("Clear filter (Esc)").clicked() {
+                        action = SidebarAction::ClearFilter;
+                    }
+                } else {
+                    ui.painter().text(
+                        rect.left_center() + vec2(6.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        "/ Filter shoots…",
+                        font,
+                        TEXT_MUTED_130,
+                    );
+                    if resp.on_hover_text("Fuzzy jump to shoot (/ or :jump)").clicked() {
+                        action = SidebarAction::StartFilter;
+                    }
+                }
+                ui.add_space(4.0);
+            }
+
+            if drives.is_empty() && detected_sources.is_empty() && !filter_active {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("No [[library_roots]] configured.")
@@ -179,7 +284,8 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                 return;
             }
 
-            if !drives.is_empty()
+            if !filter_active
+                && !drives.is_empty()
                 && let Some(active) = active_shoot_root
             {
                 let in_library = drives
@@ -208,6 +314,126 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if filter_active {
+                        if fuzzy_matches.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(if filter_query.trim().is_empty() {
+                                    "No shoots indexed."
+                                } else {
+                                    "No shoots match filter."
+                                })
+                                .size(11.5)
+                                .color(TEXT_MUTED_130),
+                            );
+                            return;
+                        }
+                        let clamped = filter_selected_idx.min(fuzzy_matches.len() - 1);
+                        for (idx, m) in fuzzy_matches.iter().enumerate() {
+                            let is_selected = idx == clamped;
+                            let counts_label = if m.offline {
+                                format!("[off] {}", format_shoot_counts_label(&m.counts))
+                            } else {
+                                format_shoot_counts_label(&m.counts)
+                            };
+                            let row_w = ui.available_width();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
+                            if is_selected && scroll_to_selected {
+                                resp.scroll_to_me(None);
+                            }
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            if is_selected {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    Color32::from_rgb(36, 46, 62),
+                                );
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    4.0,
+                                    Stroke::new(1.5, FOCUS_BLUE),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    Color32::from_rgb(32, 37, 46),
+                                );
+                            }
+
+                            let text_color = if m.offline {
+                                Color32::from_gray(145)
+                            } else {
+                                TEXT_LIGHT_205
+                            };
+                            let badge_color = if m.offline {
+                                AMBER_DEEP
+                            } else if m.counts.unhandled > 0 {
+                                SKY_ACCENT
+                            } else {
+                                COMMAND_GREEN
+                            };
+                            let count_font = egui::FontId::monospace(10.5);
+                            let name_font = egui::FontId::monospace(11.5);
+                            let count_galley = ui.painter().layout_no_wrap(
+                                counts_label,
+                                count_font,
+                                badge_color,
+                            );
+                            let pad = 6.0;
+                            let gap = 6.0;
+                            let count_x = (rect.max.x - pad - count_galley.size().x).max(rect.min.x);
+                            let name_max_w = (count_x - gap - (rect.min.x + pad)).max(0.0);
+                            let display_name = truncate_text_to_width(
+                                ui.painter(),
+                                &m.rel_path,
+                                &name_font,
+                                name_max_w,
+                            );
+                            let name_clip = egui::Rect::from_min_max(
+                                rect.min,
+                                egui::pos2((count_x - gap).max(rect.min.x), rect.max.y),
+                            );
+                            ui.painter().with_clip_rect(name_clip).text(
+                                rect.left_center() + vec2(pad, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                display_name,
+                                name_font,
+                                text_color,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(count_x, rect.center().y - 0.5 * count_galley.size().y),
+                                count_galley,
+                                badge_color,
+                            );
+
+                            let tooltip = format!(
+                                "{}: {}\n{}\ntotal: {} | new: {} | kept: {} | rejected: {} | trash: {}{}",
+                                m.drive_name,
+                                m.rel_path,
+                                m.abs_path.display(),
+                                m.counts.total,
+                                m.counts.unhandled,
+                                m.counts.kept,
+                                m.counts.rejected,
+                                m.counts.trashed,
+                                if m.offline {
+                                    "\n(Drive offline — read-only)"
+                                } else {
+                                    ""
+                                }
+                            );
+                            if resp.on_hover_text(tooltip).clicked() {
+                                action = SidebarAction::JumpToShoot(m.abs_path.clone());
+                            }
+                        }
+                        return;
+                    }
+
                     if !detected_sources.is_empty() {
                         ui.add_space(2.0);
                         ui.label(
@@ -220,7 +446,9 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                             let is_active =
                                 active_ingest_source.is_some_and(|p| p == source.root_path);
                             let is_selected = sidebar_focused
-                                && selected_source_path.is_some_and(|p| p == source.root_path);
+                                && selected_target.is_some_and(|t| {
+                                    matches!(t, SidebarTarget::IngestSource(p) if p == &source.root_path)
+                                });
                             let badge = if source.video_count > 0 {
                                 format!("{} +V", source.photo_count)
                             } else {
@@ -238,29 +466,7 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                 continue;
                             }
 
-                            if is_active {
-                                ui.painter().rect_filled(rect, 4.0, PILL_ACTIVE_BG);
-                            } else if is_selected {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    4.0,
-                                    Color32::from_rgb(36, 46, 62),
-                                );
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    4.0,
-                                    Color32::from_rgb(32, 37, 46),
-                                );
-                            }
-                            if is_selected {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    4.0,
-                                    Stroke::new(1.5, FOCUS_BLUE),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
+                            paint_row_bg(ui.painter(), rect, is_active, is_selected, resp.hovered());
 
                             let text_color = if is_active {
                                 Color32::WHITE
@@ -273,35 +479,15 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                 TEXT_MUTED_130
                             };
 
-                            let count_font = egui::FontId::monospace(11.0);
-                            let name_font = egui::FontId::monospace(12.0);
-                            let count_galley =
-                                ui.painter().layout_no_wrap(badge, count_font, count_color);
-                            let pad = 8.0;
-                            let gap = 8.0;
-                            let count_x = (rect.max.x - pad - count_galley.size().x).max(rect.min.x);
-                            let name_max_w = (count_x - gap - (rect.min.x + pad)).max(0.0);
-                            let display_name = truncate_text_to_width(
+                            paint_label_and_badge(
                                 ui.painter(),
+                                rect,
+                                8.0,
                                 &source.label,
-                                &name_font,
-                                name_max_w,
-                            );
-
-                            let name_clip = egui::Rect::from_min_max(
-                                rect.min,
-                                egui::pos2((count_x - gap).max(rect.min.x), rect.max.y),
-                            );
-                            ui.painter().with_clip_rect(name_clip).text(
-                                rect.left_center() + vec2(pad, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                &display_name,
-                                name_font,
+                                egui::FontId::monospace(12.0),
                                 text_color,
-                            );
-                            ui.painter().galley(
-                                egui::pos2(count_x, rect.center().y - 0.5 * count_galley.size().y),
-                                count_galley,
+                                badge,
+                                egui::FontId::monospace(11.0),
                                 count_color,
                             );
 
@@ -312,8 +498,7 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                 source.photo_count,
                                 source.video_count,
                             );
-                            let resp = resp.on_hover_text(tooltip);
-                            if resp.clicked() {
+                            if resp.on_hover_text(tooltip).clicked() {
                                 action = SidebarAction::OpenIngestSource(source.root_path.clone());
                             }
                         }
@@ -336,173 +521,189 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                         return;
                     }
 
-                    for drive in drives {
-                        let is_offline = drive.status == DriveStatus::Offline;
-                        ui.add_space(4.0);
-                        egui::Sides::new().shrink_left().show(
-                            ui,
-                            |ui| {
-                                let name_color = if is_offline {
-                                    Color32::from_gray(120)
-                                } else {
-                                    Color32::from_gray(230)
-                                };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&drive.name).strong().color(name_color),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(drive.root_path.display().to_string());
-                            },
-                            |ui| {
-                                if is_offline {
-                                    ui.label(
-                                        RichText::new("[offline]")
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(AMBER_DEEP),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new(format!("({})", drive.shoots.len()))
-                                            .size(11.0)
-                                            .color(TEXT_MUTED_130),
-                                    );
-                                }
-                            },
-                        );
+                    for row in tree_rows {
+                        let is_selected =
+                            sidebar_focused && selected_target.is_some_and(|t| t == &row.target);
+                        let indent = 6.0 + (row.depth as f32) * 14.0;
+                        let row_w = ui.available_width();
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
 
-                        if drive.shoots.is_empty() {
-                            let empty_msg = if is_offline {
-                                "  (offline — no cached shoots)"
-                            } else {
-                                "  (no shoots found)"
-                            };
-                            ui.label(
-                                RichText::new(empty_msg)
-                                    .size(11.5)
-                                    .color(TEXT_MUTED_115),
-                            );
-                            continue;
+                        if is_selected && scroll_to_selected {
+                            resp.scroll_to_me(None);
+                        }
+                        if ui.is_rect_visible(rect) {
+                            match &row.kind {
+                                SidebarRowKind::LibraryRoot {
+                                    name,
+                                    root_path,
+                                    status,
+                                    shoot_count,
+                                    expanded,
+                                } => {
+                                    let is_offline = *status == DriveStatus::Offline;
+                                    paint_row_bg(
+                                        ui.painter(),
+                                        rect,
+                                        false,
+                                        is_selected,
+                                        resp.hovered(),
+                                    );
+                                    let chevron = if *expanded { "▾" } else { "▸" };
+                                    let label = format!("{chevron} {name}");
+                                    let name_color = if is_offline {
+                                        Color32::from_gray(120)
+                                    } else {
+                                        Color32::from_gray(230)
+                                    };
+                                    let (badge, badge_color) = if is_offline {
+                                        ("[offline]".to_string(), AMBER_DEEP)
+                                    } else {
+                                        (format!("({shoot_count})"), TEXT_MUTED_130)
+                                    };
+                                    paint_label_and_badge(
+                                        ui.painter(),
+                                        rect,
+                                        indent,
+                                        &label,
+                                        egui::FontId::proportional(12.5),
+                                        name_color,
+                                        badge,
+                                        egui::FontId::monospace(10.5),
+                                        badge_color,
+                                    );
+                                    let tooltip = if is_offline {
+                                        format!(
+                                            "{} (offline)\n{}\nClick or Enter to expand cached shoots",
+                                            name,
+                                            root_path.display()
+                                        )
+                                    } else {
+                                        format!("{}\n{}", name, root_path.display())
+                                    };
+                                    if resp.on_hover_text(tooltip).clicked() {
+                                        action = SidebarAction::ToggleNode(row.target.clone());
+                                    }
+                                }
+                                SidebarRowKind::Directory {
+                                    root_path,
+                                    rel_dir,
+                                    name,
+                                    offline,
+                                    shoot_count,
+                                    expanded,
+                                } => {
+                                    paint_row_bg(
+                                        ui.painter(),
+                                        rect,
+                                        false,
+                                        is_selected,
+                                        resp.hovered(),
+                                    );
+                                    let chevron = if *expanded { "▾" } else { "▸" };
+                                    let label = format!("{chevron} {name}/");
+                                    let name_color = if *offline {
+                                        Color32::from_gray(120)
+                                    } else {
+                                        TEXT_LIGHT_205
+                                    };
+                                    paint_label_and_badge(
+                                        ui.painter(),
+                                        rect,
+                                        indent,
+                                        &label,
+                                        egui::FontId::monospace(12.0),
+                                        name_color,
+                                        format!("({shoot_count})"),
+                                        egui::FontId::monospace(10.5),
+                                        TEXT_MUTED_130,
+                                    );
+                                    let tooltip = format!(
+                                        "{rel_dir}/\n{}\n{shoot_count} shoot(s)",
+                                        root_path.join(rel_dir).display()
+                                    );
+                                    if resp.on_hover_text(tooltip).clicked() {
+                                        action = SidebarAction::ToggleNode(row.target.clone());
+                                    }
+                                }
+                                SidebarRowKind::Shoot {
+                                    drive_name,
+                                    rel_path,
+                                    abs_path,
+                                    label,
+                                    counts,
+                                    offline,
+                                    ..
+                                } => {
+                                    let is_active =
+                                        active_shoot_root.is_some_and(|p| p == abs_path)
+                                            || active_offline_shoot.is_some_and(|p| p == abs_path);
+                                    paint_row_bg(
+                                        ui.painter(),
+                                        rect,
+                                        is_active,
+                                        is_selected,
+                                        resp.hovered(),
+                                    );
+                                    let text_color = if is_active {
+                                        Color32::WHITE
+                                    } else if *offline {
+                                        Color32::from_gray(135)
+                                    } else {
+                                        TEXT_LIGHT_205
+                                    };
+                                    let count_color = if *offline {
+                                        Color32::from_gray(115)
+                                    } else if counts.unhandled > 0 {
+                                        SKY_ACCENT
+                                    } else {
+                                        COMMAND_GREEN
+                                    };
+                                    paint_label_and_badge(
+                                        ui.painter(),
+                                        rect,
+                                        indent + 4.0,
+                                        label,
+                                        egui::FontId::monospace(12.0),
+                                        text_color,
+                                        format_shoot_counts_label(counts),
+                                        egui::FontId::monospace(11.0),
+                                        count_color,
+                                    );
+                                    let tooltip = format!(
+                                        "{rel_path}\n{}\ntotal: {} | new: {} | kept: {} | rejected: {} | trash: {}{}",
+                                        abs_path.display(),
+                                        counts.total,
+                                        counts.unhandled,
+                                        counts.kept,
+                                        counts.rejected,
+                                        counts.trashed,
+                                        if *offline {
+                                            format!("\n(Drive '{drive_name}' offline — read-only)")
+                                        } else {
+                                            String::new()
+                                        }
+                                    );
+                                    if resp.on_hover_text(tooltip).clicked() {
+                                        action = SidebarAction::OpenShoot(abs_path.clone());
+                                    }
+                                }
+                            }
                         }
 
-                        for shoot in &drive.shoots {
-                            let is_active =
-                                active_shoot_root.is_some_and(|p| p == shoot.abs_path);
-                            let is_selected = !is_offline
-                                && sidebar_focused
-                                && selected_shoot_path.is_some_and(|p| p == shoot.abs_path);
-                            let counts_label = format_shoot_counts_label(&shoot.counts);
-
-                            let row_w = ui.available_width();
-                            let (rect, resp) = ui.allocate_exact_size(
-                                vec2(row_w, 24.0),
-                                if is_offline {
-                                    Sense::hover()
-                                } else {
-                                    Sense::click()
-                                },
-                            );
-
-                            if is_selected && scroll_to_selected {
-                                resp.scroll_to_me(None);
-                            }
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
-
-                            if is_active {
-                                ui.painter().rect_filled(rect, 4.0, PILL_ACTIVE_BG);
-                            } else if is_selected {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    4.0,
-                                    Color32::from_rgb(36, 46, 62),
-                                );
-                            } else if !is_offline && resp.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    4.0,
-                                    Color32::from_rgb(32, 37, 46),
-                                );
-                            }
-                            if is_selected {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    4.0,
-                                    Stroke::new(1.5, FOCUS_BLUE),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-
-                            let text_color = if is_offline {
-                                Color32::from_gray(110)
-                            } else if is_active {
-                                Color32::WHITE
+                        if let SidebarRowKind::LibraryRoot {
+                            status,
+                            shoot_count: 0,
+                            expanded: true,
+                            ..
+                        } = &row.kind
+                        {
+                            let msg = if *status == DriveStatus::Offline {
+                                "    (offline — no cached shoots)"
                             } else {
-                                TEXT_LIGHT_205
+                                "    (no shoots found)"
                             };
-
-                            let count_color = if is_offline {
-                                Color32::from_gray(95)
-                            } else if shoot.counts.unhandled > 0 {
-                                SKY_ACCENT
-                            } else {
-                                COMMAND_GREEN
-                            };
-
-                            let count_font = egui::FontId::monospace(11.0);
-                            let name_font = egui::FontId::monospace(12.0);
-                            let count_galley = ui.painter().layout_no_wrap(
-                                counts_label.clone(),
-                                count_font,
-                                count_color,
-                            );
-                            let pad = 8.0;
-                            let gap = 8.0;
-                            let count_x = (rect.max.x - pad - count_galley.size().x).max(rect.min.x);
-                            let name_max_w = (count_x - gap - (rect.min.x + pad)).max(0.0);
-                            let display_name = truncate_text_to_width(
-                                ui.painter(),
-                                &shoot.rel_path,
-                                &name_font,
-                                name_max_w,
-                            );
-
-                            let name_clip = egui::Rect::from_min_max(
-                                rect.min,
-                                egui::pos2((count_x - gap).max(rect.min.x), rect.max.y),
-                            );
-                            ui.painter().with_clip_rect(name_clip).text(
-                                rect.left_center() + vec2(pad, 0.0),
-                                egui::Align2::LEFT_CENTER,
-                                &display_name,
-                                name_font,
-                                text_color,
-                            );
-                            ui.painter().galley(
-                                egui::pos2(count_x, rect.center().y - 0.5 * count_galley.size().y),
-                                count_galley,
-                                count_color,
-                            );
-
-                            let tooltip = format!(
-                                "{}\n{}\ntotal: {} | new: {} | kept: {} | rejected: {} | trash: {}{}",
-                                shoot.rel_path,
-                                shoot.abs_path.display(),
-                                shoot.counts.total,
-                                shoot.counts.unhandled,
-                                shoot.counts.kept,
-                                shoot.counts.rejected,
-                                shoot.counts.trashed,
-                                if is_offline { "\n(Drive offline)" } else { "" }
-                            );
-                            let resp = resp.on_hover_text(tooltip);
-
-                            if !is_offline && resp.clicked() {
-                                action = SidebarAction::OpenShoot(shoot.abs_path.clone());
-                            }
+                            ui.label(RichText::new(msg).size(11.0).color(TEXT_MUTED_115));
                         }
                     }
                 });
@@ -511,9 +712,72 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
     action
 }
 
+fn paint_row_bg(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    is_active: bool,
+    is_selected: bool,
+    hovered: bool,
+) {
+    if is_active {
+        painter.rect_filled(rect, 4.0, PILL_ACTIVE_BG);
+    } else if is_selected {
+        painter.rect_filled(rect, 4.0, Color32::from_rgb(36, 46, 62));
+    } else if hovered {
+        painter.rect_filled(rect, 4.0, Color32::from_rgb(32, 37, 46));
+    }
+    if is_selected {
+        painter.rect_stroke(
+            rect,
+            4.0,
+            Stroke::new(1.5, FOCUS_BLUE),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_label_and_badge(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    left_pad: f32,
+    label: &str,
+    name_font: egui::FontId,
+    name_color: Color32,
+    badge: String,
+    badge_font: egui::FontId,
+    badge_color: Color32,
+) {
+    let badge_galley = painter.layout_no_wrap(badge, badge_font, badge_color);
+    let right_pad = 8.0;
+    let gap = 8.0;
+    let badge_x = (rect.max.x - right_pad - badge_galley.size().x).max(rect.min.x);
+    let name_max_w = (badge_x - gap - (rect.min.x + left_pad)).max(0.0);
+    let display_name = truncate_text_to_width(painter, label, &name_font, name_max_w);
+    let name_clip = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2((badge_x - gap).max(rect.min.x), rect.max.y),
+    );
+    painter.with_clip_rect(name_clip).text(
+        rect.left_center() + vec2(left_pad, 0.0),
+        egui::Align2::LEFT_CENTER,
+        display_name,
+        name_font,
+        name_color,
+    );
+    painter.galley(
+        egui::pos2(badge_x, rect.center().y - 0.5 * badge_galley.size().y),
+        badge_galley,
+        badge_color,
+    );
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::ui::sidebar_tree::{build_visible_sidebar_rows, fuzzy_match_shoots};
 
     #[test]
     fn format_shoot_counts_label_shows_unhandled_and_kept() {
@@ -550,6 +814,13 @@ mod tests {
                 },
             }],
         }];
+        let mut expanded = HashSet::new();
+        expanded.insert(SidebarTarget::LibraryRoot(PathBuf::from("/mnt/usb2026")));
+        expanded.insert(SidebarTarget::Directory {
+            root_path: PathBuf::from("/mnt/usb2026"),
+            rel_dir: "2026".into(),
+        });
+        let rows = build_visible_sidebar_rows(&drives, &expanded);
 
         let mut truncated_val = String::new();
         let mut measured_w = 0.0;
@@ -573,11 +844,16 @@ mod tests {
                     ui,
                     &LibrarySidebarInput {
                         drives: &drives,
+                        tree_rows: &rows,
                         detected_sources: &[],
                         active_ingest_source: None,
-                        selected_source_path: None,
                         active_shoot_root: None,
-                        selected_shoot_path: None,
+                        active_offline_shoot: None,
+                        selected_target: None,
+                        filter_active: false,
+                        filter_query: "",
+                        filter_selected_idx: 0,
+                        fuzzy_matches: &[],
                         sidebar_focused: false,
                         scroll_to_selected: false,
                         config_path: Path::new("config.toml"),
@@ -651,6 +927,7 @@ mod tests {
                 video_count: 0,
             },
         ];
+        let target = SidebarTarget::IngestSource(PathBuf::from("/media/EOS_DIGITAL"));
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -664,11 +941,16 @@ mod tests {
                     ui,
                     &LibrarySidebarInput {
                         drives: &[],
+                        tree_rows: &[],
                         detected_sources: &sources,
                         active_ingest_source: None,
-                        selected_source_path: Some(Path::new("/media/EOS_DIGITAL")),
                         active_shoot_root: None,
-                        selected_shoot_path: None,
+                        active_offline_shoot: None,
+                        selected_target: Some(&target),
+                        filter_active: false,
+                        filter_query: "",
+                        filter_selected_idx: 0,
+                        fuzzy_matches: &[],
                         sidebar_focused: true,
                         scroll_to_selected: true,
                         config_path: Path::new("config.toml"),
@@ -691,5 +973,139 @@ mod tests {
         assert!(texts.contains("SOURCES"), "texts={texts}");
         assert!(texts.contains("EOS_DIGITAL"), "texts={texts}");
         assert!(texts.contains("42 +V"), "texts={texts}");
+    }
+
+    #[test]
+    fn sidebar_renders_tree_hierarchy_offline_root_and_fuzzy_filter_results() {
+        use crate::shoot::library::ShootSummary;
+
+        let ctx = egui::Context::default();
+        let drives = vec![
+            LibraryDriveState {
+                name: "Main".into(),
+                root_path: PathBuf::from("/lib"),
+                status: DriveStatus::Online,
+                shoots: vec![ShootSummary {
+                    rel_path: "2026/2026-12-22-lofoten".into(),
+                    abs_path: PathBuf::from("/lib/2026/2026-12-22-lofoten"),
+                    counts: ShootCounts {
+                        total: 7,
+                        unhandled: 4,
+                        kept: 3,
+                        rejected: 0,
+                        trashed: 0,
+                    },
+                }],
+            },
+            LibraryDriveState {
+                name: "Archive2019".into(),
+                root_path: PathBuf::from("/archive2019"),
+                status: DriveStatus::Offline,
+                shoots: vec![ShootSummary {
+                    rel_path: "2019/2019-08-01-alps".into(),
+                    abs_path: PathBuf::from("/archive2019/2019/2019-08-01-alps"),
+                    counts: ShootCounts::default(),
+                }],
+            },
+        ];
+        let mut expanded = HashSet::new();
+        expanded.insert(SidebarTarget::LibraryRoot(PathBuf::from("/lib")));
+        let rows = build_visible_sidebar_rows(&drives, &expanded);
+
+        let collect_texts = |out: &mut egui::FullOutput| -> String {
+            let s = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            out.textures_delta.clear();
+            s
+        };
+
+        let mut tree_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(264.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_library_sidebar(
+                    ui,
+                    &LibrarySidebarInput {
+                        drives: &drives,
+                        tree_rows: &rows,
+                        detected_sources: &[],
+                        active_ingest_source: None,
+                        active_shoot_root: None,
+                        active_offline_shoot: None,
+                        selected_target: None,
+                        filter_active: false,
+                        filter_query: "",
+                        filter_selected_idx: 0,
+                        fuzzy_matches: &[],
+                        sidebar_focused: true,
+                        scroll_to_selected: false,
+                        config_path: Path::new("config.toml"),
+                        library_scanning: false,
+                    },
+                );
+            },
+        );
+        let tree_texts = collect_texts(&mut tree_out);
+        assert!(tree_texts.contains("Main"), "tree_texts={tree_texts}");
+        assert!(tree_texts.contains("2026/"), "tree_texts={tree_texts}");
+        assert!(tree_texts.contains("[offline]"), "tree_texts={tree_texts}");
+        assert!(
+            !tree_texts.contains("2026-12-22-lofoten"),
+            "leaf should stay hidden when 2026/ is collapsed: {tree_texts}"
+        );
+
+        let matches = fuzzy_match_shoots(&drives, "alps");
+        let mut filter_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(264.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_library_sidebar(
+                    ui,
+                    &LibrarySidebarInput {
+                        drives: &drives,
+                        tree_rows: &rows,
+                        detected_sources: &[],
+                        active_ingest_source: None,
+                        active_shoot_root: None,
+                        active_offline_shoot: None,
+                        selected_target: None,
+                        filter_active: true,
+                        filter_query: "alps",
+                        filter_selected_idx: 0,
+                        fuzzy_matches: &matches,
+                        sidebar_focused: true,
+                        scroll_to_selected: true,
+                        config_path: Path::new("config.toml"),
+                        library_scanning: false,
+                    },
+                );
+            },
+        );
+        let filter_texts = collect_texts(&mut filter_out);
+        assert!(
+            filter_texts.contains("/ alps"),
+            "filter_texts={filter_texts}"
+        );
+        assert!(
+            filter_texts.contains("2019-08-01-alps"),
+            "filter_texts={filter_texts}"
+        );
     }
 }

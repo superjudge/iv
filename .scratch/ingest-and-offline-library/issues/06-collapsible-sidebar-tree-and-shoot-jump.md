@@ -4,11 +4,11 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] The sidebar renders each configured **Library Root** as a top-level tree node expanding through intermediate directory levels derived from each shoot's `rel_path` (e.g., `2020/`, `2021/`, `2026/`) down to leaf **Shoots** showing `<unhandled> / <kept>` counts.
-- [ ] Online **Library Roots** start expanded one level (showing top-level grouping directories); `[offline]` **Library Roots** start collapsed and dimmed with an `[offline]` badge, yet remain expandable and navigable.
-- [ ] Vi navigation in the focused sidebar supports `j`/`k` across visible rows, `Enter`/`l` to expand a collapsed node or open a leaf **Shoot** (`Enter` hides the sidebar and `l` keeps it open, matching existing behavior), and `h` to collapse an expanded node or jump to its parent.
-- [ ] Selecting an offline **Shoot** displays a clear read-only notice naming which **Library Root** is disconnected (ready to be upgraded to cached preview browsing by Ticket 07).
-- [ ] A quick fuzzy filter/jump lets users narrow and jump directly to any **Shoot** by path, date, or name across online and offline **Library Roots**.
-- [ ] Pure **UI Session** and sidebar rendering tests cover tree building, expand/collapse state, Vi navigation, fuzzy jump, and offline node interaction, and `just verify` passes.
+- [x] The sidebar renders each configured **Library Root** as a top-level tree node expanding through intermediate directory levels derived from each shoot's `rel_path` (e.g., `2020/`, `2021/`, `2026/`) down to leaf **Shoots** showing `<unhandled> / <kept>` counts.
+- [x] Online **Library Roots** start expanded one level (showing top-level grouping directories); `[offline]` **Library Roots** start collapsed and dimmed with an `[offline]` badge, yet remain expandable and navigable.
+- [x] Vi navigation in the focused sidebar supports `j`/`k` across visible rows, `Enter`/`l` to expand a collapsed node or open a leaf **Shoot** (`Enter` hides the sidebar and `l` keeps it open, matching existing behavior), and `h` to collapse an expanded node or jump to its parent.
+- [x] Selecting an offline **Shoot** displays a clear read-only notice naming which **Library Root** is disconnected (ready to be upgraded to cached preview browsing by Ticket 07).
+- [x] A quick fuzzy filter/jump lets users narrow and jump directly to any **Shoot** by path, date, or name across online and offline **Library Roots**.
+- [x] Pure **UI Session** and sidebar rendering tests cover tree building, expand/collapse state, Vi navigation, fuzzy jump, and offline node interaction, and `just verify` passes.
