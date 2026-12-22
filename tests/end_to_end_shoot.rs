@@ -699,3 +699,185 @@ fn headless_iv_app_sidebar_tree_navigation_offline_notice_and_fuzzy_jump() {
     assert!(app.offline_shoot_notice().is_none());
     assert_eq!(app.active_photo().unwrap().stem, "B");
 }
+
+#[test]
+fn headless_iv_app_offline_cache_browsing_filters_readonly_guards_and_cache_wipe() {
+    use iv::shoot::offline_cache::{load_offline_shoot, photo_preview_filename, shoot_cache_id};
+
+    let tmp = TempDir::new().unwrap();
+    let cache_path = tmp.path().join("library_cache.json");
+    let drive_root = tmp.path().join("travel_ssd");
+    let shoot_dir = drive_root.join("2026/2026-12-22-trip");
+
+    write_file(
+        &shoot_dir.join("KEEP.JPG"),
+        &make_simple_rgb_jpeg(64, 48, "2026:12:22 09:00:00"),
+    );
+    write_file(
+        &shoot_dir.join("REJ.JPG"),
+        &make_simple_rgb_jpeg(64, 48, "2026:12:22 09:05:00"),
+    );
+    write_file(
+        &shoot_dir.join("RAW.RAF"),
+        &make_minimal_fuji_raf(&make_simple_rgb_jpeg(48, 36, "2026:12:22 09:10:00")),
+    );
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "TravelSSD".into(),
+            path: drive_root.clone(),
+            ingest_default: false,
+        }],
+        ..Default::default()
+    };
+
+    let _ = scan_library(&cfg.library_roots, &cache_path);
+    let mut app = IvApp::new_headless(
+        Some(shoot_dir.clone()),
+        cfg.clone(),
+        None,
+        cache_path.clone(),
+    );
+    assert!(!app.is_offline_read_only());
+
+    // Passive caching generated WebP previews for all 3 photos (including RAW-only).
+    let cache_dir = app.offline_cache_dir().to_path_buf();
+    let previews_dir = cache_dir
+        .join("shoots")
+        .join(shoot_cache_id(&shoot_dir))
+        .join("previews");
+    let keep_webp = previews_dir.join(photo_preview_filename("keep"));
+    assert!(keep_webp.is_file());
+    assert!(previews_dir.join(photo_preview_filename("rej")).is_file());
+    assert!(previews_dir.join(photo_preview_filename("raw")).is_file());
+
+    let webp_bytes_before = std::fs::read(&keep_webp).unwrap();
+    let webp_mtime_before = std::fs::metadata(&keep_webp).unwrap().modified().unwrap();
+
+    // Mark KEEP (+0.8 EV) and REJ (Reject), flush manifest -> metadata synced WITHOUT re-encoding WebP.
+    let idx_keep = app
+        .shoot()
+        .unwrap()
+        .photos
+        .iter()
+        .position(|p| p.stem == "KEEP")
+        .unwrap();
+    app.apply_widget(iv::ui::session::WidgetEvent::GridClickPhoto(idx_keep));
+    app.apply_action(iv::ui::keymap::Action::AdjustExposure(0.8));
+    app.apply_action(iv::ui::keymap::Action::SetMark(Mark::Keep));
+    let idx_rej = app
+        .shoot()
+        .unwrap()
+        .photos
+        .iter()
+        .position(|p| p.stem == "REJ")
+        .unwrap();
+    app.apply_widget(iv::ui::session::WidgetEvent::GridClickPhoto(idx_rej));
+    app.apply_action(iv::ui::keymap::Action::SetMark(Mark::Reject));
+    app.flush_if_dirty();
+
+    assert_eq!(std::fs::read(&keep_webp).unwrap(), webp_bytes_before);
+    assert_eq!(
+        std::fs::metadata(&keep_webp).unwrap().modified().unwrap(),
+        webp_mtime_before
+    );
+    drop(app);
+
+    // Disconnect TravelSSD and reopen iv in library mode.
+    std::fs::remove_dir_all(&drive_root).unwrap();
+    let mut offline_app = IvApp::new_headless(None, cfg, None, cache_path);
+
+    let ctx = egui::Context::default();
+    let collect_texts = |app: &mut IvApp| -> String {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 640.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.show_ui(ui),
+        );
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        out.textures_delta.clear();
+        texts
+    };
+
+    // Jump to the offline shoot via '/' fuzzy jump.
+    offline_app.handle_key_event(key("/"));
+    for ch in ["t", "r", "i", "p"] {
+        offline_app.handle_key_event(key(ch));
+    }
+    offline_app.handle_key_event(key("Enter"));
+
+    assert!(offline_app.is_offline_read_only());
+    assert!(offline_app.offline_shoot_notice().is_none());
+    assert_eq!(offline_app.shoot().unwrap().photos.len(), 3);
+
+    // Render single + grid views with offline banner.
+    let single_texts = collect_texts(&mut offline_app);
+    assert!(
+        single_texts.contains("OFFLINE (READ-ONLY)"),
+        "single_texts={single_texts}"
+    );
+    assert!(
+        single_texts.contains("TravelSSD"),
+        "single_texts={single_texts}"
+    );
+    offline_app.handle_key_event(key("v"));
+    let _ = collect_texts(&mut offline_app);
+    offline_app.handle_key_event(key("v"));
+
+    // All 5 filters work offline; KEEP retains +0.8 EV cached edit.
+    offline_app.apply_action(iv::ui::keymap::Action::SetFilter(Filter::Kept));
+    let kept = offline_app.active_photo().unwrap();
+    assert_eq!(kept.stem, "KEEP");
+    assert!((kept.edit.exposure_ev - 0.8).abs() < 1e-4);
+    offline_app.apply_action(iv::ui::keymap::Action::SetFilter(Filter::Rejected));
+    assert_eq!(offline_app.active_photo().unwrap().stem, "REJ");
+    offline_app.apply_action(iv::ui::keymap::Action::SetFilter(Filter::Unhandled));
+    assert_eq!(offline_app.active_photo().unwrap().stem, "RAW");
+    offline_app.apply_action(iv::ui::keymap::Action::SetFilter(Filter::Trash));
+    assert!(offline_app.active_photo().is_none());
+    offline_app.apply_action(iv::ui::keymap::Action::SetFilter(Filter::Kept));
+
+    // Mutating operations are blocked cleanly offline and never write .iv.json.
+    offline_app.handle_key_event(key("x"));
+    offline_app.handle_key_event(key("+"));
+    offline_app.handle_key_event(key("c"));
+    offline_app.handle_key_event(key(" "));
+    offline_app.handle_key_event(key("x"));
+    offline_app.flush_if_dirty();
+    assert_eq!(offline_app.mode(), Mode::Normal);
+    assert_eq!(offline_app.active_photo().unwrap().mark, Mark::Keep);
+    assert!((offline_app.active_photo().unwrap().edit.exposure_ev - 0.8).abs() < 1e-4);
+    assert!(!drive_root.exists());
+
+    // Delete the entire offline cache directory; reopening shows uncached placeholder cleanly.
+    std::fs::remove_dir_all(&cache_dir).unwrap();
+    assert!(load_offline_shoot(&cache_dir, &shoot_dir).is_none());
+    offline_app.handle_key_event(key("/"));
+    for ch in ["t", "r", "i", "p"] {
+        offline_app.handle_key_event(key(ch));
+    }
+    offline_app.handle_key_event(key("Enter"));
+    assert!(!offline_app.is_offline_read_only());
+    let notice = offline_app
+        .offline_shoot_notice()
+        .expect("uncached placeholder notice expected");
+    assert_eq!(notice.drive_name, "TravelSSD");
+    let placeholder_texts = collect_texts(&mut offline_app);
+    assert!(
+        placeholder_texts.contains(":cache-drive"),
+        "placeholder_texts={placeholder_texts}"
+    );
+}

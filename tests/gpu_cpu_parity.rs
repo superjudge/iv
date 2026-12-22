@@ -796,3 +796,90 @@ fn egui_wgpu_callback_and_srgb_and_crop_context_render_correctly() {
         &ctx_bytes[corner_idx..corner_idx + 4]
     );
 }
+
+#[test]
+fn gpu_shader_renders_live_edits_on_cached_offline_webp_preview() {
+    use std::collections::BTreeMap;
+
+    use iv::decode::decode_photo_file;
+    use iv::model::{ExifSummary, FolderSlot, Mark};
+    use iv::shoot::offline_cache::{cache_shoot_previews, load_offline_shoot};
+    use iv::shoot::{PhotoItem, Shoot};
+    use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("offline_cache");
+    let shoot_dir = tmp.path().join("shoot");
+    std::fs::create_dir_all(&shoot_dir).unwrap();
+
+    let src = build_synthetic_image(64, 48);
+    let mut rgb = Vec::with_capacity(64 * 48 * 3);
+    for px in src.rgba.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let mut jpg_bytes = Vec::new();
+    let mut enc = Encoder::new(&mut jpg_bytes, 95);
+    enc.set_sampling_factor(SamplingFactor::F_1_1);
+    enc.encode(&rgb, 64, 48, ColorType::Rgb).unwrap();
+    let jpg_path = shoot_dir.join("IMG.JPG");
+    std::fs::write(&jpg_path, jpg_bytes).unwrap();
+
+    let edit = EditParams {
+        exposure_ev: 0.75,
+        black_point: 10.0 / 255.0,
+        rotate_90: 1,
+        ..Default::default()
+    };
+    let shoot = Shoot {
+        root: shoot_dir.clone(),
+        photos: vec![PhotoItem {
+            key: "img".into(),
+            stem: "IMG".into(),
+            jpeg_path: Some(jpg_path),
+            raw_path: None,
+            physical_folder: FolderSlot::Selected,
+            mark: Mark::Keep,
+            last_executed_folder: Some(FolderSlot::Selected),
+            mark_dirty: false,
+            capture_time: None,
+            exif: ExifSummary::default(),
+            edit,
+            exports: BTreeMap::new(),
+        }],
+        manifest_dirty: false,
+        had_manifest_on_disk: false,
+        stale_exports_to_clean: Vec::new(),
+    };
+
+    let stats = cache_shoot_previews(&cache_dir, Some(tmp.path()), &shoot, None);
+    assert_eq!(stats.generated, 1);
+
+    // Delete original source to ensure offline decoding reads the WebP preview only.
+    std::fs::remove_dir_all(&shoot_dir).unwrap();
+    let offline = load_offline_shoot(&cache_dir, &shoot_dir).unwrap();
+    let preview_path = offline.photos[0].display_path().unwrap();
+    let decoded_webp = decode_photo_file(preview_path).unwrap();
+    assert_eq!((decoded_webp.width, decoded_webp.height), (64, 48));
+
+    let cached_edit = offline.photos[0].edit;
+    let out_w = 48u32;
+    let out_h = 64u32;
+    let cpu = render_to_rgba(&decoded_webp, &cached_edit, 64);
+    assert_eq!((cpu.width, cpu.height), (out_w, out_h));
+
+    let Some(gpu) = render_offscreen_for_test(&decoded_webp, &cached_edit) else {
+        eprintln!("skipping GPU readback check: no adapter available");
+        return;
+    };
+    assert_eq!((gpu.width, gpu.height), (out_w, out_h));
+
+    let mut max_diff = 0u8;
+    for (a, b) in gpu.rgba.iter().zip(cpu.rgba.iter()) {
+        max_diff = max_diff.max(a.abs_diff(*b));
+    }
+    assert!(
+        max_diff <= 4,
+        "GPU vs CPU diff on offline WebP preview too high: max_diff={max_diff}"
+    );
+}

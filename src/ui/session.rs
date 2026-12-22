@@ -119,6 +119,10 @@ pub enum SessionCommand {
         path: PathBuf,
         hide_sidebar: bool,
     },
+    OpenOfflineShoot {
+        notice: OfflineShootNotice,
+        hide_sidebar: bool,
+    },
     OpenIngest {
         path: Option<PathBuf>,
     },
@@ -320,6 +324,14 @@ pub struct OfflineShootNotice {
     pub rel_path: String,
     pub abs_path: PathBuf,
     pub counts: ShootCounts,
+}
+
+/// Active read-only banner metadata when browsing a cached offline **Shoot**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineDriveBanner {
+    pub drive_name: String,
+    pub root_path: PathBuf,
+    pub rel_path: String,
 }
 
 struct SidebarState {
@@ -551,6 +563,7 @@ pub struct UiSession {
     detected_sources: Vec<DetectedIngestSource>,
     shoot: Option<Shoot>,
     offline_shoot_notice: Option<OfflineShootNotice>,
+    offline_drive_banner: Option<OfflineDriveBanner>,
     active_idx: Option<usize>,
     filter: Filter,
     mode: Mode,
@@ -588,6 +601,7 @@ impl UiSession {
             detected_sources: Vec::new(),
             shoot: None,
             offline_shoot_notice: None,
+            offline_drive_banner: None,
             active_idx: None,
             filter: Filter::All,
             mode: Mode::Normal,
@@ -791,6 +805,14 @@ impl UiSession {
 
     pub fn offline_shoot_notice(&self) -> Option<&OfflineShootNotice> {
         self.offline_shoot_notice.as_ref()
+    }
+
+    pub fn offline_drive_banner(&self) -> Option<&OfflineDriveBanner> {
+        self.offline_drive_banner.as_ref()
+    }
+
+    pub fn is_offline_read_only(&self) -> bool {
+        self.offline_drive_banner.is_some()
     }
 
     pub fn sidebar_tree_rows(&self) -> Vec<SidebarTreeRow> {
@@ -1235,25 +1257,32 @@ impl UiSession {
             }
             Action::EnterCrop => {
                 self.help_open = false;
-                match self.active_photo().map(|p| p.jpeg_path.is_some()) {
-                    Some(true) => {
-                        self.sidebar.focused = false;
-                        self.grid_view = false;
-                        effects.set_viewport(ViewportEffect::Reset);
-                        self.mode = Mode::Crop;
-                        self.key_router.clear_pending_input();
-                    }
-                    Some(false) => {
-                        self.mode = Mode::Normal;
-                        self.key_router.clear_pending_input();
-                        self.straighten_dragging = false;
-                        self.set_status("RAW-only photo: cropping disabled (no JPEG)", ctx.now);
-                    }
-                    None => {
-                        self.mode = Mode::Normal;
-                        self.key_router.clear_pending_input();
-                        self.straighten_dragging = false;
-                        self.set_status("No photo selected to crop", ctx.now);
+                if let Some(msg) = self.offline_readonly_status("edit") {
+                    self.mode = Mode::Normal;
+                    self.key_router.clear_pending_input();
+                    self.straighten_dragging = false;
+                    self.set_status(msg, ctx.now);
+                } else {
+                    match self.active_photo().map(|p| p.jpeg_path.is_some()) {
+                        Some(true) => {
+                            self.sidebar.focused = false;
+                            self.grid_view = false;
+                            effects.set_viewport(ViewportEffect::Reset);
+                            self.mode = Mode::Crop;
+                            self.key_router.clear_pending_input();
+                        }
+                        Some(false) => {
+                            self.mode = Mode::Normal;
+                            self.key_router.clear_pending_input();
+                            self.straighten_dragging = false;
+                            self.set_status("RAW-only photo: cropping disabled (no JPEG)", ctx.now);
+                        }
+                        None => {
+                            self.mode = Mode::Normal;
+                            self.key_router.clear_pending_input();
+                            self.straighten_dragging = false;
+                            self.set_status("No photo selected to crop", ctx.now);
+                        }
                     }
                 }
             }
@@ -1635,7 +1664,9 @@ impl UiSession {
                 } else {
                     self.active_idx = Some(idx);
                     self.exit_crop_if_uneditable();
-                    effects.cache.active_exif = true;
+                    if !self.is_offline_read_only() {
+                        effects.cache.active_exif = true;
+                    }
                     effects.cache.decode_window = true;
                 }
             }
@@ -1817,7 +1848,20 @@ impl UiSession {
         SessionEffects::default()
     }
 
+    fn offline_readonly_status(&self, action_verb: &str) -> Option<String> {
+        let banner = self.offline_drive_banner.as_ref()?;
+        Some(format!(
+            "Offline shoot ('{}') is read-only — connect {} to {action_verb}",
+            banner.drive_name,
+            banner.root_path.display()
+        ))
+    }
+
     fn request_auto_levels(&mut self, now: Instant, effects: &mut SessionEffects) {
+        if let Some(msg) = self.offline_readonly_status("edit") {
+            self.set_status(msg, now);
+            return;
+        }
         if self.execute.in_flight {
             self.set_status(
                 "Execute in progress; wait for completion before editing",
@@ -1837,6 +1881,10 @@ impl UiSession {
     }
 
     fn mark_active_photo(&mut self, mark: Mark, now: Instant, effects: &mut SessionEffects) {
+        if let Some(msg) = self.offline_readonly_status("cull") {
+            self.set_status(msg, now);
+            return;
+        }
         if self.execute.in_flight {
             self.set_status(
                 "Execute in progress; wait for completion before marking",
@@ -1915,7 +1963,7 @@ impl UiSession {
         if self.ingest.is_none() {
             self.sync_active_shoot_counts_into_drives();
             self.recompute_pending_count();
-            if self.active_idx().is_some() {
+            if self.active_idx().is_some() && !self.is_offline_read_only() {
                 effects.cache.active_exif = true;
             }
         }
@@ -1928,6 +1976,10 @@ impl UiSession {
         ctx: SessionCtx,
         mut f: impl FnMut(&mut EditParams, (u32, u32)),
     ) {
+        if let Some(msg) = self.offline_readonly_status("edit") {
+            self.set_status(msg, ctx.now);
+            return;
+        }
         if self.execute.in_flight {
             self.set_status(
                 "Execute in progress; wait for completion before editing",
@@ -1974,6 +2026,10 @@ impl UiSession {
     }
 
     fn set_active_edit_direct(&mut self, next: EditParams, now: Instant) {
+        if let Some(msg) = self.offline_readonly_status("edit") {
+            self.set_status(msg, now);
+            return;
+        }
         if self.execute.in_flight {
             self.set_status(
                 "Execute in progress; wait for completion before editing",
@@ -2047,7 +2103,7 @@ impl UiSession {
         self.ensure_active_in_filter();
         effects.set_viewport(ViewportEffect::Reset);
         self.scroll_grid_to_active = true;
-        if self.ingest.is_none() && self.active_idx().is_some() {
+        if self.ingest.is_none() && self.active_idx().is_some() && !self.is_offline_read_only() {
             effects.cache.active_exif = true;
         }
         effects.cache.decode_window = true;
@@ -2075,7 +2131,7 @@ impl UiSession {
         effects.set_viewport(ViewportEffect::Reset);
         self.scroll_grid_to_active = true;
         self.exit_crop_if_uneditable();
-        if self.ingest.is_none() {
+        if self.ingest.is_none() && !self.is_offline_read_only() {
             effects.cache.active_exif = true;
         }
         effects.cache.decode_window = true;
@@ -2098,7 +2154,7 @@ impl UiSession {
         effects.set_viewport(ViewportEffect::Reset);
         self.scroll_grid_to_active = true;
         self.exit_crop_if_uneditable();
-        if self.ingest.is_none() {
+        if self.ingest.is_none() && !self.is_offline_read_only() {
             effects.cache.active_exif = true;
         }
         effects.cache.decode_window = true;
@@ -2341,6 +2397,9 @@ impl UiSession {
     /// `Shoot` has unsaved changes.
     pub fn take_dirty_manifest(&mut self) -> Option<(PathBuf, Manifest)> {
         self.last_edit_at = None;
+        if self.is_offline_read_only() {
+            return None;
+        }
         let shoot = self.shoot.as_ref()?;
         if !shoot.manifest_dirty {
             return None;
@@ -2437,6 +2496,7 @@ impl UiSession {
 
         self.shoot = Some(shoot);
         self.offline_shoot_notice = None;
+        self.offline_drive_banner = None;
         self.active_idx = selected_idx;
         self.ingest = None;
         self.sidebar.focused = false;
@@ -2460,6 +2520,57 @@ impl UiSession {
         effects.cache.clear_full_decode_cache = switching_shoot;
         effects.cache.clear_grid_textures = true;
         effects.cache.active_exif = true;
+        effects.cache.decode_window = true;
+        effects.repaint = true;
+        effects
+    }
+
+    /// Adopts a cached offline **Shoot** for strictly read-only browsing with live GPU edits.
+    pub fn adopt_offline_shoot(
+        &mut self,
+        shoot: Shoot,
+        notice: OfflineShootNotice,
+        hide_sidebar: bool,
+        now: Instant,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let active_idx = (!shoot.photos.is_empty()).then_some(0);
+        self.shoot = Some(shoot);
+        self.active_idx = active_idx;
+        self.offline_shoot_notice = None;
+        self.offline_drive_banner = Some(OfflineDriveBanner {
+            drive_name: notice.drive_name.clone(),
+            root_path: notice.root_path.clone(),
+            rel_path: notice.rel_path,
+        });
+        self.ingest = None;
+        self.sidebar.focused = false;
+        self.clear_sidebar_filter();
+        if hide_sidebar {
+            self.sidebar.open = false;
+        }
+        self.lazy_exif_checked.clear();
+        self.exit_crop_mode();
+        self.filter = Filter::All;
+        self.grid_view = false;
+        self.last_edit_at = None;
+        self.clear_execute_feedback();
+        self.execute.pending_count = 0;
+        self.sync_sidebar_selection();
+        self.set_status(
+            format!(
+                "Browsing '{}' offline (read-only) — connect {} for full resolution or edits",
+                notice.drive_name,
+                notice.root_path.display()
+            ),
+            now,
+        );
+
+        effects.set_viewport(ViewportEffect::Reset);
+        effects.cache.reset_exif_scan = true;
+        effects.cache.bump_decode_generation = true;
+        effects.cache.clear_full_decode_cache = true;
+        effects.cache.clear_grid_textures = true;
         effects.cache.decode_window = true;
         effects.repaint = true;
         effects
@@ -2906,6 +3017,7 @@ impl UiSession {
             self.shoot = None;
             self.active_idx = None;
             self.ingest = None;
+            self.offline_drive_banner = None;
             self.offline_shoot_notice = Some(notice.clone());
             self.grid_view = false;
             self.exit_crop_mode();
@@ -2917,12 +3029,16 @@ impl UiSession {
             }
             self.set_status(
                 format!(
-                    "Drive '{}' is offline (read-only) — connect {} to view or edit",
+                    "Drive '{}' is offline — no cached previews found; connect {} or run :cache-drive when online",
                     notice.drive_name,
                     notice.root_path.display()
                 ),
                 now,
             );
+            effects.push_command(SessionCommand::OpenOfflineShoot {
+                notice,
+                hide_sidebar,
+            });
             effects.repaint = true;
             return;
         }
@@ -2982,6 +3098,7 @@ impl UiSession {
         self.sidebar.focused = false;
         self.clear_sidebar_filter();
         self.offline_shoot_notice = None;
+        self.offline_drive_banner = None;
         if path.is_some() {
             self.sidebar.open = false;
         }
@@ -3224,6 +3341,10 @@ impl UiSession {
             self.open_ingest_plan_modal(now, effects);
             return;
         }
+        if let Some(msg) = self.offline_readonly_status("execute") {
+            self.set_status(msg, now);
+            return;
+        }
         if self.execute.in_flight {
             self.set_status("Execute already in progress", now);
             return;
@@ -3275,6 +3396,10 @@ impl UiSession {
     }
 
     fn recompute_pending_count(&mut self) {
+        if self.is_offline_read_only() {
+            self.execute.pending_count = 0;
+            return;
+        }
         let presets = &self.config.presets;
         self.execute.pending_count = self
             .shoot
@@ -5733,5 +5858,101 @@ mod tests {
         s.handle_key_event(key("Escape"), ctx);
         assert!(s.sidebar_open() && s.sidebar_focused() && !s.sidebar_filter_active());
         assert_eq!(s.sidebar_filter_query(), "");
+    }
+
+    #[test]
+    fn offline_shoot_supports_all_filters_and_blocks_all_mutations() {
+        let ctx = t0();
+        let notice = OfflineShootNotice {
+            drive_name: "TravelSSD".into(),
+            root_path: PathBuf::from("/mnt/travel"),
+            rel_path: "2026/2026-12-22".into(),
+            abs_path: PathBuf::from("/mnt/travel/2026/2026-12-22"),
+            counts: ShootCounts {
+                total: 4,
+                unhandled: 1,
+                kept: 1,
+                rejected: 1,
+                trashed: 1,
+            },
+        };
+        let shoot = make_shoot(vec![
+            make_photo("U", true, Mark::Unmarked, EditParams::default()),
+            make_photo(
+                "K",
+                true,
+                Mark::Keep,
+                EditParams {
+                    exposure_ev: 0.5,
+                    ..Default::default()
+                },
+            ),
+            make_photo("R", true, Mark::Reject, EditParams::default()),
+            make_photo("T", true, Mark::Trash, EditParams::default()),
+        ]);
+
+        let mut s = UiSession::new(Config::default(), None, Vec::new(), true);
+        let fx = s.adopt_offline_shoot(shoot, notice, true, ctx.now);
+        assert!(fx.repaint);
+        assert!(s.is_offline_read_only());
+        assert!(!s.sidebar_open());
+        assert_eq!(s.execute_pending_count(), 0);
+        assert!(fx.cache.decode_window);
+        assert!(!fx.cache.active_exif);
+
+        // All 5 filters work offline.
+        for (filter, expected_stem) in [
+            (Filter::All, "U"),
+            (Filter::Unhandled, "U"),
+            (Filter::Kept, "K"),
+            (Filter::Rejected, "R"),
+            (Filter::Trash, "T"),
+        ] {
+            let f_fx = s.apply_action(Action::SetFilter(filter), ctx);
+            assert!(!f_fx.cache.active_exif);
+            assert_eq!(s.active_photo().unwrap().stem, expected_stem);
+        }
+        s.apply_action(Action::SetFilter(Filter::Kept), ctx);
+        assert!((s.active_photo().unwrap().edit.exposure_ev - 0.5).abs() < 1e-4);
+
+        // Every mutating operation is blocked with a clear message naming the disconnected root.
+        let mutating_actions = [
+            Action::SetMark(Mark::Trash),
+            Action::AdjustExposure(0.2),
+            Action::RotateCw,
+            Action::AdjustStraighten(1.0),
+            Action::AutoLevels,
+            Action::ResetEdits,
+            Action::EnterCrop,
+            Action::Execute,
+        ];
+        for action in mutating_actions {
+            let m_fx = s.apply_action(action, ctx);
+            assert!(
+                !m_fx.commands.contains(&SessionCommand::StartExecute),
+                "execute must stay blocked offline"
+            );
+            assert!(
+                !m_fx.commands.contains(&SessionCommand::ComputeAutoLevels),
+                "auto levels must stay blocked offline"
+            );
+            let msg = s.status_message().unwrap_or("");
+            assert!(msg.contains("TravelSSD"), "msg={msg}");
+            assert!(msg.contains("read-only"), "msg={msg}");
+        }
+        assert_eq!(s.mode(), Mode::Normal);
+        assert_eq!(s.active_photo().unwrap().mark, Mark::Keep);
+        assert!((s.active_photo().unwrap().edit.exposure_ev - 0.5).abs() < 1e-4);
+        assert!(!s.shoot().unwrap().manifest_dirty);
+        assert!(s.take_dirty_manifest().is_none());
+
+        s.apply_widget(
+            WidgetEvent::SetEdit(EditParams {
+                exposure_ev: 2.0,
+                ..Default::default()
+            }),
+            ctx.now,
+        );
+        assert!((s.active_photo().unwrap().edit.exposure_ev - 0.5).abs() < 1e-4);
     }
 }

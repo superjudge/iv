@@ -32,6 +32,9 @@ pub enum DecodeError {
     #[error("JPEG decode error: {0}")]
     Jpeg(String),
 
+    #[error("WebP decode error: {0}")]
+    Webp(String),
+
     #[error("unsupported photo format: {0}")]
     UnsupportedFormat(String),
 
@@ -147,6 +150,12 @@ pub fn is_raw_ext(ext: &str) -> bool {
 /// Returns `true` if `ext` is either a supported JPEG or RAW extension.
 pub fn is_supported_ext(ext: &str) -> bool {
     is_jpeg_ext(ext) || is_raw_ext(ext)
+}
+
+/// Returns `true` for WebP file extensions (used for disposable offline cache previews).
+pub fn is_webp_ext(ext: &str) -> bool {
+    let ext = ext.strip_prefix('.').unwrap_or(ext);
+    ext.eq_ignore_ascii_case("webp")
 }
 
 /// Reads EXIF orientation, capture timestamp, and camera/exposure metadata from a file header.
@@ -832,6 +841,21 @@ pub fn decode_photo_file(path: &Path) -> Result<DecodedImage, DecodeError> {
         let orientation = exif_orientation_tag_from_bytes(&jpeg_bytes)
             .unwrap_or_else(|| read_exif_header(path).orientation);
         decode_jpeg_bytes_srgb(&jpeg_bytes, orientation)
+    } else if is_webp_ext(ext) {
+        let bytes = std::fs::read(path)?;
+        let (rgba, width, height) =
+            zenwebp::oneshot::decode_rgba(&bytes).map_err(|e| DecodeError::Webp(e.to_string()))?;
+        if width == 0 || height == 0 || checked_rgba_len(width, height) != Some(rgba.len()) {
+            return Err(DecodeError::InvalidDimensions(format!(
+                "{width}x{height} (len={})",
+                rgba.len()
+            )));
+        }
+        Ok(DecodedImage {
+            width,
+            height,
+            rgba,
+        })
     } else {
         Err(DecodeError::UnsupportedFormat(path.display().to_string()))
     }
@@ -1705,13 +1729,34 @@ mod tests {
 
         assert_eq!(fit_dimensions_to_max(100, 50, 0), None);
         assert_eq!(fit_dimensions_to_max(100, 50, 200), Some((100, 50)));
-        assert_eq!(fit_dimensions_to_max(100, 1, 10), Some((10, 1)));
-
-        let src = vec![90u8; 4 * 4 * 4];
+        assert_eq!(fit_dimensions_to_max(100, 50, 50), Some((50, 25)));
+        assert_eq!(fit_dimensions_to_max(50, 100, 50), Some((25, 50)));
+        let src = vec![42u8; 4 * 4 * 4];
         assert_eq!(resize_rgba_bilinear(&src, 4, 4, 4, 4).unwrap(), src);
         let scaled = resize_rgba_bilinear(&src, 4, 4, 2, 2).unwrap();
         assert_eq!(scaled.len(), 2 * 2 * 4);
         assert!(resize_rgba_bilinear(&[0u8; 4], 4, 4, 2, 2).is_err());
         assert!(resize_rgba_bilinear(&src, 4, 4, 0, 2).is_err());
+    }
+
+    #[test]
+    fn decode_photo_file_decodes_webp_and_excludes_from_supported_shoot_ext() {
+        assert!(is_webp_ext("webp"));
+        assert!(is_webp_ext(".WEBP"));
+        assert!(!is_supported_ext("webp"));
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("preview.webp");
+        let rgba = [200u8, 100, 50, 255].repeat(16 * 12);
+        let cfg = zenwebp::LossyConfig::with_preset(zenwebp::Preset::Photo, 90.0);
+        let encoded =
+            zenwebp::EncodeRequest::lossy(&cfg, &rgba, zenwebp::PixelLayout::Rgba8, 16, 12)
+                .encode()
+                .unwrap();
+        std::fs::write(&path, encoded).unwrap();
+
+        let decoded = decode_photo_file(&path).unwrap();
+        assert_eq!((decoded.width, decoded.height), (16, 12));
+        assert_eq!(decoded.rgba.len(), 16 * 12 * 4);
     }
 }

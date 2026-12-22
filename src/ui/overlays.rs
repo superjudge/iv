@@ -545,6 +545,32 @@ pub fn show_config_error_banner(ui: &mut egui::Ui, error_msg: &str, config_path:
     dismissed
 }
 
+/// Renders a persistent read-only banner when browsing a cached offline **Shoot**.
+pub fn show_offline_shoot_banner(ui: &mut egui::Ui, drive_name: &str, root_path: &Path) {
+    Panel::top("offline_shoot_banner")
+        .frame(
+            Frame::NONE
+                .fill(BANNER_WARN_BG)
+                .inner_margin(Margin::symmetric(12, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("OFFLINE (READ-ONLY):")
+                        .strong()
+                        .color(BANNER_WARN_TITLE),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Library Root '{drive_name}' ({}) is disconnected — browsing cached previews with live edits; connect drive for full resolution, culling, or editing.",
+                        root_path.display()
+                    ))
+                    .color(BANNER_WARN_TEXT),
+                );
+            });
+        });
+}
+
 /// Renders live `execute` progress or completion summary toast in the top-right corner.
 ///
 /// Returns `true` if the user dismissed the completion toast.
@@ -816,6 +842,7 @@ pub struct StatusBarState<'a> {
     pub execute_in_flight: bool,
     pub status_message: Option<&'a str>,
     pub peeking_original: bool,
+    pub read_only: bool,
 }
 
 /// Renders the slim bottom status bar or active `:` command prompt.
@@ -837,6 +864,7 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
         execute_in_flight,
         status_message,
         peeking_original,
+        read_only,
     } = *state;
     let mut action = StatusBarAction::None;
 
@@ -1121,8 +1149,16 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
                         Button::new(RichText::new(exec_text).size(11.0).color(Color32::WHITE))
                             .fill(exec_fill);
                     if ui
-                        .add_enabled(!execute_in_flight && pending_execute_count > 0, exec_btn)
+                        .add_enabled(
+                            !read_only && !execute_in_flight && pending_execute_count > 0,
+                            exec_btn,
+                        )
                         .on_hover_text("Run file moves and exports (<leader>x / :w)")
+                        .on_disabled_hover_text(if read_only {
+                            "Offline shoot is read-only"
+                        } else {
+                            "No pending moves or exports"
+                        })
                         .clicked()
                     {
                         right_action = Some(StatusBarAction::Execute);
@@ -1131,14 +1167,18 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
                     if mode != Mode::Crop
                         && let Some(photo) = active_photo
                     {
-                        let can_crop = photo.jpeg_path.is_some();
+                        let can_crop = !read_only && photo.jpeg_path.is_some();
                         let crop_resp = ui
                             .add_enabled(
                                 can_crop,
                                 Button::new(RichText::new("Crop").size(11.0)).small(),
                             )
                             .on_hover_text("Enter Crop & Straighten mode (c)")
-                            .on_disabled_hover_text("RAW-only photo: cropping disabled");
+                            .on_disabled_hover_text(if read_only {
+                                "Offline shoot is read-only"
+                            } else {
+                                "RAW-only photo: cropping disabled"
+                            });
                         if can_crop && crop_resp.clicked() {
                             right_action = Some(StatusBarAction::ToggleCrop);
                         }
@@ -1456,6 +1496,7 @@ mod tests {
                         execute_in_flight: false,
                         status_message: None,
                         peeking_original: false,
+                        read_only: false,
                     },
                 );
                 let _ = show_help_modal(ui.ctx(), &router);
@@ -1531,6 +1572,7 @@ mod tests {
                             execute_in_flight: false,
                             status_message: None,
                             peeking_original: peeking,
+                            read_only: false,
                         },
                     );
                 });
@@ -1591,5 +1633,31 @@ mod tests {
         assert!(texts.iter().any(|t| t == "CROP"));
         assert!(texts.iter().any(|t| t.contains("Histogram")));
         assert!(texts.iter().any(|t| t.contains("Auto (A)")));
+    }
+
+    #[test]
+    fn offline_shoot_banner_names_disconnected_drive_and_root_path() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show_offline_shoot_banner(ui, "TravelSSD", Path::new("/mnt/travel"));
+            },
+        );
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        out.textures_delta.clear();
+        let joined = texts.join(" | ");
+        assert!(joined.contains("OFFLINE (READ-ONLY)"), "texts={joined}");
+        assert!(joined.contains("TravelSSD"), "texts={joined}");
+        assert!(joined.contains("/mnt/travel"), "texts={joined}");
     }
 }

@@ -17,7 +17,7 @@ pub use input::translate_egui_events;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::TryRecvError;
@@ -40,6 +40,10 @@ use crate::model::EditParams;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
 use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
 use crate::shoot::manifest::save_manifest_atomic;
+use crate::shoot::offline_cache::{
+    cache_shoot_previews, load_offline_shoot, offline_cache_dir_for_library_cache,
+    sync_shoot_metadata_to_offline_cache,
+};
 use crate::shoot::{PhotoItem, Shoot, open_shoot_fast, reconcile_shoot_in_place};
 
 use self::grid::{GridState, show_grid_view_with_selection};
@@ -51,7 +55,7 @@ use self::keymap::{Action, Filter, KeyEvent, Mode};
 use self::overlays::{
     APP_VERSION, HistogramOverlayOutput, StatusBarAction, StatusBarState, show_config_error_banner,
     show_crop_toolbar, show_execute_toast, show_help_modal, show_histogram_overlay,
-    show_status_bar,
+    show_offline_shoot_banner, show_status_bar,
 };
 use self::session::{
     ExecuteCompletion, KeyRetentionQuery, OfflineShootNotice, SessionCommand, SessionCtx,
@@ -137,6 +141,9 @@ pub struct IvApp {
     config_path: PathBuf,
     has_real_config_path: bool,
     library_cache_path: PathBuf,
+    offline_cache_dir: PathBuf,
+    offline_cache_cancel: Arc<AtomicBool>,
+    offline_cache_rx: Option<crossbeam_channel::Receiver<PathBuf>>,
     ingest_history_path: PathBuf,
     library_rx: Option<crossbeam_channel::Receiver<Vec<LibraryDriveState>>>,
     sources_rx: Option<crossbeam_channel::Receiver<Vec<DetectedIngestSource>>>,
@@ -263,10 +270,14 @@ impl IvApp {
         }
 
         let ingest_history_path = ingest_history_path_for_cache(&library_cache_path);
+        let offline_cache_dir = offline_cache_dir_for_library_cache(&library_cache_path);
         let mut app = Self {
             config_path,
             has_real_config_path,
             library_cache_path,
+            offline_cache_dir,
+            offline_cache_cancel: Arc::new(AtomicBool::new(false)),
+            offline_cache_rx: None,
             ingest_history_path,
             library_rx: None,
             sources_rx: None,
@@ -338,6 +349,14 @@ impl IvApp {
 
     pub fn offline_shoot_notice(&self) -> Option<&OfflineShootNotice> {
         self.session.offline_shoot_notice()
+    }
+
+    pub fn is_offline_read_only(&self) -> bool {
+        self.session.is_offline_read_only()
+    }
+
+    pub fn offline_cache_dir(&self) -> &Path {
+        &self.offline_cache_dir
     }
 
     pub fn drives(&self) -> &[LibraryDriveState] {
@@ -482,6 +501,22 @@ impl IvApp {
                 SessionCommand::OpenTarget { path, hide_sidebar } => {
                     self.open_target_with_sidebar(&path, hide_sidebar);
                 }
+                SessionCommand::OpenOfflineShoot {
+                    notice,
+                    hide_sidebar,
+                } => {
+                    if let Some(cached_shoot) =
+                        load_offline_shoot(&self.offline_cache_dir, &notice.abs_path)
+                    {
+                        let fx = self.session.adopt_offline_shoot(
+                            cached_shoot,
+                            notice,
+                            hide_sidebar,
+                            Instant::now(),
+                        );
+                        self.run_effects(fx);
+                    }
+                }
                 SessionCommand::OpenIngest { path } => {
                     self.start_ingest_open(path);
                 }
@@ -547,6 +582,7 @@ impl IvApp {
         });
         self.session
             .record_manifest_save_result(&root, result, Instant::now());
+        self.sync_active_shoot_offline_metadata();
     }
 
     /// Polls background decode, library scan, and `execute` channels. Returns `true` if state updated.
@@ -590,6 +626,7 @@ impl IvApp {
                     if gen_id == self.exif_scan_generation.load(Ordering::Relaxed) {
                         let fx = self.session.adopt_exif_batch(&shoot_root, headers);
                         if !fx.is_empty() {
+                            self.sync_active_shoot_offline_metadata();
                             effects.merge(fx);
                             updated = true;
                         }
@@ -597,6 +634,21 @@ impl IvApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.exif_scan_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.offline_cache_rx {
+            match rx.try_recv() {
+                Ok(done_root) => {
+                    self.offline_cache_rx = None;
+                    if self.session.shoot().is_some_and(|s| s.root == done_root) {
+                        self.sync_active_shoot_offline_metadata();
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.offline_cache_rx = None;
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -641,6 +693,7 @@ impl IvApp {
                 self.session
                     .adopt_execute_completion(outcome, Instant::now()),
             );
+            self.sync_active_shoot_offline_metadata();
             updated = true;
         }
 
@@ -746,10 +799,12 @@ impl IvApp {
                     .or_else(|| (!shoot.photos.is_empty()).then_some(0));
 
                 let shoot_root_clone = shoot.root.clone();
+                let shoot_for_cache = shoot.clone();
                 let effects = self
                     .session
                     .adopt_opened_shoot(shoot, selected_idx, hide_sidebar);
                 self.run_effects(effects);
+                self.start_passive_offline_cache(&shoot_for_cache);
 
                 let my_gen = self.exif_scan_generation.load(Ordering::Relaxed);
                 let mut pending_exif = pending_exif;
@@ -796,6 +851,64 @@ impl IvApp {
         }
     }
 
+    fn library_root_for_shoot(&self, shoot_root: &Path) -> Option<PathBuf> {
+        self.session
+            .config()
+            .library_roots
+            .iter()
+            .find(|r| shoot_root.starts_with(&r.path))
+            .map(|r| r.path.clone())
+    }
+
+    fn start_passive_offline_cache(&mut self, shoot: &Shoot) {
+        if self.session.is_offline_read_only() {
+            return;
+        }
+        self.offline_cache_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.offline_cache_cancel = Arc::clone(&cancel);
+
+        let cache_dir = self.offline_cache_dir.clone();
+        let lib_root = self.library_root_for_shoot(&shoot.root);
+
+        if self.egui_ctx.is_none() {
+            let _ = cache_shoot_previews(&cache_dir, lib_root.as_deref(), shoot, None);
+            return;
+        }
+
+        let shoot_clone = shoot.clone();
+        let ctx = self.egui_ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.offline_cache_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("iv-offline-cache".to_string())
+            .spawn(move || {
+                let _ = cache_shoot_previews(
+                    &cache_dir,
+                    lib_root.as_deref(),
+                    &shoot_clone,
+                    Some(&cancel),
+                );
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(shoot_clone.root);
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                }
+            });
+    }
+
+    fn sync_active_shoot_offline_metadata(&self) {
+        if self.session.is_offline_read_only() {
+            return;
+        }
+        let Some(shoot) = self.session.shoot() else {
+            return;
+        };
+        let lib_root = self.library_root_for_shoot(&shoot.root);
+        sync_shoot_metadata_to_offline_cache(&self.offline_cache_dir, lib_root.as_deref(), shoot);
+    }
+
     fn reload_current(&mut self) {
         if self.session.execute_in_flight() {
             self.set_status("Execute in progress");
@@ -804,11 +917,15 @@ impl IvApp {
         let reloaded_config = self
             .has_real_config_path
             .then(|| load_or_init_config(&self.config_path));
-        let reloaded_shoot = self.session.shoot().cloned().map(|mut shoot| {
-            reconcile_shoot_in_place(&mut shoot)
-                .map(|()| shoot)
-                .map_err(|err| err.to_string())
-        });
+        let reloaded_shoot = if self.session.is_offline_read_only() {
+            None
+        } else {
+            self.session.shoot().cloned().map(|mut shoot| {
+                reconcile_shoot_in_place(&mut shoot)
+                    .map(|()| shoot)
+                    .map_err(|err| err.to_string())
+            })
+        };
         let effects =
             self.session
                 .apply_reload_result(reloaded_config, reloaded_shoot, Instant::now());
@@ -1098,10 +1215,15 @@ impl IvApp {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("iv");
-            if let Some(photo) = self.active_photo() {
-                format!("iv — {folder} — {}", photo.stem)
+            let prefix = if self.session.is_offline_read_only() {
+                "iv [Offline]"
             } else {
-                format!("iv — {folder}")
+                "iv"
+            };
+            if let Some(photo) = self.active_photo() {
+                format!("{prefix} — {folder} — {}", photo.stem)
+            } else {
+                format!("{prefix} — {folder}")
             }
         } else {
             "iv".to_string()
@@ -1193,11 +1315,14 @@ impl IvApp {
 
         self.sync_window_title(&ctx);
 
-        // 1. Config warning banner (non-crashing)
+        // 1. Config warning banner (non-crashing) + offline read-only banner
         if let Some(err) = self.session.config_error().map(str::to_owned)
             && show_config_error_banner(ui, &err, &self.config_path)
         {
             self.apply_widget(WidgetEvent::DismissConfigError);
+        }
+        if let Some(banner) = self.session.offline_drive_banner() {
+            show_offline_shoot_banner(ui, &banner.drive_name, &banner.root_path);
         }
 
         let backslash_down = ctx.input(|i| i.key_down(Key::Backslash));
@@ -1235,6 +1360,7 @@ impl IvApp {
                 execute_in_flight,
                 status_message: status_msg,
                 peeking_original,
+                read_only: self.session.is_offline_read_only(),
             },
         );
         match bar_action {
@@ -1349,7 +1475,7 @@ impl IvApp {
                     .map_or_else(EditParams::default, |p| p.edit)
             };
             let active_histogram = self.active_histogram(&hist_edit);
-            let editable_edit = if peeking_original {
+            let editable_edit = if peeking_original || self.session.is_offline_read_only() {
                 None
             } else {
                 self.session

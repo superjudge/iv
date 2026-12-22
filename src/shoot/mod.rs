@@ -1,6 +1,7 @@
 pub mod execute;
 pub mod library;
 pub mod manifest;
+pub mod offline_cache;
 pub(crate) mod plan;
 
 use std::collections::BTreeMap;
