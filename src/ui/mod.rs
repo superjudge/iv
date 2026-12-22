@@ -26,6 +26,9 @@ use crate::config::{Config, load_or_init_config};
 use crate::decode::cache::DecodeCache;
 use crate::decode::{DecodedImage, ExifHeader, read_exif_header};
 use crate::histogram::{HistogramData, HistogramMode, compute_auto_levels, compute_histogram};
+use crate::ingest::detect::{
+    DetectedIngestSource, detect_ingest_sources_from_paths, detect_mounted_ingest_sources,
+};
 use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest_with_history};
 use crate::ingest::history::{
     IngestDisposition, ingest_history_path_for_cache, load_ingest_history, match_scan_history,
@@ -135,6 +138,8 @@ pub struct IvApp {
     library_cache_path: PathBuf,
     ingest_history_path: PathBuf,
     library_rx: Option<crossbeam_channel::Receiver<Vec<LibraryDriveState>>>,
+    sources_rx: Option<crossbeam_channel::Receiver<Vec<DetectedIngestSource>>>,
+    test_source_candidates: Option<Vec<PathBuf>>,
     session: UiSession,
     decode_cache: DecodeCache,
     decode_generation: u64,
@@ -184,6 +189,7 @@ impl IvApp {
         if launch_target.is_none() {
             app.start_library_scan();
         }
+        app.start_source_scan();
         app
     }
 
@@ -262,6 +268,8 @@ impl IvApp {
             library_cache_path,
             ingest_history_path,
             library_rx: None,
+            sources_rx: None,
+            test_source_candidates: None,
             session,
             decode_cache,
             decode_generation: 1,
@@ -480,6 +488,7 @@ impl IvApp {
                 }
                 SessionCommand::ReloadCurrent => self.reload_current(),
                 SessionCommand::StartLibraryScan => self.start_library_scan(),
+                SessionCommand::ScanIngestSources => self.start_source_scan(),
                 SessionCommand::StartExecute => self.start_execute(),
                 SessionCommand::StartIngestExecute => self.start_ingest_execute(),
                 SessionCommand::ComputeAutoLevels => self.compute_and_apply_auto_levels(),
@@ -550,6 +559,20 @@ impl IvApp {
                 Err(TryRecvError::Disconnected) => {
                     self.library_rx = None;
                     self.session.mark_library_scan_disconnected();
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.sources_rx {
+            match rx.try_recv() {
+                Ok(sources) => {
+                    self.sources_rx = None;
+                    effects.merge(self.session.adopt_detected_sources(sources));
+                    updated = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.sources_rx = None;
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -808,6 +831,42 @@ impl IvApp {
                 }
             })
             .expect("failed to spawn library scan thread");
+    }
+
+    /// Returns currently detected mounted **Ingest Sources**.
+    pub fn detected_sources(&self) -> &[DetectedIngestSource] {
+        self.session.detected_sources()
+    }
+
+    /// Overrides source detection candidates (for deterministic headless tests) and scans immediately.
+    pub fn set_ingest_source_candidates(&mut self, paths: Vec<PathBuf>) {
+        self.test_source_candidates = Some(paths);
+        self.start_source_scan();
+    }
+
+    fn start_source_scan(&mut self) {
+        if let Some(candidates) = self.test_source_candidates.clone() {
+            let sources = detect_ingest_sources_from_paths(&candidates);
+            let effects = self.session.adopt_detected_sources(sources);
+            self.run_effects(effects);
+            return;
+        }
+        if self.egui_ctx.is_none() || self.sources_rx.is_some() {
+            return;
+        }
+        let ctx = self.egui_ctx.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.sources_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("iv-source-scan".to_string())
+            .spawn(move || {
+                let sources = detect_mounted_ingest_sources();
+                let _ = tx.send(sources);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            })
+            .expect("failed to spawn ingest source scan thread");
     }
 
     fn start_execute(&mut self) {
@@ -1188,10 +1247,14 @@ impl IvApp {
         if self.session.sidebar_open() {
             let scroll_sidebar = self.session.take_scroll_sidebar_to_selected();
             let active_root = self.session.shoot().map(|s| s.root.as_path());
+            let active_ingest_source = self.session.ingest().and_then(|s| s.source_path.as_deref());
             let sidebar_action = show_library_sidebar(
                 ui,
                 &LibrarySidebarInput {
                     drives: self.session.drives(),
+                    detected_sources: self.session.detected_sources(),
+                    active_ingest_source,
+                    selected_source_path: self.session.sidebar_selected_source(),
                     active_shoot_root: active_root,
                     selected_shoot_path: self.session.sidebar_selected_path(),
                     sidebar_focused: self.session.sidebar_focused(),
@@ -1204,6 +1267,9 @@ impl IvApp {
                 SidebarAction::None => {}
                 SidebarAction::OpenShoot(path) => {
                     self.apply_widget(WidgetEvent::SidebarOpenShoot(path));
+                }
+                SidebarAction::OpenIngestSource(path) => {
+                    self.apply_widget(WidgetEvent::SidebarOpenIngestSource(path));
                 }
                 SidebarAction::RefreshLibrary => {
                     self.apply_widget(WidgetEvent::SidebarRefreshLibrary);

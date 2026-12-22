@@ -590,3 +590,92 @@ fn headless_iv_app_mixed_day_batch_selection_named_shoot_and_incremental_merge()
     assert!(!lib.join("2026/2026-12-20").join(MANIFEST_FILENAME).exists());
     assert!(!lib.join("2026/2026-12-21").join(MANIFEST_FILENAME).exists());
 }
+
+#[test]
+fn headless_iv_app_auto_detects_dcim_sources_activates_and_handles_disconnect() {
+    let dir = TempDir::new().unwrap();
+    let card = dir.path().join("FUJI_SD");
+    let plain_mount = dir.path().join("DATA_DISK");
+    let lib = dir.path().join("library");
+    std::fs::create_dir_all(&plain_mount).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let jpg_1 = make_exif_jpeg(16, 16, "2026:12:22 10:00:00");
+    let raf_1 = make_minimal_fuji_raf(&jpg_1);
+    write_file(&card.join("DCIM/100_FUJI/IMG1.JPG"), &jpg_1);
+    write_file(&card.join("DCIM/100_FUJI/IMG1.RAF"), &raf_1);
+    write_file(&card.join("DCIM/100_FUJI/CLIP.MOV"), b"video");
+    write_file(&plain_mount.join("readme.txt"), b"not a camera card");
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".to_string(),
+            path: lib,
+            ingest_default: true,
+        }],
+        ..Default::default()
+    };
+
+    let mut app = IvApp::new_headless(None, cfg, None, cache_path);
+    app.set_ingest_source_candidates(vec![plain_mount.clone(), card.clone()]);
+
+    let detected = app.detected_sources();
+    assert_eq!(detected.len(), 1);
+    assert_eq!(detected[0].label, "FUJI_SD");
+    assert_eq!(detected[0].root_path, card);
+    assert_eq!(detected[0].photo_count, 1);
+    assert_eq!(detected[0].video_count, 1);
+
+    // Render sidebar with the detected source visible and focused.
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    let texts: String = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    out.textures_delta.clear();
+    assert!(texts.contains("SOURCES"), "texts={texts}");
+    assert!(texts.contains("FUJI_SD"), "texts={texts}");
+    assert!(texts.contains("1 +V"), "texts={texts}");
+
+    // Press Enter in focused sidebar to open the detected source in Ingest.
+    app.handle_key_event(key("Enter"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.ingest_state().is_some_and(|s| s.scanning) && Instant::now() < deadline {
+        app.poll_background();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ing = app.ingest_state().expect("ingest view should open");
+    assert_eq!(ing.source_path.as_deref(), Some(card.as_path()));
+    assert_eq!(ing.photos.len(), 1);
+    assert_eq!(ing.scan.as_ref().unwrap().video_count, 1);
+
+    // Close Ingest, simulate disconnecting the card, focus sidebar, press 'r' to refresh.
+    app.apply_widget(WidgetEvent::IngestClose);
+    assert!(app.ingest_state().is_none());
+    std::fs::remove_dir_all(&card).unwrap();
+
+    app.handle_key_event(key("s"));
+    app.handle_key_event(key("r"));
+    assert!(app.detected_sources().is_empty());
+
+    // Rendering again after disconnect must not panic or show stale source.
+    let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    let texts2: String = out2
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    out2.textures_delta.clear();
+    assert!(!texts2.contains("FUJI_SD"), "texts2={texts2}");
+}

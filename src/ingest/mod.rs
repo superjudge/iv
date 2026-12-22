@@ -1,3 +1,4 @@
+pub mod detect;
 pub mod execute;
 pub mod history;
 pub mod plan;

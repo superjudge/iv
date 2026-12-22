@@ -6,6 +6,7 @@ use super::theme::{
     AMBER_DEEP, COMMAND_GREEN, FOCUS_BLUE, PILL_ACTIVE_BG, SKY_ACCENT, SLATE_MUTED, TEXT_LIGHT_205,
     TEXT_MUTED_115, TEXT_MUTED_130, TEXT_MUTED_135,
 };
+use crate::ingest::detect::DetectedIngestSource;
 use crate::shoot::ShootCounts;
 use crate::shoot::library::{DriveStatus, LibraryDriveState};
 
@@ -14,6 +15,7 @@ use crate::shoot::library::{DriveStatus, LibraryDriveState};
 pub enum SidebarAction {
     None,
     OpenShoot(PathBuf),
+    OpenIngestSource(PathBuf),
     RefreshLibrary,
     Collapse,
 }
@@ -72,6 +74,9 @@ pub fn format_shoot_counts_label(counts: &ShootCounts) -> String {
 /// Borrowed view state passed to [`show_library_sidebar`].
 pub struct LibrarySidebarInput<'a> {
     pub drives: &'a [LibraryDriveState],
+    pub detected_sources: &'a [DetectedIngestSource],
+    pub active_ingest_source: Option<&'a Path>,
+    pub selected_source_path: Option<&'a Path>,
     pub active_shoot_root: Option<&'a Path>,
     pub selected_shoot_path: Option<&'a Path>,
     pub sidebar_focused: bool,
@@ -80,10 +85,13 @@ pub struct LibrarySidebarInput<'a> {
     pub library_scanning: bool,
 }
 
-/// Renders the collapsible library sidebar listing configured drives and shoot summaries.
+/// Renders the collapsible library sidebar listing detected sources, configured drives, and shoot summaries.
 pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) -> SidebarAction {
     let LibrarySidebarInput {
         drives,
+        detected_sources,
+        active_ingest_source,
+        selected_source_path,
         active_shoot_root,
         selected_shoot_path,
         sidebar_focused,
@@ -135,7 +143,7 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                     }
                     if ui
                         .small_button("Rescan")
-                        .on_hover_text("Rescan library (<leader>r)")
+                        .on_hover_text("Rescan library & sources (r / <leader>r)")
                         .clicked()
                     {
                         action = SidebarAction::RefreshLibrary;
@@ -144,7 +152,7 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
             );
             ui.separator();
 
-            if drives.is_empty() {
+            if drives.is_empty() && detected_sources.is_empty() {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("No [[library_roots]] configured.")
@@ -171,7 +179,9 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                 return;
             }
 
-            if let Some(active) = active_shoot_root {
+            if !drives.is_empty()
+                && let Some(active) = active_shoot_root
+            {
                 let in_library = drives
                     .iter()
                     .any(|d| d.shoots.iter().any(|s| s.abs_path == active));
@@ -198,6 +208,134 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if !detected_sources.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("SOURCES")
+                                .size(10.5)
+                                .strong()
+                                .color(SKY_ACCENT),
+                        );
+                        for source in detected_sources {
+                            let is_active =
+                                active_ingest_source.is_some_and(|p| p == source.root_path);
+                            let is_selected = sidebar_focused
+                                && selected_source_path.is_some_and(|p| p == source.root_path);
+                            let badge = if source.video_count > 0 {
+                                format!("{} +V", source.photo_count)
+                            } else {
+                                format!("{}", source.photo_count)
+                            };
+
+                            let row_w = ui.available_width();
+                            let (rect, resp) =
+                                ui.allocate_exact_size(vec2(row_w, 24.0), Sense::click());
+
+                            if is_selected && scroll_to_selected {
+                                resp.scroll_to_me(None);
+                            }
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+
+                            if is_active {
+                                ui.painter().rect_filled(rect, 4.0, PILL_ACTIVE_BG);
+                            } else if is_selected {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    Color32::from_rgb(36, 46, 62),
+                                );
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    Color32::from_rgb(32, 37, 46),
+                                );
+                            }
+                            if is_selected {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    4.0,
+                                    Stroke::new(1.5, FOCUS_BLUE),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+
+                            let text_color = if is_active {
+                                Color32::WHITE
+                            } else {
+                                TEXT_LIGHT_205
+                            };
+                            let count_color = if source.photo_count > 0 {
+                                SKY_ACCENT
+                            } else {
+                                TEXT_MUTED_130
+                            };
+
+                            let count_font = egui::FontId::monospace(11.0);
+                            let name_font = egui::FontId::monospace(12.0);
+                            let count_galley =
+                                ui.painter().layout_no_wrap(badge, count_font, count_color);
+                            let pad = 8.0;
+                            let gap = 8.0;
+                            let count_x = (rect.max.x - pad - count_galley.size().x).max(rect.min.x);
+                            let name_max_w = (count_x - gap - (rect.min.x + pad)).max(0.0);
+                            let display_name = truncate_text_to_width(
+                                ui.painter(),
+                                &source.label,
+                                &name_font,
+                                name_max_w,
+                            );
+
+                            let name_clip = egui::Rect::from_min_max(
+                                rect.min,
+                                egui::pos2((count_x - gap).max(rect.min.x), rect.max.y),
+                            );
+                            ui.painter().with_clip_rect(name_clip).text(
+                                rect.left_center() + vec2(pad, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                &display_name,
+                                name_font,
+                                text_color,
+                            );
+                            ui.painter().galley(
+                                egui::pos2(count_x, rect.center().y - 0.5 * count_galley.size().y),
+                                count_galley,
+                                count_color,
+                            );
+
+                            let tooltip = format!(
+                                "{}\n{}\nphotos: {} | videos: {}\nClick or Enter to open in Ingest",
+                                source.label,
+                                source.root_path.display(),
+                                source.photo_count,
+                                source.video_count,
+                            );
+                            let resp = resp.on_hover_text(tooltip);
+                            if resp.clicked() {
+                                action = SidebarAction::OpenIngestSource(source.root_path.clone());
+                            }
+                        }
+                        ui.separator();
+                    }
+
+                    if drives.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("No [[library_roots]] configured.")
+                                .size(11.5)
+                                .color(Color32::from_gray(170)),
+                        );
+                        ui.label(
+                            RichText::new(config_path.display().to_string())
+                                .monospace()
+                                .size(10.5)
+                                .color(SKY_ACCENT),
+                        );
+                        return;
+                    }
+
                     for drive in drives {
                         let is_offline = drive.status == DriveStatus::Offline;
                         ui.add_space(4.0);
@@ -435,6 +573,9 @@ mod tests {
                     ui,
                     &LibrarySidebarInput {
                         drives: &drives,
+                        detected_sources: &[],
+                        active_ingest_source: None,
+                        selected_source_path: None,
                         active_shoot_root: None,
                         selected_shoot_path: None,
                         sidebar_focused: false,
@@ -491,5 +632,64 @@ mod tests {
             },
         );
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn sidebar_renders_detected_sources_alongside_drives_and_without_drives() {
+        let ctx = egui::Context::default();
+        let sources = vec![
+            DetectedIngestSource {
+                label: "EOS_DIGITAL".into(),
+                root_path: PathBuf::from("/media/EOS_DIGITAL"),
+                photo_count: 42,
+                video_count: 2,
+            },
+            DetectedIngestSource {
+                label: "FUJI_CARD_WITH_VERY_LONG_VOLUME_NAME".into(),
+                root_path: PathBuf::from("/media/FUJI_CARD"),
+                photo_count: 5,
+                video_count: 0,
+            },
+        ];
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(240.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let action = show_library_sidebar(
+                    ui,
+                    &LibrarySidebarInput {
+                        drives: &[],
+                        detected_sources: &sources,
+                        active_ingest_source: None,
+                        selected_source_path: Some(Path::new("/media/EOS_DIGITAL")),
+                        active_shoot_root: None,
+                        selected_shoot_path: None,
+                        sidebar_focused: true,
+                        scroll_to_selected: true,
+                        config_path: Path::new("config.toml"),
+                        library_scanning: false,
+                    },
+                );
+                assert_eq!(action, SidebarAction::None);
+            },
+        );
+        let texts: String = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        out.textures_delta.clear();
+        assert!(texts.contains("SOURCES"), "texts={texts}");
+        assert!(texts.contains("EOS_DIGITAL"), "texts={texts}");
+        assert!(texts.contains("42 +V"), "texts={texts}");
     }
 }
