@@ -29,3 +29,27 @@ One of the three modal input states (`Normal`, `Crop`, `Command`) governing how 
 
 **Filter**:
 The visibility predicate (`All`, `Unhandled`, `Kept`, `Rejected`, `Trash`) narrowing which photos in the active **Shoot** are navigable.
+
+**Library Root**:
+A configured storage location (local directory or external drive mount point) containing **Shoots**, tracked as online or offline.
+_Avoid_: Drive, volume, catalog
+
+**Named Shoot**:
+A **Shoot** with a human slug appended to its capture date, as distinct from an unnamed date-only **Shoot**.
+_Avoid_: Job, project, catalogue
+
+**Ingest**:
+The workflow of copying photos—along with optional pre-ingest marks and edits—from a read-only **Ingest Source** into one or more **Shoots** under a **Library Root**.
+_Avoid_: Download, import
+
+**Ingest Source**:
+A read-only media source (such as a mounted camera card or local folder) scanned for photos during **Ingest**.
+_Avoid_: Card, camera folder
+
+**Ingest Plan**:
+The safety-validated dry-run set of target **Shoots**, **Slot** destinations, filename disambiguations, free-space checks, and warnings derived before copying during **Ingest**.
+_Avoid_: Download queue, import list
+
+**Offline Cache**:
+Disposable local storage holding shoot summaries, photo metadata, and previews so disconnected **Library Roots** remain visually browsable read-only.
+_Avoid_: Catalog, database
