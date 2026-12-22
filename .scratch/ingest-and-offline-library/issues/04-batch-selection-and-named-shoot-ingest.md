@@ -4,10 +4,10 @@
 
 **Blocked by:** 03: Disposable ingest fingerprint log and re-insert duplicate tracking
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] With no selection active, executing **Ingest** continues to ingest all remaining un-ingested photos grouped by EXIF date with zero extra steps.
-- [ ] Users can select a range or arbitrary subset of photos via keyboard (in grid or single view), optionally cull and edit them, and execute only that selection either by date or as a **Named Shoot** (`<root>/<YYYY>/<YYYY-MM-DD>-<slug>/`, anchored on the batch's earliest capture date).
-- [ ] Completed batch items immediately drop out of the un-ingested list (via the ingest log), leaving remaining photos ready for another batch or to stay on the card.
-- [ ] Ingesting additional frames into an existing **Named Shoot** merges cleanly into the existing directory, respecting existing **Slots**, `.iv.json` edits, and collision rules.
-- [ ] Pure **UI Session** and end-to-end tests verify range/toggle selection, mixed-day split into date + **Named Shoot**, multi-day merge into one **Named Shoot**, and incremental merge of missed frames, and `just verify` passes.
+- [x] With no selection active, executing **Ingest** continues to ingest all remaining un-ingested photos grouped by EXIF date with zero extra steps.
+- [x] Users can select a range or arbitrary subset of photos via keyboard (in grid or single view), optionally cull and edit them, and execute only that selection either by date or as a **Named Shoot** (`<root>/<YYYY>/<YYYY-MM-DD>-<slug>/`, anchored on the batch's earliest capture date).
+- [x] Completed batch items immediately drop out of the un-ingested list (via the ingest log), leaving remaining photos ready for another batch or to stay on the card.
+- [x] Ingesting additional frames into an existing **Named Shoot** merges cleanly into the existing directory, respecting existing **Slots**, `.iv.json` edits, and collision rules.
+- [x] Pure **UI Session** and end-to-end tests verify range/toggle selection, mixed-day split into date + **Named Shoot**, multi-day merge into one **Named Shoot**, and incremental merge of missed frames, and `just verify` passes.

@@ -16,6 +16,70 @@ pub struct IngestItemDraft {
     pub edit: EditParams,
 }
 
+/// How planned **Ingest** items are grouped into destination **Shoots**.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum IngestTargetMode {
+    /// Group each item by its EXIF capture date into `<YYYY>/<YYYY-MM-DD>/`.
+    #[default]
+    ByDate,
+    /// Group the entire batch into one **Named Shoot** `<YYYY>/<YYYY-MM-DD>-<slug>/`
+    /// anchored on `anchor_date` (or the batch's earliest capture date when `None`).
+    NamedShoot {
+        slug: String,
+        anchor_date: Option<NaiveDate>,
+    },
+}
+
+/// Normalizes and validates a human slug for a **Named Shoot** (`YYYY-MM-DD-<slug>`).
+pub fn normalize_shoot_slug(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Named Shoot slug cannot be empty".to_string());
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains("..")
+        || trimmed.starts_with('.')
+    {
+        return Err(format!(
+            "invalid Named Shoot slug {raw:?}: path separators, '..', and leading '.' are not allowed"
+        ));
+    }
+
+    let mut slug = String::with_capacity(trimmed.len());
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_whitespace() {
+            if !slug.is_empty() && !prev_dash {
+                slug.push('-');
+                prev_dash = true;
+            }
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            let lower = ch.to_ascii_lowercase();
+            if lower == '-' {
+                if !slug.is_empty() && !prev_dash {
+                    slug.push('-');
+                    prev_dash = true;
+                }
+            } else {
+                slug.push(lower);
+                prev_dash = false;
+            }
+        } else {
+            return Err(format!(
+                "invalid Named Shoot slug {raw:?}: use ASCII letters, digits, '-', '_', or spaces"
+            ));
+        }
+    }
+
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() || !crate::fs_atomic::is_safe_path_component(&slug) {
+        return Err(format!("invalid Named Shoot slug {raw:?}"));
+    }
+    Ok(slug)
+}
+
 /// Online **Library Root** eligible to receive ingested **Shoots**.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestTargetRoot {
@@ -153,6 +217,8 @@ pub struct IngestPlan {
     pub available_bytes: Option<u64>,
     pub already_present_count: usize,
     pub excluded_handled_count: usize,
+    pub selected_batch_count: Option<usize>,
+    pub target_mode: IngestTargetMode,
     pub trash_skipped_count: usize,
     pub mtime_fallback_count: usize,
     pub renames: Vec<IngestRename>,
@@ -258,6 +324,31 @@ pub fn plan_ingest_with_drafts_and_options(
     )
 }
 
+/// Builds a dry-run [`IngestPlan`] for an optional selected batch and [`IngestTargetMode`].
+pub fn plan_ingest_batch(
+    scan: &IngestScan,
+    target_root_name: &str,
+    target_root_path: &Path,
+    drafts: &BTreeMap<String, IngestItemDraft>,
+    excluded_item_ids: &HashSet<String>,
+    selected_item_ids: Option<&HashSet<String>>,
+    target_mode: &IngestTargetMode,
+) -> IngestPlan {
+    let fallback_today = Local::now().date_naive();
+    let avail = available_disk_bytes(target_root_path);
+    plan_ingest_batch_with_options(
+        scan,
+        target_root_name,
+        target_root_path,
+        drafts,
+        excluded_item_ids,
+        selected_item_ids,
+        target_mode,
+        fallback_today,
+        avail,
+    )
+}
+
 /// Builds a dry-run [`IngestPlan`] with staged drafts, history exclusions, explicit fallback date,
 /// and free-space budget.
 pub fn plan_ingest_with_drafts_exclusions_and_options(
@@ -266,6 +357,33 @@ pub fn plan_ingest_with_drafts_exclusions_and_options(
     target_root_path: &Path,
     drafts: &BTreeMap<String, IngestItemDraft>,
     excluded_item_ids: &HashSet<String>,
+    fallback_today: NaiveDate,
+    available_bytes: Option<u64>,
+) -> IngestPlan {
+    plan_ingest_batch_with_options(
+        scan,
+        target_root_name,
+        target_root_path,
+        drafts,
+        excluded_item_ids,
+        None,
+        &IngestTargetMode::ByDate,
+        fallback_today,
+        available_bytes,
+    )
+}
+
+/// Builds a dry-run [`IngestPlan`] with full control over drafts, exclusions, batch selection,
+/// target grouping mode, fallback date, and free-space budget.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_ingest_batch_with_options(
+    scan: &IngestScan,
+    target_root_name: &str,
+    target_root_path: &Path,
+    drafts: &BTreeMap<String, IngestItemDraft>,
+    excluded_item_ids: &HashSet<String>,
+    selected_item_ids: Option<&HashSet<String>>,
+    target_mode: &IngestTargetMode,
     fallback_today: NaiveDate,
     available_bytes: Option<u64>,
 ) -> IngestPlan {
@@ -279,6 +397,8 @@ pub fn plan_ingest_with_drafts_exclusions_and_options(
         available_bytes,
         already_present_count: 0,
         excluded_handled_count: 0,
+        selected_batch_count: None,
+        target_mode: target_mode.clone(),
         trash_skipped_count: 0,
         mtime_fallback_count: 0,
         renames: Vec::new(),
@@ -294,25 +414,92 @@ pub fn plan_ingest_with_drafts_exclusions_and_options(
         return plan;
     }
 
-    let mut groups: BTreeMap<NaiveDate, Vec<&IngestItem>> = BTreeMap::new();
+    let filter_by_selection = selected_item_ids.filter(|set| !set.is_empty());
+    let mut eligible: Vec<&IngestItem> = Vec::new();
     for item in &scan.items {
         if excluded_item_ids.contains(&item.id) {
             plan.excluded_handled_count += 1;
             continue;
         }
-        let date = item.capture_date(fallback_today);
-        groups.entry(date).or_default().push(item);
+        if let Some(selected) = filter_by_selection
+            && !selected.contains(&item.id)
+        {
+            continue;
+        }
+        eligible.push(item);
+    }
+    if filter_by_selection.is_some() {
+        plan.selected_batch_count = Some(eligible.len());
     }
 
-    for (date, items) in groups {
-        let year_str = format!("{:04}", date.year());
-        let date_str = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
-        let shoot_rel_path = format!("{year_str}/{date_str}");
+    let shoot_targets: Vec<(String, String, Vec<&IngestItem>)> = match target_mode {
+        IngestTargetMode::ByDate => {
+            let mut groups: BTreeMap<NaiveDate, Vec<&IngestItem>> = BTreeMap::new();
+            for item in eligible {
+                let date = item.capture_date(fallback_today);
+                groups.entry(date).or_default().push(item);
+            }
+            groups
+                .into_iter()
+                .map(|(date, items)| {
+                    let year_str = format!("{:04}", date.year());
+                    let dir_str =
+                        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+                    (year_str, dir_str, items)
+                })
+                .collect()
+        }
+        IngestTargetMode::NamedShoot { slug, anchor_date } => {
+            let norm_slug = match normalize_shoot_slug(slug) {
+                Ok(s) => s,
+                Err(err) => {
+                    plan.refusals.push(IngestRefusal::UnsafePath(err));
+                    return plan;
+                }
+            };
+            plan.target_mode = IngestTargetMode::NamedShoot {
+                slug: norm_slug.clone(),
+                anchor_date: *anchor_date,
+            };
+            if eligible.is_empty() {
+                Vec::new()
+            } else {
+                let earliest = anchor_date
+                    .or_else(|| {
+                        eligible
+                            .iter()
+                            .filter(|item| {
+                                drafts.get(&item.id).is_none_or(|d| d.mark != Mark::Trash)
+                            })
+                            .map(|item| item.capture_date(fallback_today))
+                            .min()
+                    })
+                    .or_else(|| {
+                        eligible
+                            .iter()
+                            .map(|item| item.capture_date(fallback_today))
+                            .min()
+                    })
+                    .unwrap_or(fallback_today);
+                let year_str = format!("{:04}", earliest.year());
+                let dir_str = format!(
+                    "{:04}-{:02}-{:02}-{norm_slug}",
+                    earliest.year(),
+                    earliest.month(),
+                    earliest.day()
+                );
+                vec![(year_str, dir_str, eligible)]
+            }
+        }
+    };
+
+    for (year_str, dir_str, items) in shoot_targets {
+        let shoot_rel_path = format!("{year_str}/{dir_str}");
         let shoot_abs_path = target_root_path.join(&shoot_rel_path);
 
         if let Err(err) = ensure_no_symlink_components(
             target_root_path,
-            &[year_str.as_str(), date_str.as_str()],
+            &[year_str.as_str(), dir_str.as_str()],
             TargetLeafKind::Dir,
         ) {
             plan.refusals.push(IngestRefusal::UnsafePath(format!(
@@ -998,5 +1185,97 @@ mod tests {
         assert_eq!(plan_excl.excluded_handled_count, 1);
         assert_eq!(plan_excl.already_present_count, 1);
         assert_eq!(plan_excl.total_items_to_copy, 1);
+    }
+
+    #[test]
+    fn normalize_shoot_slug_accepts_valid_slugs_and_rejects_unsafe_input() {
+        assert_eq!(
+            normalize_shoot_slug("Lofoten Trip"),
+            Ok("lofoten-trip".into())
+        );
+        assert_eq!(
+            normalize_shoot_slug("  wedding -- 01  "),
+            Ok("wedding-01".into())
+        );
+        assert_eq!(
+            normalize_shoot_slug("winter_2026.1"),
+            Ok("winter_2026.1".into())
+        );
+
+        for bad in [
+            "", "   ", "../evil", "a/b", "a\\b", ".hidden", "bad!", "a..b",
+        ] {
+            assert!(
+                normalize_shoot_slug(bad).is_err(),
+                "expected slug {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_selection_and_named_shoot_group_multiday_and_merge_incrementally() {
+        let dir = TempDir::new().unwrap();
+        let card = dir.path().join("CARD");
+        let lib = dir.path().join("LIB");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let priv_1 = make_exif_jpeg(16, 16, "2026:12:20 07:00:00");
+        let trip_1 = make_exif_jpeg(16, 16, "2026:12:20 08:00:00");
+        let trip_2 = make_exif_jpeg(24, 16, "2026:12:21 09:00:00");
+        let priv_2 = make_exif_jpeg(16, 16, "2026:12:21 10:00:00");
+        write_file(&card.join("DCIM/100_FUJI/PRIV_1.JPG"), &priv_1);
+        write_file(&card.join("DCIM/100_FUJI/TRIP_1.JPG"), &trip_1);
+        write_file(&card.join("DCIM/100_FUJI/TRIP_2.JPG"), &trip_2);
+        write_file(&card.join("DCIM/100_FUJI/PRIV_2.JPG"), &priv_2);
+
+        let scan = MountedIngestSource::new(card).scan().unwrap();
+        let fallback = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let mut selected = HashSet::new();
+        selected.insert("dcim/100_fuji/trip_1".to_string());
+        selected.insert("dcim/100_fuji/trip_2".to_string());
+
+        let mode = IngestTargetMode::NamedShoot {
+            slug: "Lofoten Trip".into(),
+            anchor_date: None,
+        };
+        let plan = plan_ingest_batch_with_options(
+            &scan,
+            "Main",
+            &lib,
+            &BTreeMap::new(),
+            &HashSet::new(),
+            Some(&selected),
+            &mode,
+            fallback,
+            Some(100_000_000),
+        );
+
+        assert!(plan.is_executable());
+        assert_eq!(plan.selected_batch_count, Some(2));
+        assert_eq!(plan.shoots.len(), 1);
+        assert_eq!(
+            plan.shoots[0].shoot_rel_path,
+            "2026/2026-12-20-lofoten-trip"
+        );
+        assert_eq!(plan.total_items_to_copy, 2);
+
+        // Existing TRIP_1 in selected/ of that Named Shoot is recognized on incremental merge.
+        write_file(
+            &lib.join("2026/2026-12-20-lofoten-trip/selected/TRIP_1.JPG"),
+            &trip_1,
+        );
+        let plan_merge = plan_ingest_batch_with_options(
+            &scan,
+            "Main",
+            &lib,
+            &BTreeMap::new(),
+            &HashSet::new(),
+            Some(&selected),
+            &mode,
+            fallback,
+            Some(100_000_000),
+        );
+        assert_eq!(plan_merge.already_present_count, 1);
+        assert_eq!(plan_merge.total_items_to_copy, 1);
     }
 }

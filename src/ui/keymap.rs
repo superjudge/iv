@@ -512,6 +512,9 @@ fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<Stri
     bind(&["x"], Action::SetMark(Mark::Reject));
     bind(&["d"], Action::SetMark(Mark::Trash));
     bind(&["u"], Action::SetMark(Mark::Unmarked));
+    bind(&["m"], Action::ToggleSelect);
+    bind(&["V"], Action::ToggleSelectRange);
+    bind(&["M"], Action::ClearSelection);
     bind(&["z"], Action::ToggleZoom);
     bind(&["v"], Action::ToggleGrid);
     bind(&["H"], Action::ToggleHistogram);

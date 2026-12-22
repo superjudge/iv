@@ -30,7 +30,7 @@ use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest_with_
 use crate::ingest::history::{
     IngestDisposition, ingest_history_path_for_cache, load_ingest_history, match_scan_history,
 };
-use crate::ingest::plan::{online_ingest_roots, plan_ingest_with_drafts_and_exclusions};
+use crate::ingest::plan::{online_ingest_roots, plan_ingest_batch};
 use crate::ingest::{IngestScan, IngestSource, MountedIngestSource};
 use crate::model::EditParams;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
@@ -38,7 +38,7 @@ use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
 use crate::shoot::manifest::save_manifest_atomic;
 use crate::shoot::{PhotoItem, Shoot, open_shoot_fast, reconcile_shoot_in_place};
 
-use self::grid::{GridState, show_grid_view};
+use self::grid::{GridState, show_grid_view_with_selection};
 use self::ingest_view::{
     IngestViewAction, show_ingest_empty_or_status, show_ingest_modals, show_ingest_top_panel,
 };
@@ -934,12 +934,15 @@ impl IvApp {
         };
         let drafts = ing.drafts();
         let excluded = ing.excluded_item_ids();
-        let plan = plan_ingest_with_drafts_and_exclusions(
+        let selected = ing.selected_item_ids_for_plan();
+        let plan = plan_ingest_batch(
             scan,
             target_root_name,
             target_root_path,
             &drafts,
             &excluded,
+            selected.as_ref(),
+            &ing.target_mode,
         );
         self.session.adopt_ingest_plan(plan);
     }
@@ -1336,6 +1339,18 @@ impl IvApp {
                         IngestViewAction::ToggleShowHandled => {
                             self.apply_widget(WidgetEvent::IngestToggleShowHandled);
                         }
+                        IngestViewAction::SetTargetByDate => {
+                            self.apply_widget(WidgetEvent::IngestSetTargetByDate);
+                        }
+                        IngestViewAction::SetNamedShootSlug(slug) => {
+                            self.apply_widget(WidgetEvent::IngestSetNamedShootSlug(slug));
+                        }
+                        IngestViewAction::ClearSelection => {
+                            self.apply_widget(WidgetEvent::IngestClearSelection);
+                        }
+                        IngestViewAction::SelectAllVisible => {
+                            self.apply_widget(WidgetEvent::IngestSelectAllVisible);
+                        }
                     }
                 }
                 if show_empty {
@@ -1404,7 +1419,8 @@ impl IvApp {
                 let active_idx = self.session.active_idx();
                 let grid_out = {
                     let photos = self.session.active_photos().unwrap();
-                    show_grid_view(
+                    let selected_keys = self.session.ingest().map(|ing| &ing.selected_keys);
+                    show_grid_view_with_selection(
                         ui,
                         &mut self.grid,
                         &self.decode_cache,
@@ -1412,6 +1428,7 @@ impl IvApp {
                         &filtered,
                         active_idx,
                         scroll_flag,
+                        selected_keys,
                     )
                 };
                 self.apply_widget(WidgetEvent::SetGridCols(grid_out.cols));

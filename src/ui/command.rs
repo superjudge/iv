@@ -76,6 +76,11 @@ pub enum Action {
     Reload,
     OpenPath(PathBuf),
     OpenIngest(Option<PathBuf>),
+    ToggleSelect,
+    ToggleSelectRange,
+    SelectAll,
+    ClearSelection,
+    SetIngestNamedShoot(Option<String>),
     Quit,
     Noop,
     StatusMessage(String),
@@ -143,6 +148,12 @@ impl Action {
             Action::OpenPath(p) => format!(":open {}", p.display()),
             Action::OpenIngest(Some(p)) => format!(":ingest {}", p.display()),
             Action::OpenIngest(None) => ":ingest".to_string(),
+            Action::ToggleSelect => ":select".to_string(),
+            Action::ToggleSelectRange => ":select range".to_string(),
+            Action::SelectAll => ":select all".to_string(),
+            Action::ClearSelection => ":select clear".to_string(),
+            Action::SetIngestNamedShoot(Some(slug)) => format!(":named-shoot {slug}"),
+            Action::SetIngestNamedShoot(None) => ":named-shoot clear".to_string(),
             Action::Quit => ":quit".to_string(),
             Action::Noop => ":nop".to_string(),
             Action::StatusMessage(_) => ":status".to_string(),
@@ -215,6 +226,11 @@ impl Action {
             Action::Reload => "Reload current shoot & config",
             Action::OpenPath(_) => "Open shoot or image path",
             Action::OpenIngest(_) => "Open Ingest view for a mounted card or folder",
+            Action::ToggleSelect => "Toggle current photo in Ingest batch selection",
+            Action::ToggleSelectRange => "Start or finish range selection in Ingest",
+            Action::SelectAll => "Select all visible photos in Ingest",
+            Action::ClearSelection => "Clear Ingest batch selection",
+            Action::SetIngestNamedShoot(_) => "Set or clear Named Shoot slug for Ingest",
             Action::Quit => "Quit iv",
             Action::Noop => "No operation (unbind key)",
             Action::StatusMessage(_) => "Display status message",
@@ -460,6 +476,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         usage: ":ingest [path]",
         description: "Open Ingest view for a mounted camera card or folder",
+    },
+    CommandSpec {
+        name: "select",
+        aliases: &[],
+        usage: ":select [toggle|range|all|clear]",
+        description: "Toggle, range-select, select all, or clear Ingest batch selection",
+    },
+    CommandSpec {
+        name: "named-shoot",
+        aliases: &["named_shoot"],
+        usage: ":named-shoot <slug|clear>",
+        description: "Set or clear Named Shoot slug for Ingest batch",
     },
     CommandSpec {
         name: "quit",
@@ -774,6 +802,29 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
                 Ok(Action::OpenIngest(Some(PathBuf::from(rest))))
             }
         }
+        "select" => {
+            if rest.is_empty() || rest.eq_ignore_ascii_case("toggle") {
+                Ok(Action::ToggleSelect)
+            } else if rest.eq_ignore_ascii_case("range") {
+                Ok(Action::ToggleSelectRange)
+            } else if rest.eq_ignore_ascii_case("all") {
+                Ok(Action::SelectAll)
+            } else if rest.eq_ignore_ascii_case("clear") {
+                Ok(Action::ClearSelection)
+            } else {
+                Err("Usage: select [toggle|range|all|clear]".to_string())
+            }
+        }
+        "named-shoot" | "named_shoot" => {
+            if rest.is_empty() {
+                return Err("Usage: named-shoot <slug|clear>".to_string());
+            }
+            if rest.eq_ignore_ascii_case("clear") {
+                Ok(Action::SetIngestNamedShoot(None))
+            } else {
+                Ok(Action::SetIngestNamedShoot(Some(rest.to_string())))
+            }
+        }
         "q" | "quit" => {
             reject_extra_args(raw_verb, rest)?;
             Ok(Action::Quit)
@@ -829,6 +880,8 @@ pub fn complete_command(prefix: &str) -> Vec<String> {
                 ],
             ),
             "open-selected" | "open_selected" => ("open-selected", &["keep-sidebar"]),
+            "select" => ("select", &["all", "clear", "range", "toggle"]),
+            "named-shoot" | "named_shoot" => ("named-shoot", &["clear"]),
             _ => return Vec::new(),
         };
         let mut out: Vec<String> = options
@@ -963,6 +1016,18 @@ mod tests {
             parse_command(":ingest /mnt/card"),
             Ok(Action::OpenIngest(Some(PathBuf::from("/mnt/card"))))
         );
+        assert_eq!(parse_command("select"), Ok(Action::ToggleSelect));
+        assert_eq!(parse_command("select range"), Ok(Action::ToggleSelectRange));
+        assert_eq!(parse_command("select all"), Ok(Action::SelectAll));
+        assert_eq!(parse_command("select clear"), Ok(Action::ClearSelection));
+        assert_eq!(
+            parse_command("named-shoot lofoten-trip"),
+            Ok(Action::SetIngestNamedShoot(Some("lofoten-trip".into())))
+        );
+        assert_eq!(
+            parse_command("named-shoot clear"),
+            Ok(Action::SetIngestNamedShoot(None))
+        );
         assert_eq!(parse_command("q"), Ok(Action::Quit));
         assert_eq!(parse_command("nop"), Ok(Action::Noop));
     }
@@ -993,6 +1058,16 @@ mod tests {
     fn complete_command_supports_verb_prefixes_and_arguments() {
         assert_eq!(complete_command("fil"), vec!["filter"]);
         assert_eq!(complete_command("in"), vec!["ingest"]);
+        assert_eq!(
+            complete_command("select "),
+            vec![
+                "select all",
+                "select clear",
+                "select range",
+                "select toggle"
+            ]
+        );
+        assert_eq!(complete_command("named-shoot "), vec!["named-shoot clear"]);
         assert_eq!(
             complete_command("filter "),
             vec![
@@ -1096,6 +1171,12 @@ mod tests {
             Action::OpenPath(PathBuf::from("/tmp/shoot")),
             Action::OpenIngest(None),
             Action::OpenIngest(Some(PathBuf::from("/mnt/card"))),
+            Action::ToggleSelect,
+            Action::ToggleSelectRange,
+            Action::SelectAll,
+            Action::ClearSelection,
+            Action::SetIngestNamedShoot(Some("lofoten".into())),
+            Action::SetIngestNamedShoot(None),
             Action::Quit,
             Action::Noop,
         ];

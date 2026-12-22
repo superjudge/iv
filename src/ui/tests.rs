@@ -1,5 +1,6 @@
 use egui::Modifiers;
 
+use super::grid::show_grid_view;
 use super::*;
 use crate::model::AspectPreset;
 use crate::test_fixtures::{encode_rgb_jpeg, encode_rgb_jpeg_with_exif, write_solid_jpeg};

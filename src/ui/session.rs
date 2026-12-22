@@ -9,7 +9,8 @@ use crate::ingest::IngestScan;
 use crate::ingest::execute::{IngestProgress, IngestSummary};
 use crate::ingest::history::IngestDisposition;
 use crate::ingest::plan::{
-    IngestItemDraft, IngestPlan, IngestTargetRoot, default_ingest_root_index,
+    IngestItemDraft, IngestPlan, IngestTargetMode, IngestTargetRoot, default_ingest_root_index,
+    normalize_shoot_slug,
 };
 use crate::model::{
     EditParams, FolderSlot, Mark, apply_aspect_preset, apply_rotate_90_step,
@@ -167,6 +168,10 @@ pub enum WidgetEvent {
     IngestCancelDiscard,
     IngestRequestQuit,
     IngestToggleShowHandled,
+    IngestSetTargetByDate,
+    IngestSetNamedShootSlug(String),
+    IngestClearSelection,
+    IngestSelectAllVisible,
 }
 
 /// Coalesced side-effect bundle returned by every [`UiSession`] transition.
@@ -346,6 +351,12 @@ pub struct IngestSessionState {
     pub pending_discard: Option<PendingIngestDiscard>,
     pub handled_dispositions: BTreeMap<String, IngestDisposition>,
     pub show_handled: bool,
+    pub selected_keys: HashSet<String>,
+    pub selection_anchor: Option<usize>,
+    selection_base: HashSet<String>,
+    pub target_mode: IngestTargetMode,
+    pub slug_input: String,
+    pub slug_error: Option<String>,
     pub online_roots: Vec<IngestTargetRoot>,
     pub selected_root_idx: Option<usize>,
     pub plan: Option<IngestPlan>,
@@ -380,6 +391,12 @@ impl IngestSessionState {
             pending_discard: None,
             handled_dispositions: BTreeMap::new(),
             show_handled: false,
+            selected_keys: HashSet::new(),
+            selection_anchor: None,
+            selection_base: HashSet::new(),
+            target_mode: IngestTargetMode::ByDate,
+            slug_input: String::new(),
+            slug_error: None,
             online_roots: Vec::new(),
             selected_root_idx: None,
             plan: None,
@@ -430,6 +447,30 @@ impl IngestSessionState {
     /// Returns the set of item IDs currently excluded from planning as already handled.
     pub fn excluded_item_ids(&self) -> HashSet<String> {
         self.handled_dispositions.keys().cloned().collect()
+    }
+
+    pub fn selected_count(&self) -> usize {
+        self.selected_keys.len()
+    }
+
+    pub fn is_selected(&self, key: &str) -> bool {
+        self.selected_keys.contains(key)
+    }
+
+    pub fn range_selection_active(&self) -> bool {
+        self.selection_anchor.is_some()
+    }
+
+    /// Returns `Some(&selected_keys)` when a non-empty batch selection is active.
+    pub fn selected_item_ids_for_plan(&self) -> Option<HashSet<String>> {
+        (!self.selected_keys.is_empty()).then(|| self.selected_keys.clone())
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_keys.clear();
+        self.selection_anchor = None;
+        self.selection_base.clear();
+        self.plan_stale = true;
     }
 
     /// Computes live culling mark counts over the scanned **Ingest Source** items.
@@ -1131,6 +1172,13 @@ impl UiSession {
                         self.sidebar.focused = false;
                     } else if ctx.is_zoomed {
                         effects.set_viewport(ViewportEffect::Reset);
+                    } else if let Some(ing) = &mut self.ingest {
+                        if ing.selection_anchor.is_some() {
+                            ing.selection_anchor = None;
+                            ing.selection_base.clear();
+                        } else if !ing.selected_keys.is_empty() {
+                            ing.clear_selection();
+                        }
                     }
                 }
             },
@@ -1167,6 +1215,53 @@ impl UiSession {
             }
             Action::OpenIngest(path) => {
                 self.request_open_ingest(path, ctx.now, &mut effects);
+            }
+            Action::ToggleSelect => {
+                if focus != FocusOwner::Sidebar
+                    && let Some(idx) = self.active_idx()
+                    && let Some(ing) = &mut self.ingest
+                    && let Some(photo) = ing.photos.get(idx)
+                {
+                    let key = photo.key.clone();
+                    if !ing.selected_keys.insert(key.clone()) {
+                        ing.selected_keys.remove(&key);
+                    }
+                    ing.selection_anchor = None;
+                    ing.selection_base.clear();
+                    ing.plan_stale = true;
+                }
+            }
+            Action::ToggleSelectRange => {
+                if focus != FocusOwner::Sidebar
+                    && let Some(idx) = self.active_idx()
+                    && let Some(ing) = &mut self.ingest
+                {
+                    if ing.selection_anchor.is_some() {
+                        ing.selection_anchor = None;
+                        ing.selection_base.clear();
+                    } else if let Some(photo) = ing.photos.get(idx) {
+                        ing.selection_base = ing.selected_keys.clone();
+                        ing.selection_anchor = Some(idx);
+                        ing.selected_keys.insert(photo.key.clone());
+                        ing.plan_stale = true;
+                    }
+                }
+            }
+            Action::SelectAll => {
+                self.select_all_visible_ingest();
+            }
+            Action::ClearSelection => {
+                if let Some(ing) = &mut self.ingest {
+                    ing.clear_selection();
+                }
+            }
+            Action::SetIngestNamedShoot(opt_slug) => {
+                if self.ingest.is_some() {
+                    match opt_slug {
+                        None => self.set_ingest_target_by_date(&mut effects),
+                        Some(raw) => self.set_ingest_named_shoot_slug(raw, ctx.now, &mut effects),
+                    }
+                }
             }
             Action::Quit => {
                 self.request_quit(ctx.now, &mut effects);
@@ -1378,6 +1473,7 @@ impl UiSession {
                 self.sidebar.focused = false;
                 if let Some(ing) = &mut self.ingest {
                     ing.active_idx = Some(idx);
+                    self.update_ingest_range_selection();
                     self.exit_crop_if_uneditable();
                     effects.cache.decode_window = true;
                 } else {
@@ -1516,6 +1612,20 @@ impl UiSession {
                 self.scroll_grid_to_active = true;
                 effects.cache.decode_window = true;
                 effects.repaint = true;
+            }
+            WidgetEvent::IngestSetTargetByDate => {
+                self.set_ingest_target_by_date(&mut effects);
+            }
+            WidgetEvent::IngestSetNamedShootSlug(raw) => {
+                self.set_ingest_named_shoot_slug(raw, now, &mut effects);
+            }
+            WidgetEvent::IngestClearSelection => {
+                if let Some(ing) = &mut self.ingest {
+                    ing.clear_selection();
+                }
+            }
+            WidgetEvent::IngestSelectAllVisible => {
+                self.select_all_visible_ingest();
             }
         }
 
@@ -1803,6 +1913,7 @@ impl UiSession {
             current_pos.saturating_sub((-delta) as usize)
         };
         self.set_active_idx_raw(Some(filtered[next_pos]));
+        self.update_ingest_range_selection();
         effects.set_viewport(ViewportEffect::Reset);
         self.scroll_grid_to_active = true;
         self.exit_crop_if_uneditable();
@@ -1825,6 +1936,7 @@ impl UiSession {
             *filtered.last().unwrap()
         };
         self.set_active_idx_raw(Some(idx));
+        self.update_ingest_range_selection();
         effects.set_viewport(ViewportEffect::Reset);
         self.scroll_grid_to_active = true;
         self.exit_crop_if_uneditable();
@@ -2242,6 +2354,124 @@ impl UiSession {
         effects
     }
 
+    fn select_all_visible_ingest(&mut self) {
+        let visible = self.filtered_indices();
+        if let Some(ing) = &mut self.ingest {
+            ing.selected_keys.clear();
+            for idx in visible {
+                if let Some(photo) = ing.photos.get(idx) {
+                    ing.selected_keys.insert(photo.key.clone());
+                }
+            }
+            ing.selection_anchor = None;
+            ing.selection_base.clear();
+            ing.plan_stale = true;
+        }
+    }
+
+    fn update_ingest_range_selection(&mut self) {
+        let has_anchor = self
+            .ingest
+            .as_ref()
+            .is_some_and(|ing| ing.selection_anchor.is_some());
+        if !has_anchor {
+            return;
+        }
+        let filtered = self.filtered_indices();
+        let Some(ing) = &mut self.ingest else {
+            return;
+        };
+        let (Some(anchor), Some(active)) = (ing.selection_anchor, ing.active_idx) else {
+            return;
+        };
+        let (Some(pos_a), Some(pos_b)) = (
+            filtered.iter().position(|&i| i == anchor),
+            filtered.iter().position(|&i| i == active),
+        ) else {
+            return;
+        };
+        let (start, end) = if pos_a <= pos_b {
+            (pos_a, pos_b)
+        } else {
+            (pos_b, pos_a)
+        };
+        ing.selected_keys = ing.selection_base.clone();
+        for &idx in &filtered[start..=end] {
+            if let Some(photo) = ing.photos.get(idx) {
+                ing.selected_keys.insert(photo.key.clone());
+            }
+        }
+        ing.plan_stale = true;
+    }
+
+    fn set_ingest_target_by_date(&mut self, effects: &mut SessionEffects) {
+        let Some(ing) = &mut self.ingest else {
+            return;
+        };
+        ing.target_mode = IngestTargetMode::ByDate;
+        ing.slug_input.clear();
+        ing.slug_error = None;
+        ing.plan_stale = true;
+        if ing.scan.is_some()
+            && let Some(root) = ing.selected_root()
+        {
+            effects.push_command(SessionCommand::ReplanIngest {
+                target_root_name: root.name.clone(),
+                target_root_path: root.path.clone(),
+            });
+        }
+    }
+
+    fn set_ingest_named_shoot_slug(
+        &mut self,
+        raw: String,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        let mut status_err: Option<String> = None;
+        if let Some(ing) = &mut self.ingest {
+            ing.slug_input = raw.clone();
+            ing.plan_stale = true;
+            if raw.trim().is_empty() {
+                ing.target_mode = IngestTargetMode::ByDate;
+                ing.slug_error = None;
+                if ing.scan.is_some()
+                    && let Some(root) = ing.selected_root()
+                {
+                    effects.push_command(SessionCommand::ReplanIngest {
+                        target_root_name: root.name.clone(),
+                        target_root_path: root.path.clone(),
+                    });
+                }
+            } else {
+                match normalize_shoot_slug(&raw) {
+                    Ok(slug) => {
+                        ing.target_mode = IngestTargetMode::NamedShoot {
+                            slug,
+                            anchor_date: None,
+                        };
+                        ing.slug_error = None;
+                        if ing.scan.is_some()
+                            && let Some(root) = ing.selected_root()
+                        {
+                            effects.push_command(SessionCommand::ReplanIngest {
+                                target_root_name: root.name.clone(),
+                                target_root_path: root.path.clone(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        ing.slug_error = Some(err.clone());
+                        status_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = status_err {
+            self.set_status(err, now);
+        }
+    }
+
     fn prompt_ingest_discard(&mut self, pending: PendingIngestDiscard) {
         self.exit_crop_mode();
         if let Some(ing) = &mut self.ingest {
@@ -2390,6 +2620,12 @@ impl UiSession {
         ing.plan_stale = false;
         ing.handled_dispositions = handled;
         ing.show_handled = false;
+        ing.selected_keys.clear();
+        ing.selection_anchor = None;
+        ing.selection_base.clear();
+        ing.target_mode = IngestTargetMode::ByDate;
+        ing.slug_input.clear();
+        ing.slug_error = None;
         ing.filter = Filter::All;
         ing.last_summary = None;
         ing.last_error = None;
@@ -2502,17 +2738,20 @@ impl UiSession {
                             if &item.fingerprint == fp {
                                 ing.handled_dispositions
                                     .insert(item.id.clone(), entry.disposition);
+                                ing.selected_keys.remove(&item.id);
                             }
                         }
                     }
                 }
+                ing.selection_anchor = None;
+                ing.selection_base.clear();
                 let selected_root = ing
                     .selected_root()
                     .map(|r| (r.name.clone(), r.path.clone()));
                 ing.last_summary = Some(summary);
                 ing.last_error = None;
                 if errors == 0 {
-                    ing.unexecuted_dirty = false;
+                    ing.refresh_dirty_flag();
                     self.set_status(format!("Ingest complete: copied {copied} file(s)"), now);
                 } else {
                     self.set_status(
@@ -4261,6 +4500,8 @@ mod tests {
             available_bytes: Some(10_000),
             already_present_count: 0,
             excluded_handled_count: 0,
+            selected_batch_count: None,
+            target_mode: IngestTargetMode::ByDate,
             trash_skipped_count: 0,
             mtime_fallback_count: 0,
             renames: Vec::new(),
@@ -4565,5 +4806,138 @@ mod tests {
         );
         assert!(!s.ingest_has_unexecuted_changes());
         assert_eq!(s.filtered_indices(), vec![2]);
+    }
+
+    #[test]
+    fn ingest_batch_selection_range_and_named_shoot_commands() {
+        use crate::ingest::history::IngestHistoryEntry;
+        use crate::ingest::{IngestDateSource, IngestFileRef, IngestItem};
+
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let mut s = UiSession::new(Config::default(), None, Vec::new(), false);
+        let card = PathBuf::from("/mnt/sd");
+        let _ = s.apply_action(Action::OpenIngest(Some(card.clone())), ctx);
+
+        let make_item = |name: &str, fp: &str| IngestItem {
+            id: format!("dcim/100/{}", name.to_ascii_lowercase()),
+            rel_dir: PathBuf::from("DCIM/100"),
+            stem: name.into(),
+            jpeg: Some(IngestFileRef {
+                path: card.join(format!("DCIM/100/{name}.JPG")),
+                file_name: format!("{name}.JPG"),
+                size_bytes: 100,
+                mtime: None,
+            }),
+            raw: None,
+            capture_time: None,
+            date_source: IngestDateSource::FileMtime,
+            exif: Default::default(),
+            total_bytes: 100,
+            fingerprint: fp.into(),
+        };
+        let scan = IngestScan {
+            source_label: "SD".into(),
+            source_root: Some(card.clone()),
+            items: vec![
+                make_item("P1", "fp-1"),
+                make_item("P2", "fp-2"),
+                make_item("P3", "fp-3"),
+                make_item("P4", "fp-4"),
+            ],
+            video_count: 0,
+            video_examples: Vec::new(),
+        };
+        let roots = vec![IngestTargetRoot {
+            config_index: 0,
+            name: "Main".into(),
+            path: PathBuf::from("/mnt/main"),
+            ingest_default: true,
+        }];
+        let _ = s.adopt_ingest_scan(&card, Ok(scan), roots, BTreeMap::new(), now);
+
+        // Toggle P1 with `m`, start range at P3 with `V`, move to P4 -> P1, P3, P4 selected.
+        let _ = s.handle_key_event(key("m"), ctx);
+        assert_eq!(s.ingest().unwrap().selected_count(), 1);
+        let _ = s.apply_action(Action::MoveNext(2), ctx);
+        let _ = s.handle_key_event(key("V"), ctx);
+        assert!(s.ingest().unwrap().range_selection_active());
+        let _ = s.apply_action(Action::MoveNext(1), ctx);
+        assert_eq!(s.ingest().unwrap().selected_count(), 3);
+        assert!(s.ingest().unwrap().is_selected("dcim/100/p1"));
+        assert!(!s.ingest().unwrap().is_selected("dcim/100/p2"));
+        assert!(s.ingest().unwrap().is_selected("dcim/100/p3"));
+        assert!(s.ingest().unwrap().is_selected("dcim/100/p4"));
+
+        // Escape clears range anchor first, then clears selection.
+        let _ = s.apply_action(Action::ExitToNormal, ctx);
+        assert!(!s.ingest().unwrap().range_selection_active());
+        assert_eq!(s.ingest().unwrap().selected_count(), 3);
+        let _ = s.apply_action(Action::ExitToNormal, ctx);
+        assert_eq!(s.ingest().unwrap().selected_count(), 0);
+
+        // Invalid Named Shoot slug surfaces error; valid slug replans cleanly.
+        let _ = s.apply_action(Action::SetIngestNamedShoot(Some("../bad".into())), ctx);
+        assert!(s.ingest().unwrap().slug_error.is_some());
+        let fx_slug = s.apply_action(
+            Action::SetIngestNamedShoot(Some("Lofoten Trip".into())),
+            ctx,
+        );
+        assert_eq!(
+            s.ingest().unwrap().target_mode,
+            IngestTargetMode::NamedShoot {
+                slug: "lofoten-trip".into(),
+                anchor_date: None
+            }
+        );
+        assert!(fx_slug.commands.contains(&SessionCommand::ReplanIngest {
+            target_root_name: "Main".into(),
+            target_root_path: PathBuf::from("/mnt/main"),
+        }));
+
+        // Mark P2 Keep (outside batch) and select P1 for batch completion -> P2 stays dirty!
+        let _ = s.apply_action(Action::JumpFirst, ctx);
+        let _ = s.handle_key_event(key("m"), ctx); // select P1
+        let _ = s.apply_action(Action::MoveNext(1), ctx); // move to P2
+        let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert!(s.ingest_has_unexecuted_changes());
+
+        let _ = s.adopt_ingest_completion(
+            Ok(IngestSummary {
+                shoots_touched: vec![PathBuf::from("/mnt/main/2026/2026-12-22-lofoten-trip")],
+                items_copied: 1,
+                files_copied: 1,
+                bytes_copied: 100,
+                skipped_existing: 0,
+                trash_skipped: 0,
+                renamed: 0,
+                manifests_written: 0,
+                recorded_outcomes: vec![(
+                    "fp-1".into(),
+                    IngestHistoryEntry {
+                        disposition: IngestDisposition::Copied,
+                        target_shoot: None,
+                        resolved_stem: None,
+                    },
+                )],
+                errors: Vec::new(),
+            }),
+            now,
+        );
+        assert_eq!(s.ingest().unwrap().selected_count(), 0);
+        // P2 still carries an un-executed Keep mark, so discard protection remains armed.
+        assert!(s.ingest_has_unexecuted_changes());
+        // Named Shoot slug stays set for incremental missed-frame merges.
+        assert!(matches!(
+            s.ingest().unwrap().target_mode,
+            IngestTargetMode::NamedShoot { .. }
+        ));
+
+        let fx_clear = s.apply_action(Action::SetIngestNamedShoot(None), ctx);
+        assert_eq!(s.ingest().unwrap().target_mode, IngestTargetMode::ByDate);
+        assert!(fx_clear.commands.contains(&SessionCommand::ReplanIngest {
+            target_root_name: "Main".into(),
+            target_root_path: PathBuf::from("/mnt/main"),
+        }));
     }
 }

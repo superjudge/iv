@@ -12,7 +12,7 @@ use super::theme::{
     TEXT_LIGHT_205, TEXT_MUTED_130, TEXT_MUTED_135, TEXT_MUTED_165, TITLE_SLATE,
 };
 use crate::ingest::history::IngestDisposition;
-use crate::ingest::plan::{IngestPlan, IngestRefusal};
+use crate::ingest::plan::{IngestPlan, IngestRefusal, IngestTargetMode};
 
 /// Actions emitted by user interactions inside the **Ingest** panels and modals.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +27,10 @@ pub enum IngestViewAction {
     ConfirmDiscard,
     CancelDiscard,
     ToggleShowHandled,
+    SetTargetByDate,
+    SetNamedShootSlug(String),
+    ClearSelection,
+    SelectAllVisible,
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -191,14 +195,22 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
                             action = IngestViewAction::ToggleShowHandled;
                         }
                     }
-                    if let Some(active) = state.active_idx.and_then(|i| state.photos.get(i))
-                        && let Some(disp) = state.disposition_for(&active.key)
-                    {
-                        let (badge, color) = match disp {
-                            IngestDisposition::Copied => ("[ingested]", COMMAND_GREEN),
-                            IngestDisposition::SkippedTrash => ("[skipped]", AMBER_ACCENT),
-                        };
-                        ui.label(RichText::new(badge).monospace().size(10.5).color(color));
+                    if let Some(active) = state.active_idx.and_then(|i| state.photos.get(i)) {
+                        if state.is_selected(&active.key) {
+                            ui.label(
+                                RichText::new("[SELECTED]")
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(SKY_ACCENT),
+                            );
+                        }
+                        if let Some(disp) = state.disposition_for(&active.key) {
+                            let (badge, color) = match disp {
+                                IngestDisposition::Copied => ("[ingested]", COMMAND_GREEN),
+                                IngestDisposition::SkippedTrash => ("[skipped]", AMBER_ACCENT),
+                            };
+                            ui.label(RichText::new(badge).monospace().size(10.5).color(color));
+                        }
                     }
                     ui.label(
                         RichText::new("· read-only source")
@@ -208,6 +220,76 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
                     );
                 }
             });
+
+            if state.scan.is_some() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Mode:").size(11.5).color(SLATE_MUTED));
+                    let is_by_date = matches!(state.target_mode, IngestTargetMode::ByDate);
+                    if ui
+                        .selectable_label(is_by_date, "By Date")
+                        .on_hover_text("Group photos into <YYYY>/<YYYY-MM-DD>/ (:named-shoot clear)")
+                        .clicked()
+                        && !is_by_date
+                    {
+                        action = IngestViewAction::SetTargetByDate;
+                    }
+                    ui.label(
+                        RichText::new("Named Shoot:")
+                            .size(11.5)
+                            .color(SLATE_MUTED),
+                    );
+                    let mut slug_buf = state.slug_input.clone();
+                    let edit_resp = ui.add(
+                        egui::TextEdit::singleline(&mut slug_buf)
+                            .desired_width(150.0)
+                            .hint_text("slug (e.g. lofoten)"),
+                    );
+                    if edit_resp.changed() {
+                        action = IngestViewAction::SetNamedShootSlug(slug_buf);
+                    }
+                    if let Some(err) = &state.slug_error {
+                        ui.label(RichText::new(err).size(10.5).color(ERROR_SOFT));
+                    }
+
+                    ui.separator();
+                    let selected_count = state.selected_count();
+                    if selected_count > 0 {
+                        let range_tag = if state.range_selection_active() {
+                            " [RANGE]"
+                        } else {
+                            ""
+                        };
+                        ui.label(
+                            RichText::new(format!("{selected_count} selected{range_tag}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(SKY_ACCENT),
+                        );
+                        if ui
+                            .small_button("Clear")
+                            .on_hover_text("Clear batch selection (M / :select clear)")
+                            .clicked()
+                        {
+                            action = IngestViewAction::ClearSelection;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("All un-ingested (m toggle · V range)")
+                                .monospace()
+                                .size(10.5)
+                                .color(TEXT_MUTED_130),
+                        );
+                        if ui
+                            .small_button("Select all")
+                            .on_hover_text("Select all visible photos (:select all)")
+                            .clicked()
+                        {
+                            action = IngestViewAction::SelectAllVisible;
+                        }
+                    }
+                });
+            }
 
             if let Some(scan) = &state.scan
                 && scan.video_count > 0
@@ -472,6 +554,21 @@ fn show_ingest_plan_modal(ctx: &egui::Context, plan: &IngestPlan) -> IngestViewA
                 .color(Color32::WHITE),
             );
             ui.add_space(6.0);
+
+            let scope_str = match plan.selected_batch_count {
+                Some(n) => format!("Selected batch ({n} photo(s))"),
+                None => "All un-ingested photos".to_string(),
+            };
+            let mode_str = match &plan.target_mode {
+                IngestTargetMode::ByDate => "By Date".to_string(),
+                IngestTargetMode::NamedShoot { slug, .. } => format!("Named Shoot ({slug})"),
+            };
+            ui.label(
+                RichText::new(format!("Scope: {scope_str} · Mode: {mode_str}"))
+                    .monospace()
+                    .size(11.0)
+                    .color(SKY_ACCENT),
+            );
 
             let free_str = plan
                 .available_bytes

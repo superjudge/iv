@@ -470,3 +470,123 @@ fn headless_iv_app_reinsert_dedup_counter_rollover_reveal_and_cleared_cache_fall
     assert_eq!(plan3.renames.len(), 1);
     assert_eq!(plan3.renames[0].resolved_stem, "IMG2_2");
 }
+
+#[test]
+fn headless_iv_app_mixed_day_batch_selection_named_shoot_and_incremental_merge() {
+    use iv::model::Mark;
+    use iv::shoot::manifest::load_manifest;
+    use iv::ui::command::Action;
+
+    let dir = TempDir::new().unwrap();
+    let card = dir.path().join("SD_CARD");
+    let lib = dir.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    let cache_path = dir.path().join("cache/library_cache.json");
+
+    // Mixed 2-day card: Dec 20 has private + 2 trip frames (1 missed in batch 1); Dec 21 has trip + private.
+    write_file(
+        &card.join("DCIM/100_FUJI/PRIV_1.JPG"),
+        &make_exif_jpeg(16, 16, "2026:12:20 07:00:00"),
+    );
+    write_file(
+        &card.join("DCIM/100_FUJI/TRIP_1.JPG"),
+        &make_exif_jpeg(16, 16, "2026:12:20 08:00:00"),
+    );
+    write_file(
+        &card.join("DCIM/100_FUJI/TRIP_2.JPG"),
+        &make_exif_jpeg(16, 16, "2026:12:20 08:30:00"),
+    );
+    write_file(
+        &card.join("DCIM/100_FUJI/TRIP_3.JPG"),
+        &make_exif_jpeg(16, 16, "2026:12:21 09:00:00"),
+    );
+    write_file(
+        &card.join("DCIM/100_FUJI/PRIV_2.JPG"),
+        &make_exif_jpeg(16, 16, "2026:12:21 10:00:00"),
+    );
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".to_string(),
+            path: lib.clone(),
+            ingest_default: true,
+        }],
+        ..Default::default()
+    };
+
+    let wait_exec = |app: &mut IvApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.ingest_state().is_some_and(|s| s.executing) && Instant::now() < deadline {
+            app.poll_background();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let mut app = IvApp::new_headless(None, cfg, None, cache_path);
+    app.open_ingest(Some(card));
+
+    // Render once so Named Shoot controls & grid selection code paths are exercised.
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    out.textures_delta.clear();
+
+    // Batch 1: select TRIP_1 (index 1) and TRIP_3 (index 3), edit TRIP_1 (+0.5 EV), mark Keep,
+    // ingest as Named Shoot "lofoten".
+    app.apply_action(Action::MoveNext(1)); // TRIP_1
+    assert_eq!(app.active_photo().unwrap().stem, "TRIP_1");
+    app.handle_key_event(key("m"));
+    app.apply_action(Action::AdjustExposure(0.5));
+    app.apply_action(Action::SetMark(Mark::Keep)); // auto-advances to TRIP_2
+    app.apply_action(Action::MoveNext(1)); // TRIP_3
+    assert_eq!(app.active_photo().unwrap().stem, "TRIP_3");
+    app.handle_key_event(key("m"));
+    app.apply_action(Action::SetIngestNamedShoot(Some("lofoten".into())));
+    app.apply_action(Action::Execute);
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+    wait_exec(&mut app);
+
+    let named_dir = lib.join("2026/2026-12-20-lofoten");
+    assert!(named_dir.join("selected/TRIP_1.JPG").exists());
+    assert!(named_dir.join("TRIP_3.JPG").exists());
+    assert!(!named_dir.join("PRIV_1.JPG").exists());
+    assert!(!named_dir.join("TRIP_2.JPG").exists());
+    assert!(!named_dir.join("PRIV_2.JPG").exists());
+    let m1 = load_manifest(&named_dir).unwrap().unwrap();
+    assert_eq!(m1.photos["trip_1"].edit.exposure_ev, 0.5);
+
+    // Completed batch items drop out immediately leaving PRIV_1, TRIP_2, PRIV_2.
+    assert_eq!(app.ingest_state().unwrap().selected_count(), 0);
+    assert_eq!(app.ingest_state().unwrap().handled_count(), 2);
+
+    // Batch 2: select missed frame TRIP_2, edit (-0.25 EV), mark Keep, merge into SAME Named Shoot!
+    let idx_trip2 = app
+        .ingest_state()
+        .unwrap()
+        .photos
+        .iter()
+        .position(|p| p.stem == "TRIP_2")
+        .unwrap();
+    app.apply_widget(WidgetEvent::GridClickPhoto(idx_trip2));
+    app.handle_key_event(key("m"));
+    app.apply_action(Action::AdjustExposure(-0.25));
+    app.apply_action(Action::SetMark(Mark::Keep));
+    app.apply_action(Action::Execute);
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+    wait_exec(&mut app);
+
+    assert!(named_dir.join("selected/TRIP_2.JPG").exists());
+    let m2 = load_manifest(&named_dir).unwrap().unwrap();
+    assert_eq!(m2.photos["trip_1"].edit.exposure_ev, 0.5);
+    assert_eq!(m2.photos["trip_2"].edit.exposure_ev, -0.25);
+
+    // Batch 3: switch back to By Date with zero selection -> remaining PRIV_1 & PRIV_2 land in date shoots.
+    app.apply_action(Action::SetIngestNamedShoot(None));
+    app.apply_action(Action::Execute);
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+    wait_exec(&mut app);
+
+    assert!(lib.join("2026/2026-12-20/PRIV_1.JPG").exists());
+    assert!(lib.join("2026/2026-12-21/PRIV_2.JPG").exists());
+    assert!(!lib.join("2026/2026-12-20").join(MANIFEST_FILENAME).exists());
+    assert!(!lib.join("2026/2026-12-21").join(MANIFEST_FILENAME).exists());
+}

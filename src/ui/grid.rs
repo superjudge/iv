@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, TextureHandle, pos2, vec2};
@@ -91,6 +91,30 @@ pub fn show_grid_view(
     active_photo_idx: Option<usize>,
     scroll_to_active: bool,
 ) -> GridRenderOutput {
+    show_grid_view_with_selection(
+        ui,
+        state,
+        decode_cache,
+        photos,
+        filtered_indices,
+        active_photo_idx,
+        scroll_to_active,
+        None,
+    )
+}
+
+/// Renders the responsive thumbnail grid with optional batch-selection highlighting (used by **Ingest**).
+#[allow(clippy::too_many_arguments)]
+pub fn show_grid_view_with_selection(
+    ui: &mut egui::Ui,
+    state: &mut GridState,
+    decode_cache: &DecodeCache,
+    photos: &[PhotoItem],
+    filtered_indices: &[usize],
+    active_photo_idx: Option<usize>,
+    scroll_to_active: bool,
+    selected_keys: Option<&HashSet<String>>,
+) -> GridRenderOutput {
     let available = ui.available_rect_before_wrap();
     ui.painter().rect_filled(available, 0.0, CANVAS_BG);
 
@@ -151,6 +175,8 @@ pub fn show_grid_view(
                                 continue;
                             };
                             let is_active = active_photo_idx == Some(photo_idx);
+                            let is_selected =
+                                selected_keys.is_some_and(|set| set.contains(&photo.key));
 
                             let (cell_rect, resp) =
                                 ui.allocate_exact_size(vec2(cell_w, cell_h), Sense::click());
@@ -163,7 +189,9 @@ pub fn show_grid_view(
                                 out.open_single = true;
                             }
 
-                            let bg = if is_active {
+                            let bg = if is_selected {
+                                Color32::from_rgb(26, 48, 56)
+                            } else if is_active {
                                 Color32::from_rgb(30, 41, 59)
                             } else if resp.hovered() {
                                 Color32::from_rgb(28, 32, 40)
@@ -172,6 +200,8 @@ pub fn show_grid_view(
                             };
                             let border = if is_active {
                                 Stroke::new(2.5, FOCUS_BLUE)
+                            } else if is_selected {
+                                Stroke::new(2.0, Color32::from_rgb(56, 189, 248))
                             } else if let Some(dot) = mark_dot_color(photo.mark) {
                                 Stroke::new(1.5, dot.linear_multiply(0.7))
                             } else {
@@ -253,6 +283,26 @@ pub fn show_grid_view(
                                         color,
                                     );
                                 }
+                            }
+
+                            // Batch selection checkmark badge in top-left corner of thumbnail
+                            if is_selected {
+                                let badge_rect = Rect::from_min_size(
+                                    pos2(thumb_box.left() + 4.0, thumb_box.top() + 4.0),
+                                    vec2(18.0, 18.0),
+                                );
+                                ui.painter().rect_filled(
+                                    badge_rect,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgb(14, 165, 233),
+                                );
+                                ui.painter().text(
+                                    badge_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "✓",
+                                    egui::FontId::proportional(12.0),
+                                    Color32::WHITE,
+                                );
                             }
 
                             // Mark indicator dot in top-right corner of thumbnail
