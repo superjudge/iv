@@ -881,3 +881,122 @@ fn headless_iv_app_offline_cache_browsing_filters_readonly_guards_and_cache_wipe
         "placeholder_texts={placeholder_texts}"
     );
 }
+
+#[test]
+fn headless_iv_app_cache_drive_non_eviction_online_prune_and_cache_prune() {
+    use iv::shoot::offline_cache::{CachePruneMode, load_offline_shoot};
+    use iv::ui::keymap::Action;
+
+    let tmp = TempDir::new().unwrap();
+    let cache_path = tmp.path().join("library_cache.json");
+
+    let drive_a = tmp.path().join("drive_a");
+    let a1 = drive_a.join("2025/2025-05-01");
+    let a2 = drive_a.join("2025/2025-05-02");
+    write_file(
+        &a1.join("A1.JPG"),
+        &make_simple_rgb_jpeg(32, 24, "2025:05:01 10:00:00"),
+    );
+    write_file(
+        &a2.join("A2.JPG"),
+        &make_simple_rgb_jpeg(32, 24, "2025:05:02 10:00:00"),
+    );
+
+    let drive_b = tmp.path().join("drive_b");
+    let b1 = drive_b.join("2026/2026-06-01");
+    let b2 = drive_b.join("2026/2026-06-02");
+    write_file(
+        &b1.join("B1.JPG"),
+        &make_simple_rgb_jpeg(32, 24, "2026:06:01 10:00:00"),
+    );
+    write_file(
+        &b1.join("B2.JPG"),
+        &make_simple_rgb_jpeg(32, 24, "2026:06:01 10:05:00"),
+    );
+    write_file(
+        &b2.join("B3.JPG"),
+        &make_simple_rgb_jpeg(32, 24, "2026:06:02 10:00:00"),
+    );
+
+    let cfg = Config {
+        library_roots: vec![
+            LibraryRoot {
+                name: "DriveA".into(),
+                path: drive_a.clone(),
+                ingest_default: false,
+            },
+            LibraryRoot {
+                name: "DriveB".into(),
+                path: drive_b.clone(),
+                ingest_default: false,
+            },
+        ],
+        ..Default::default()
+    };
+
+    let wait_cache = |app: &mut IvApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.drive_cache_in_flight() && Instant::now() < deadline {
+            app.poll_background();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.drive_cache_in_flight(), "drive cache timed out");
+    };
+
+    let wait_scan = |app: &mut IvApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.library_scanning() && Instant::now() < deadline {
+            app.poll_background();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.library_scanning(), "library scan timed out");
+    };
+
+    let mut app = IvApp::new_headless(None, cfg, None, cache_path);
+    let cache_dir = app.offline_cache_dir().to_path_buf();
+
+    // Startup must NOT auto-crawl newly mounted drives.
+    assert!(load_offline_shoot(&cache_dir, &a1).is_none());
+    assert!(load_offline_shoot(&cache_dir, &b1).is_none());
+
+    // :cache-drive DriveA indexes both shoots on DriveA.
+    app.apply_action(Action::CacheDrive(Some("DriveA".into())));
+    wait_cache(&mut app);
+    assert!(load_offline_shoot(&cache_dir, &a1).is_some());
+    assert!(load_offline_shoot(&cache_dir, &a2).is_some());
+    assert!(
+        app.status_message().unwrap_or("").contains("DriveA"),
+        "status={:?}",
+        app.status_message()
+    );
+
+    // Disconnect DriveA and cache DriveB -> DriveA MUST remain cached (no LRU eviction).
+    std::fs::remove_dir_all(&drive_a).unwrap();
+    app.apply_action(Action::CacheDrive(Some("DriveB".into())));
+    wait_cache(&mut app);
+    assert!(load_offline_shoot(&cache_dir, &a1).is_some());
+    assert!(load_offline_shoot(&cache_dir, &a2).is_some());
+    assert!(load_offline_shoot(&cache_dir, &b1).is_some());
+    assert!(load_offline_shoot(&cache_dir, &b2).is_some());
+
+    // Delete B2.JPG and entire b2 shoot on online DriveB, then :reload -> auto-prunes DriveB only.
+    std::fs::remove_file(b1.join("B2.JPG")).unwrap();
+    std::fs::remove_dir_all(&b2).unwrap();
+    app.apply_action(Action::Reload);
+    wait_scan(&mut app);
+    assert!(load_offline_shoot(&cache_dir, &a1).is_some());
+    assert!(load_offline_shoot(&cache_dir, &a2).is_some());
+    assert!(load_offline_shoot(&cache_dir, &b2).is_none());
+    assert_eq!(load_offline_shoot(&cache_dir, &b1).unwrap().photos.len(), 1);
+
+    // :cache-prune all reclaims everything with clear summary status.
+    app.apply_action(Action::CachePrune(CachePruneMode::All));
+    assert!(!cache_dir.exists());
+    assert!(
+        app.status_message()
+            .unwrap_or("")
+            .contains("Cleared offline cache"),
+        "status={:?}",
+        app.status_message()
+    );
+}

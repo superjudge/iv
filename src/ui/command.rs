@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::histogram::HistogramMode;
 use crate::model::{AspectPreset, Mark};
+use crate::shoot::offline_cache::CachePruneMode;
 
 /// Active gallery filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,6 +78,8 @@ pub enum Action {
     OpenPath(PathBuf),
     OpenIngest(Option<PathBuf>),
     JumpShoot(Option<String>),
+    CacheDrive(Option<String>),
+    CachePrune(CachePruneMode),
     ToggleSelect,
     ToggleSelectRange,
     SelectAll,
@@ -151,6 +154,10 @@ impl Action {
             Action::OpenIngest(None) => ":ingest".to_string(),
             Action::JumpShoot(Some(q)) => format!(":jump {q}"),
             Action::JumpShoot(None) => ":jump".to_string(),
+            Action::CacheDrive(Some(d)) => format!(":cache-drive {d}"),
+            Action::CacheDrive(None) => ":cache-drive".to_string(),
+            Action::CachePrune(CachePruneMode::Stale) => ":cache-prune".to_string(),
+            Action::CachePrune(CachePruneMode::All) => ":cache-prune all".to_string(),
             Action::ToggleSelect => ":select".to_string(),
             Action::ToggleSelectRange => ":select range".to_string(),
             Action::SelectAll => ":select all".to_string(),
@@ -230,6 +237,11 @@ impl Action {
             Action::OpenPath(_) => "Open shoot or image path",
             Action::OpenIngest(_) => "Open Ingest view for a mounted card or folder",
             Action::JumpShoot(_) => "Quick fuzzy filter & jump to any Shoot",
+            Action::CacheDrive(_) => "Index offline previews for a connected Library Root",
+            Action::CachePrune(CachePruneMode::Stale) => {
+                "Prune stale/corrupt Offline Cache entries (preserves offline roots)"
+            }
+            Action::CachePrune(CachePruneMode::All) => "Clear entire Offline Cache",
             Action::ToggleSelect => "Toggle current photo in Ingest batch selection",
             Action::ToggleSelectRange => "Start or finish range selection in Ingest",
             Action::SelectAll => "Select all visible photos in Ingest",
@@ -474,6 +486,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &["find", "filter-shoots"],
         usage: ":jump [query]",
         description: "Fuzzy filter and jump to any Shoot across Library Roots",
+    },
+    CommandSpec {
+        name: "cache-drive",
+        aliases: &["cache_drive"],
+        usage: ":cache-drive [drive]",
+        description: "Background-index offline previews for a connected Library Root",
+    },
+    CommandSpec {
+        name: "cache-prune",
+        aliases: &["cache_prune"],
+        usage: ":cache-prune [stale|all]",
+        description: "Prune stale Offline Cache entries or clear the entire cache",
     },
     CommandSpec {
         name: "open",
@@ -802,6 +826,19 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
         "jump" | "find" | "filter-shoots" => {
             let query = (!rest.is_empty()).then(|| rest.to_string());
             Ok(Action::JumpShoot(query))
+        }
+        "cache-drive" | "cache_drive" => {
+            let drive = (!rest.is_empty()).then(|| rest.to_string());
+            Ok(Action::CacheDrive(drive))
+        }
+        "cache-prune" | "cache_prune" => {
+            if rest.is_empty() || rest.eq_ignore_ascii_case("stale") {
+                Ok(Action::CachePrune(CachePruneMode::Stale))
+            } else if rest.eq_ignore_ascii_case("all") || rest.eq_ignore_ascii_case("clear") {
+                Ok(Action::CachePrune(CachePruneMode::All))
+            } else {
+                Err("Usage: cache-prune [stale|all]".to_string())
+            }
         }
         "open" => {
             if rest.is_empty() {
@@ -1187,6 +1224,10 @@ mod tests {
             Action::OpenIngest(Some(PathBuf::from("/mnt/card"))),
             Action::JumpShoot(None),
             Action::JumpShoot(Some("lofoten".into())),
+            Action::CacheDrive(None),
+            Action::CacheDrive(Some("TravelSSD".into())),
+            Action::CachePrune(CachePruneMode::Stale),
+            Action::CachePrune(CachePruneMode::All),
             Action::ToggleSelect,
             Action::ToggleSelectRange,
             Action::SelectAll,

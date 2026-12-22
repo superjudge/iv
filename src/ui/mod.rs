@@ -41,8 +41,9 @@ use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
 use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
 use crate::shoot::manifest::save_manifest_atomic;
 use crate::shoot::offline_cache::{
-    cache_shoot_previews, load_offline_shoot, offline_cache_dir_for_library_cache,
-    sync_shoot_metadata_to_offline_cache,
+    DriveCacheProgress, DriveCacheSummary, cache_library_drive, cache_shoot_previews,
+    load_offline_shoot, offline_cache_dir_for_library_cache, prune_offline_cache_manual,
+    prune_online_drives, sync_shoot_metadata_to_offline_cache,
 };
 use crate::shoot::{PhotoItem, Shoot, open_shoot_fast, reconcile_shoot_in_place};
 
@@ -125,6 +126,14 @@ struct IngestWorker {
     done_rx: Option<crossbeam_channel::Receiver<Result<IngestSummary, String>>>,
 }
 
+#[derive(Default)]
+struct DriveCacheWorker {
+    handle: Option<std::thread::JoinHandle<()>>,
+    progress_rx: Option<crossbeam_channel::Receiver<DriveCacheProgress>>,
+    done_rx: Option<crossbeam_channel::Receiver<Result<DriveCacheSummary, String>>>,
+    cancel: Arc<AtomicBool>,
+}
+
 struct AppLaunchConfig<'a> {
     launch_target: Option<&'a Path>,
     config: Config,
@@ -156,6 +165,7 @@ pub struct IvApp {
     histogram_cached: Option<(HistogramCacheKey, HistogramData)>,
     execute: ExecuteWorker,
     ingest_worker: IngestWorker,
+    drive_cache_worker: DriveCacheWorker,
     exif_scan_generation: Arc<AtomicU64>,
     exif_scan_rx: Option<crossbeam_channel::Receiver<ExifScanBatch>>,
     last_window_title: String,
@@ -262,15 +272,17 @@ impl IvApp {
                 Vec::new()
             };
 
+        let ingest_history_path = ingest_history_path_for_cache(&library_cache_path);
+        let offline_cache_dir = offline_cache_dir_for_library_cache(&library_cache_path);
+        if sync_library_scan && !drives.is_empty() {
+            let _ = prune_online_drives(&offline_cache_dir, &drives);
+        }
         let session = UiSession::new(config, config_error, drives, sidebar_open);
 
         let decode_cache = DecodeCache::new(workers);
         if let Some(ctx_wake) = egui_ctx.clone() {
             decode_cache.set_repaint_callback(Arc::new(move || ctx_wake.request_repaint()));
         }
-
-        let ingest_history_path = ingest_history_path_for_cache(&library_cache_path);
-        let offline_cache_dir = offline_cache_dir_for_library_cache(&library_cache_path);
         let mut app = Self {
             config_path,
             has_real_config_path,
@@ -290,6 +302,7 @@ impl IvApp {
             histogram_cached: None,
             execute: ExecuteWorker::default(),
             ingest_worker: IngestWorker::default(),
+            drive_cache_worker: DriveCacheWorker::default(),
             exif_scan_generation: Arc::new(AtomicU64::new(1)),
             exif_scan_rx: None,
             last_window_title: "iv".to_string(),
@@ -357,6 +370,18 @@ impl IvApp {
 
     pub fn offline_cache_dir(&self) -> &Path {
         &self.offline_cache_dir
+    }
+
+    pub fn drive_cache_in_flight(&self) -> bool {
+        self.session.drive_cache_in_flight().is_some()
+    }
+
+    pub fn library_scanning(&self) -> bool {
+        self.session.library_scanning()
+    }
+
+    pub fn status_message(&self) -> Option<&str> {
+        self.session.status_message()
     }
 
     pub fn drives(&self) -> &[LibraryDriveState] {
@@ -529,6 +554,23 @@ impl IvApp {
                 SessionCommand::ReloadCurrent => self.reload_current(),
                 SessionCommand::StartLibraryScan => self.start_library_scan(),
                 SessionCommand::ScanIngestSources => self.start_source_scan(),
+                SessionCommand::StartDriveCache {
+                    drive_name,
+                    root_path,
+                } => {
+                    self.start_drive_cache(drive_name, root_path);
+                }
+                SessionCommand::PruneOfflineCache { mode } => {
+                    let summary = prune_offline_cache_manual(
+                        &self.offline_cache_dir,
+                        self.session.drives(),
+                        mode,
+                    );
+                    let fx = self
+                        .session
+                        .adopt_cache_prune_result(mode, summary, Instant::now());
+                    self.run_effects(fx);
+                }
                 SessionCommand::StartExecute => self.start_execute(),
                 SessionCommand::StartIngestExecute => self.start_ingest_execute(),
                 SessionCommand::ComputeAutoLevels => self.compute_and_apply_auto_levels(),
@@ -652,6 +694,40 @@ impl IvApp {
                 }
                 Err(TryRecvError::Empty) => {}
             }
+        }
+
+        if let Some(rx) = &self.drive_cache_worker.progress_rx {
+            while let Ok(progress) = rx.try_recv() {
+                effects.merge(
+                    self.session
+                        .update_drive_cache_progress(progress, Instant::now()),
+                );
+                updated = true;
+            }
+        }
+
+        let drive_cache_done =
+            self.drive_cache_worker
+                .done_rx
+                .as_ref()
+                .and_then(|rx| match rx.try_recv() {
+                    Ok(res) => Some(res),
+                    Err(TryRecvError::Disconnected) => {
+                        Some(Err("drive cache worker disconnected".to_string()))
+                    }
+                    Err(TryRecvError::Empty) => None,
+                });
+        if let Some(res) = drive_cache_done {
+            if let Some(handle) = self.drive_cache_worker.handle.take() {
+                let _ = handle.join();
+            }
+            self.drive_cache_worker.progress_rx = None;
+            self.drive_cache_worker.done_rx = None;
+            effects.merge(
+                self.session
+                    .adopt_drive_cache_completion(res, Instant::now()),
+            );
+            updated = true;
         }
 
         if let Some(rx) = &self.execute.progress_rx {
@@ -938,6 +1014,7 @@ impl IvApp {
         }
         let roots = self.session.config().library_roots.clone();
         let cache_path = self.library_cache_path.clone();
+        let offline_cache_dir = self.offline_cache_dir.clone();
         let ctx = self.egui_ctx.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.library_rx = Some(rx);
@@ -947,6 +1024,7 @@ impl IvApp {
             .name("iv-library-scan".to_string())
             .spawn(move || {
                 let states = scan_library(&roots, &cache_path);
+                let _ = prune_online_drives(&offline_cache_dir, &states);
                 let _ = tx.send(states);
                 if let Some(c) = ctx {
                     c.request_repaint();
@@ -989,6 +1067,71 @@ impl IvApp {
                 }
             })
             .expect("failed to spawn ingest source scan thread");
+    }
+
+    fn start_drive_cache(&mut self, drive_name: String, root_path: PathBuf) {
+        let shoots = self
+            .session
+            .drives()
+            .iter()
+            .find(|d| d.root_path == root_path)
+            .map(|d| d.shoots.clone())
+            .unwrap_or_default();
+        let cache_dir = self.offline_cache_dir.clone();
+        let library_cache_path = self.library_cache_path.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.drive_cache_worker.cancel = Arc::clone(&cancel);
+        let ctx = self.egui_ctx.clone();
+        let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        self.drive_cache_worker.progress_rx = Some(prog_rx);
+        self.drive_cache_worker.done_rx = Some(done_rx);
+
+        let handle = std::thread::Builder::new()
+            .name("iv-drive-cache".to_string())
+            .spawn(move || {
+                let prog_ctx = ctx.clone();
+                let (fwd_tx, fwd_rx) = crossbeam_channel::unbounded::<DriveCacheProgress>();
+                let worker = std::thread::spawn(move || {
+                    let effective_shoots = if shoots.is_empty() {
+                        let root = crate::config::LibraryRoot {
+                            name: drive_name.clone(),
+                            path: root_path.clone(),
+                            ingest_default: false,
+                        };
+                        scan_library(&[root], &library_cache_path)
+                            .into_iter()
+                            .next()
+                            .map(|d| d.shoots)
+                            .unwrap_or_default()
+                    } else {
+                        shoots
+                    };
+                    cache_library_drive(
+                        &cache_dir,
+                        &drive_name,
+                        &root_path,
+                        &effective_shoots,
+                        Some(&cancel),
+                        Some(&fwd_tx),
+                    )
+                });
+                while let Ok(p) = fwd_rx.recv() {
+                    let _ = prog_tx.send(p);
+                    if let Some(c) = &prog_ctx {
+                        c.request_repaint();
+                    }
+                }
+                let res = worker
+                    .join()
+                    .map_err(|_| "drive cache worker panicked".to_string());
+                let _ = done_tx.send(res);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            })
+            .expect("failed to spawn drive cache thread");
+        self.drive_cache_worker.handle = Some(handle);
     }
 
     fn start_execute(&mut self) {
@@ -1143,6 +1286,8 @@ impl IvApp {
 
         let ctx = self.egui_ctx.clone();
         let history_path = self.ingest_history_path.clone();
+        let offline_cache_dir = self.offline_cache_dir.clone();
+        let target_root_path = plan.target_root_path.clone();
         let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         self.ingest_worker.progress_rx = Some(prog_rx);
@@ -1155,8 +1300,33 @@ impl IvApp {
                 let (fwd_tx, fwd_rx) = crossbeam_channel::unbounded::<IngestProgress>();
                 let source = MountedIngestSource::new(src_path);
                 let worker = std::thread::spawn(move || {
-                    execute_ingest_with_history(&source, &plan, Some(fwd_tx), Some(&history_path))
-                        .map_err(|e| e.to_string())
+                    let res = execute_ingest_with_history(
+                        &source,
+                        &plan,
+                        Some(fwd_tx.clone()),
+                        Some(&history_path),
+                    )
+                    .map_err(|e| e.to_string());
+                    if let Ok(ref summary) = res
+                        && !summary.shoots_touched.is_empty()
+                    {
+                        let _ = fwd_tx.send(IngestProgress {
+                            stage: "Caching offline previews…".to_string(),
+                            completed: summary.files_copied,
+                            total: summary.files_copied.max(1),
+                        });
+                        for shoot_dir in &summary.shoots_touched {
+                            if let Ok(opened) = crate::shoot::open_shoot(shoot_dir) {
+                                let _ = cache_shoot_previews(
+                                    &offline_cache_dir,
+                                    Some(&target_root_path),
+                                    &opened,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    res
                 });
                 while let Ok(p) = fwd_rx.recv() {
                     let _ = prog_tx.send(p);
@@ -1408,6 +1578,7 @@ impl IvApp {
                     scroll_to_selected: scroll_sidebar,
                     config_path: &self.config_path,
                     library_scanning: self.session.library_scanning(),
+                    caching_drive_root: self.session.drive_cache_in_flight(),
                 },
             );
             match sidebar_action {
@@ -1429,6 +1600,9 @@ impl IvApp {
                 }
                 SidebarAction::JumpToShoot(path) => {
                     self.apply_widget(WidgetEvent::SidebarJumpToShoot(path));
+                }
+                SidebarAction::CacheDrive(path) => {
+                    self.apply_widget(WidgetEvent::SidebarCacheDrive(path));
                 }
                 SidebarAction::RefreshLibrary => {
                     self.apply_widget(WidgetEvent::SidebarRefreshLibrary);

@@ -681,3 +681,81 @@ fn headless_iv_app_auto_detects_dcim_sources_activates_and_handles_disconnect() 
     out2.textures_delta.clear();
     assert!(!texts2.contains("FUJI_SD"), "texts2={texts2}");
 }
+
+#[test]
+fn headless_iv_app_ingest_passively_caches_offline_previews_for_disconnected_root() {
+    use iv::model::Mark;
+    use iv::ui::keymap::Action;
+
+    let dir = TempDir::new().unwrap();
+    let card = dir.path().join("CARD");
+    let external_root = dir.path().join("external_2026");
+    std::fs::create_dir_all(&external_root).unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let jpg = make_exif_jpeg(64, 48, "2026:12:22 11:00:00");
+    let raf = make_minimal_fuji_raf(&make_exif_jpeg(48, 36, "2026:12:22 11:05:00"));
+    write_file(&card.join("DCIM/100_FUJI/KEEP_ME.JPG"), &jpg);
+    write_file(&card.join("DCIM/100_FUJI/RAW_ONLY.RAF"), &raf);
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "External2026".into(),
+            path: external_root.clone(),
+            ingest_default: true,
+        }],
+        ..Default::default()
+    };
+
+    let mut app = IvApp::new_headless(None, cfg.clone(), None, cache_path.clone());
+    app.open_ingest(Some(card));
+
+    // Pre-cull KEEP_ME (+0.5 EV, Keep), leave RAW_ONLY unhandled, then execute ingest.
+    let idx_keep = app
+        .ingest_state()
+        .unwrap()
+        .photos
+        .iter()
+        .position(|p| p.stem == "KEEP_ME")
+        .unwrap();
+    app.apply_widget(WidgetEvent::GridClickPhoto(idx_keep));
+    app.apply_action(Action::AdjustExposure(0.5));
+    app.apply_action(Action::SetMark(Mark::Keep));
+    app.apply_action(Action::Execute);
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.ingest_state().is_some_and(|s| s.executing) && Instant::now() < deadline {
+        app.poll_background();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        external_root
+            .join("2026/2026-12-22/selected/KEEP_ME.JPG")
+            .is_file()
+    );
+    assert!(external_root.join("2026/2026-12-22/RAW_ONLY.RAF").is_file());
+    drop(app);
+
+    // Wait nothing — immediately disconnect External2026 without ever opening the shoot online.
+    std::fs::remove_dir_all(&external_root).unwrap();
+    let mut offline_app = IvApp::new_headless(None, cfg, None, cache_path);
+
+    // Jump straight to the ingested shoot offline.
+    offline_app.handle_key_event(key("/"));
+    for ch in ["2", "0", "2", "6", "-", "1", "2", "-", "2", "2"] {
+        offline_app.handle_key_event(key(ch));
+    }
+    offline_app.handle_key_event(key("Enter"));
+
+    assert!(offline_app.is_offline_read_only());
+    let shoot = offline_app.shoot().expect("ingested shoot cached offline");
+    assert_eq!(shoot.photos.len(), 2);
+    let kept = shoot.photos.iter().find(|p| p.stem == "KEEP_ME").unwrap();
+    assert_eq!(kept.mark, Mark::Keep);
+    assert!((kept.edit.exposure_ev - 0.5).abs() < 1e-4);
+    assert!(kept.jpeg_path.is_some());
+    let raw = shoot.photos.iter().find(|p| p.stem == "RAW_ONLY").unwrap();
+    assert!(raw.jpeg_path.is_none());
+    assert!(raw.raw_path.is_some());
+}

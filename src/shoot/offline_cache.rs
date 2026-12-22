@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
@@ -7,9 +7,12 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::decode::{decode_photo_file, fit_dimensions_to_max, resize_rgba_bilinear};
+use crate::decode::{
+    decode_photo_file, fit_dimensions_to_max, is_supported_ext, resize_rgba_bilinear,
+};
 use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
-use crate::shoot::{PhotoItem, Shoot};
+use crate::shoot::library::{DriveStatus, LibraryDriveState, ShootSummary};
+use crate::shoot::{PhotoItem, Shoot, open_shoot};
 
 pub const OFFLINE_CACHE_VERSION: u32 = 1;
 pub const OFFLINE_PREVIEW_MAX_EDGE: u32 = 1024;
@@ -95,6 +98,154 @@ pub struct OfflineCacheStats {
     pub generated: usize,
     pub reused: usize,
     pub failed: usize,
+}
+
+/// Scope for manual `:cache-prune`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachePruneMode {
+    /// Remove stale entries belonging to online **Library Roots** plus corrupt cache directories.
+    Stale,
+    /// Remove the entire disposable **Offline Cache** directory.
+    All,
+}
+
+/// Summary counters returned by automatic or manual cache pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PruneSummary {
+    pub shoots_removed: usize,
+    pub previews_removed: usize,
+    pub bytes_reclaimed: u64,
+}
+
+impl PruneSummary {
+    fn add(&mut self, other: Self) {
+        self.shoots_removed += other.shoots_removed;
+        self.previews_removed += other.previews_removed;
+        self.bytes_reclaimed += other.bytes_reclaimed;
+    }
+}
+
+/// Progress update emitted while background-indexing a connected **Library Root**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveCacheProgress {
+    pub drive_name: String,
+    pub root_path: PathBuf,
+    pub shoots_completed: usize,
+    pub shoots_total: usize,
+    pub current_shoot: String,
+}
+
+/// Summary returned after indexing all **Shoots** on a connected **Library Root**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveCacheSummary {
+    pub drive_name: String,
+    pub root_path: PathBuf,
+    pub shoots_indexed: usize,
+    pub generated: usize,
+    pub reused: usize,
+    pub failed: usize,
+}
+
+/// Formats byte counts concisely (`B`, `KB`, `MB`, `GB`) for status bar messages.
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn dir_size_and_webp_count(dir: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut webps = 0usize;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let (sub_b, sub_w) = dir_size_and_webp_count(&path);
+            bytes += sub_b;
+            webps += sub_w;
+        } else if let Ok(meta) = entry.metadata() {
+            bytes += meta.len();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("webp"))
+            {
+                webps += 1;
+            }
+        }
+    }
+    (bytes, webps)
+}
+
+fn prune_orphan_previews_in_dir(previews_dir: &Path, keep_files: &HashSet<&str>) -> (usize, u64) {
+    let mut removed = 0usize;
+    let mut bytes = 0u64;
+    let Ok(entries) = std::fs::read_dir(previews_dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_webp = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("webp"));
+        if !is_webp {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !keep_files.contains(name_str.as_ref()) {
+            let len = entry.metadata().map_or(0, |m| m.len());
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+                bytes += len;
+            }
+        }
+    }
+    (removed, bytes)
+}
+
+fn list_live_shoot_photo_keys(shoot_root: &Path) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    for subdir in [None, Some("selected"), Some("rejected"), Some("trash")] {
+        let dir = match subdir {
+            Some(sub) => shoot_root.join(sub),
+            None => shoot_root.to_path_buf(),
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if is_supported_ext(ext)
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                keys.insert(stem.to_lowercase());
+            }
+        }
+    }
+    keys
 }
 
 fn source_file_stamp(path: &Path) -> Option<(u64, i64)> {
@@ -253,6 +404,7 @@ pub fn cache_shoot_previews(
         }
     }
 
+    let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     if !entries.is_empty() || shoot.photos.is_empty() {
         let index = OfflineShootIndex {
             version: OFFLINE_CACHE_VERSION,
@@ -266,6 +418,15 @@ pub fn cache_shoot_previews(
                 error = %err,
                 "failed to save offline cache index"
             );
+        }
+        if !cancelled {
+            let keep_files: HashSet<&str> = index
+                .photos
+                .iter()
+                .filter(|e| !e.preview_file.is_empty())
+                .map(|e| e.preview_file.as_str())
+                .collect();
+            let _ = prune_orphan_previews_in_dir(&previews_dir, &keep_files);
         }
     }
 
@@ -315,6 +476,13 @@ pub fn sync_shoot_metadata_to_offline_cache(
             "failed to update offline cache metadata"
         );
     }
+    let keep_files: HashSet<&str> = next_index
+        .photos
+        .iter()
+        .filter(|e| !e.preview_file.is_empty())
+        .map(|e| e.preview_file.as_str())
+        .collect();
+    let _ = prune_orphan_previews_in_dir(&shoot_previews_dir(cache_dir, &shoot.root), &keep_files);
 }
 
 /// Reconstructs a read-only [`Shoot`] backed by cached WebP previews.
@@ -365,6 +533,240 @@ pub fn load_offline_shoot(cache_dir: &Path, shoot_root: &Path) -> Option<Shoot> 
         had_manifest_on_disk: false,
         stale_exports_to_clean: Vec::new(),
     })
+}
+
+/// Automatically prunes stale cached **Shoots** and deleted-photo previews belonging to an
+/// online **Library Root**. Disconnected roots are never touched.
+pub fn prune_online_library_root(
+    cache_dir: &Path,
+    library_root: &Path,
+    existing_shoot_roots: &[PathBuf],
+) -> PruneSummary {
+    let mut summary = PruneSummary::default();
+    if !library_root.is_dir() {
+        return summary;
+    }
+    let shoots_base = cache_dir.join("shoots");
+    let Ok(entries) = std::fs::read_dir(&shoots_base) else {
+        return summary;
+    };
+    let existing_set: HashSet<&Path> = existing_shoot_roots.iter().map(PathBuf::as_path).collect();
+
+    for entry in entries.flatten() {
+        let entry_dir = entry.path();
+        if !entry_dir.is_dir() {
+            continue;
+        }
+        let idx_path = entry_dir.join("index.json");
+        let Ok(raw) = std::fs::read_to_string(&idx_path) else {
+            continue;
+        };
+        let Ok(index) = serde_json::from_str::<OfflineShootIndex>(&raw) else {
+            continue;
+        };
+        if index.version != OFFLINE_CACHE_VERSION {
+            continue;
+        }
+
+        let belongs_to_root = index.library_root.as_deref() == Some(library_root)
+            || index.shoot_root.starts_with(library_root);
+        if !belongs_to_root {
+            continue;
+        }
+
+        if !existing_set.contains(index.shoot_root.as_path()) || !index.shoot_root.is_dir() {
+            let (bytes, webps) = dir_size_and_webp_count(&entry_dir);
+            if std::fs::remove_dir_all(&entry_dir).is_ok() {
+                summary.shoots_removed += 1;
+                summary.previews_removed += webps;
+                summary.bytes_reclaimed += bytes;
+            }
+            continue;
+        }
+
+        let live_keys = list_live_shoot_photo_keys(&index.shoot_root);
+        let previews_dir = entry_dir.join("previews");
+        let prev_len = index.photos.len();
+        let mut kept = Vec::with_capacity(prev_len);
+        for photo in index.photos {
+            if live_keys.contains(&photo.key) {
+                kept.push(photo);
+            } else if !photo.preview_file.is_empty() {
+                let p = previews_dir.join(&photo.preview_file);
+                let len = std::fs::metadata(&p).map_or(0, |m| m.len());
+                if std::fs::remove_file(&p).is_ok() {
+                    summary.previews_removed += 1;
+                    summary.bytes_reclaimed += len;
+                }
+            }
+        }
+
+        let keep_files: HashSet<&str> = kept
+            .iter()
+            .filter(|e| !e.preview_file.is_empty())
+            .map(|e| e.preview_file.as_str())
+            .collect();
+        let (orphans, orphan_bytes) = prune_orphan_previews_in_dir(&previews_dir, &keep_files);
+        summary.previews_removed += orphans;
+        summary.bytes_reclaimed += orphan_bytes;
+
+        if kept.is_empty() {
+            let (bytes, webps) = dir_size_and_webp_count(&entry_dir);
+            if std::fs::remove_dir_all(&entry_dir).is_ok() {
+                summary.shoots_removed += 1;
+                summary.previews_removed += webps;
+                summary.bytes_reclaimed += bytes;
+            }
+        } else if kept.len() != prev_len {
+            let updated = OfflineShootIndex {
+                photos: kept,
+                ..index
+            };
+            let _ = save_shoot_index_atomic(cache_dir, &updated.shoot_root, &updated);
+        }
+    }
+
+    summary
+}
+
+/// Automatically prunes stale entries across all currently online **Library Roots**.
+/// Disconnected roots are never evicted.
+pub fn prune_online_drives(cache_dir: &Path, drives: &[LibraryDriveState]) -> PruneSummary {
+    let mut total = PruneSummary::default();
+    for drive in drives {
+        if drive.status == DriveStatus::Online {
+            let shoot_roots: Vec<PathBuf> =
+                drive.shoots.iter().map(|s| s.abs_path.clone()).collect();
+            total.add(prune_online_library_root(
+                cache_dir,
+                &drive.root_path,
+                &shoot_roots,
+            ));
+        }
+    }
+    total
+}
+
+/// Manually prunes stale/corrupt entries (`Stale`) or clears the entire cache (`All`).
+/// Under `Stale`, valid entries belonging to disconnected **Library Roots** are preserved.
+pub fn prune_offline_cache_manual(
+    cache_dir: &Path,
+    drives: &[LibraryDriveState],
+    mode: CachePruneMode,
+) -> PruneSummary {
+    match mode {
+        CachePruneMode::All => {
+            if !cache_dir.exists() {
+                return PruneSummary::default();
+            }
+            let shoots_removed = std::fs::read_dir(cache_dir.join("shoots"))
+                .ok()
+                .map_or(0, |rd| rd.flatten().filter(|e| e.path().is_dir()).count());
+            let (bytes_reclaimed, previews_removed) = dir_size_and_webp_count(cache_dir);
+            if std::fs::remove_dir_all(cache_dir).is_ok() {
+                PruneSummary {
+                    shoots_removed,
+                    previews_removed,
+                    bytes_reclaimed,
+                }
+            } else {
+                PruneSummary::default()
+            }
+        }
+        CachePruneMode::Stale => {
+            let mut summary = prune_online_drives(cache_dir, drives);
+            let shoots_base = cache_dir.join("shoots");
+            if let Ok(entries) = std::fs::read_dir(&shoots_base) {
+                for entry in entries.flatten() {
+                    let entry_dir = entry.path();
+                    if !entry_dir.is_dir() {
+                        continue;
+                    }
+                    let valid = std::fs::read_to_string(entry_dir.join("index.json"))
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<OfflineShootIndex>(&raw).ok())
+                        .is_some_and(|idx| idx.version == OFFLINE_CACHE_VERSION);
+                    if !valid {
+                        let (bytes, webps) = dir_size_and_webp_count(&entry_dir);
+                        if std::fs::remove_dir_all(&entry_dir).is_ok() {
+                            summary.shoots_removed += 1;
+                            summary.previews_removed += webps;
+                            summary.bytes_reclaimed += bytes;
+                        }
+                    }
+                }
+            }
+            summary
+        }
+    }
+}
+
+/// Indexes all **Shoots** on a connected **Library Root**, emitting progress updates and first
+/// pruning any stale cached entries for that root.
+pub fn cache_library_drive(
+    cache_dir: &Path,
+    drive_name: &str,
+    root_path: &Path,
+    shoots: &[ShootSummary],
+    cancel: Option<&AtomicBool>,
+    progress_tx: Option<&crossbeam_channel::Sender<DriveCacheProgress>>,
+) -> DriveCacheSummary {
+    let shoot_roots: Vec<PathBuf> = shoots.iter().map(|s| s.abs_path.clone()).collect();
+    let _ = prune_online_library_root(cache_dir, root_path, &shoot_roots);
+
+    let mut summary = DriveCacheSummary {
+        drive_name: drive_name.to_string(),
+        root_path: root_path.to_path_buf(),
+        shoots_indexed: 0,
+        generated: 0,
+        reused: 0,
+        failed: 0,
+    };
+    let total = shoots.len();
+
+    for (idx, shoot_sum) in shoots.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        if let Some(tx) = progress_tx {
+            let _ = tx.send(DriveCacheProgress {
+                drive_name: drive_name.to_string(),
+                root_path: root_path.to_path_buf(),
+                shoots_completed: idx,
+                shoots_total: total,
+                current_shoot: shoot_sum.rel_path.clone(),
+            });
+        }
+        match open_shoot(&shoot_sum.abs_path) {
+            Ok(opened) => {
+                let stats = cache_shoot_previews(cache_dir, Some(root_path), &opened, cancel);
+                summary.shoots_indexed += 1;
+                summary.generated += stats.generated;
+                summary.reused += stats.reused;
+                summary.failed += stats.failed;
+            }
+            Err(err) => {
+                summary.failed += 1;
+                tracing::warn!(
+                    shoot = %shoot_sum.abs_path.display(),
+                    error = %err,
+                    "failed to open shoot during :cache-drive"
+                );
+            }
+        }
+    }
+
+    if let Some(tx) = progress_tx {
+        let _ = tx.send(DriveCacheProgress {
+            drive_name: drive_name.to_string(),
+            root_path: root_path.to_path_buf(),
+            shoots_completed: summary.shoots_indexed,
+            shoots_total: total,
+            current_shoot: String::new(),
+        });
+    }
+
+    summary
 }
 
 #[cfg(test)]
@@ -498,5 +900,121 @@ mod tests {
 
         std::fs::remove_dir_all(&cache_dir).unwrap();
         assert!(load_offline_shoot(&cache_dir, &shoot_root).is_none());
+    }
+
+    #[test]
+    fn drive_caching_non_eviction_online_pruning_and_manual_prune_work() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("offline_cache");
+
+        let drive_a = tmp.path().join("drive_a");
+        let a_shoot1 = drive_a.join("2025/2025-01-01");
+        std::fs::create_dir_all(&a_shoot1).unwrap();
+        std::fs::write(
+            a_shoot1.join("A1.JPG"),
+            encode_solid_rgb_jpeg(64, 48, [10, 20, 30], 85),
+        )
+        .unwrap();
+
+        let drive_b = tmp.path().join("drive_b");
+        let b_shoot1 = drive_b.join("2026/2026-01-01");
+        let b_shoot2 = drive_b.join("2026/2026-01-02");
+        std::fs::create_dir_all(&b_shoot1).unwrap();
+        std::fs::create_dir_all(&b_shoot2).unwrap();
+        std::fs::write(
+            b_shoot1.join("B1.JPG"),
+            encode_solid_rgb_jpeg(64, 48, [100, 120, 140], 85),
+        )
+        .unwrap();
+        std::fs::write(
+            b_shoot1.join("B2.JPG"),
+            encode_solid_rgb_jpeg(64, 48, [200, 120, 40], 85),
+        )
+        .unwrap();
+        std::fs::write(
+            b_shoot2.join("B3.JPG"),
+            encode_solid_rgb_jpeg(64, 48, [50, 200, 80], 85),
+        )
+        .unwrap();
+
+        let a_shoots = vec![ShootSummary {
+            rel_path: "2025/2025-01-01".into(),
+            abs_path: a_shoot1.clone(),
+            counts: crate::shoot::ShootCounts::default(),
+        }];
+        let b_shoots = vec![
+            ShootSummary {
+                rel_path: "2026/2026-01-01".into(),
+                abs_path: b_shoot1.clone(),
+                counts: crate::shoot::ShootCounts::default(),
+            },
+            ShootSummary {
+                rel_path: "2026/2026-01-02".into(),
+                abs_path: b_shoot2.clone(),
+                counts: crate::shoot::ShootCounts::default(),
+            },
+        ];
+
+        // Index Drive A with progress reporting.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sum_a = cache_library_drive(&cache_dir, "DriveA", &drive_a, &a_shoots, None, Some(&tx));
+        assert_eq!(sum_a.shoots_indexed, 1);
+        assert_eq!(sum_a.generated, 1);
+        assert!(rx.try_iter().count() >= 2);
+
+        // Second pass reuses Drive A preview.
+        let sum_a2 = cache_library_drive(&cache_dir, "DriveA", &drive_a, &a_shoots, None, None);
+        assert_eq!(sum_a2.generated, 0);
+        assert_eq!(sum_a2.reused, 1);
+
+        // Disconnect Drive A, then index Drive B -> Drive A is NEVER evicted!
+        std::fs::remove_dir_all(&drive_a).unwrap();
+        let sum_b = cache_library_drive(&cache_dir, "DriveB", &drive_b, &b_shoots, None, None);
+        assert_eq!(sum_b.shoots_indexed, 2);
+        assert_eq!(sum_b.generated, 3);
+        assert!(load_offline_shoot(&cache_dir, &a_shoot1).is_some());
+
+        // Delete B2.JPG and entire b_shoot2 on online Drive B, then auto-prune online drives.
+        std::fs::remove_file(b_shoot1.join("B2.JPG")).unwrap();
+        std::fs::remove_dir_all(&b_shoot2).unwrap();
+        let drives = vec![
+            LibraryDriveState {
+                name: "DriveA".into(),
+                root_path: drive_a,
+                status: DriveStatus::Offline,
+                shoots: a_shoots,
+            },
+            LibraryDriveState {
+                name: "DriveB".into(),
+                root_path: drive_b,
+                status: DriveStatus::Online,
+                shoots: vec![b_shoots[0].clone()],
+            },
+        ];
+        let pruned = prune_online_drives(&cache_dir, &drives);
+        assert_eq!(pruned.shoots_removed, 1);
+        assert_eq!(pruned.previews_removed, 2);
+        assert!(pruned.bytes_reclaimed > 0);
+        // Drive A offline shoot preserved; B1 survives; B2 & b_shoot2 gone.
+        assert!(load_offline_shoot(&cache_dir, &a_shoot1).is_some());
+        assert!(load_offline_shoot(&cache_dir, &b_shoot2).is_none());
+        let b1_loaded = load_offline_shoot(&cache_dir, &b_shoot1).unwrap();
+        assert_eq!(b1_loaded.photos.len(), 1);
+        assert_eq!(b1_loaded.photos[0].stem, "B1");
+
+        // Manual Stale prune cleans corrupt dir while keeping Drive A intact.
+        let corrupt = cache_dir.join("shoots/corrupt_entry");
+        std::fs::create_dir_all(&corrupt).unwrap();
+        std::fs::write(corrupt.join("index.json"), "{bad").unwrap();
+        let stale = prune_offline_cache_manual(&cache_dir, &drives, CachePruneMode::Stale);
+        assert_eq!(stale.shoots_removed, 1);
+        assert!(load_offline_shoot(&cache_dir, &a_shoot1).is_some());
+
+        // Manual All prune reclaims everything cleanly.
+        let all = prune_offline_cache_manual(&cache_dir, &drives, CachePruneMode::All);
+        assert_eq!(all.shoots_removed, 2);
+        assert_eq!(all.previews_removed, 2);
+        assert!(all.bytes_reclaimed > 0);
+        assert!(!cache_dir.exists());
     }
 }

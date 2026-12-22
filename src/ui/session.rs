@@ -20,6 +20,9 @@ use crate::model::{
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
 use crate::shoot::library::{DriveStatus, LibraryDriveState};
 use crate::shoot::manifest::Manifest;
+use crate::shoot::offline_cache::{
+    CachePruneMode, DriveCacheProgress, DriveCacheSummary, PruneSummary, format_bytes_human,
+};
 use crate::shoot::{PhotoItem, Shoot, ShootCounts, apply_hydrated_exif};
 
 use super::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
@@ -133,6 +136,13 @@ pub enum SessionCommand {
     ReloadCurrent,
     StartLibraryScan,
     ScanIngestSources,
+    StartDriveCache {
+        drive_name: String,
+        root_path: PathBuf,
+    },
+    PruneOfflineCache {
+        mode: CachePruneMode,
+    },
     StartExecute,
     StartIngestExecute,
     ComputeAutoLevels,
@@ -160,6 +170,7 @@ pub enum WidgetEvent {
     SidebarStartFilter,
     SidebarClearFilter,
     SidebarJumpToShoot(PathBuf),
+    SidebarCacheDrive(PathBuf),
     SidebarRefreshLibrary,
     SidebarCollapse,
     UnfocusSidebar,
@@ -581,6 +592,7 @@ pub struct UiSession {
     execute: ExecuteUiState,
     ingest: Option<IngestSessionState>,
     library_scanning: bool,
+    drive_cache_in_flight: Option<PathBuf>,
     lazy_exif_checked: HashSet<String>,
 }
 
@@ -630,6 +642,7 @@ impl UiSession {
             execute: ExecuteUiState::default(),
             ingest: None,
             library_scanning: false,
+            drive_cache_in_flight: None,
             lazy_exif_checked: HashSet::new(),
         };
         session.init_sidebar_tree_defaults();
@@ -813,6 +826,10 @@ impl UiSession {
 
     pub fn is_offline_read_only(&self) -> bool {
         self.offline_drive_banner.is_some()
+    }
+
+    pub fn drive_cache_in_flight(&self) -> Option<&Path> {
+        self.drive_cache_in_flight.as_deref()
     }
 
     pub fn sidebar_tree_rows(&self) -> Vec<SidebarTreeRow> {
@@ -1370,6 +1387,13 @@ impl UiSession {
             Action::OpenIngest(path) => {
                 self.request_open_ingest(path, ctx.now, &mut effects);
             }
+            Action::CacheDrive(query) => {
+                self.request_cache_drive(query.as_deref(), ctx.now, &mut effects);
+            }
+            Action::CachePrune(mode) => {
+                effects.push_command(SessionCommand::PruneOfflineCache { mode });
+                effects.repaint = true;
+            }
             Action::ToggleSelect => {
                 if focus != FocusOwner::Sidebar
                     && let Some(idx) = self.active_idx()
@@ -1640,6 +1664,9 @@ impl UiSession {
                 self.expand_ancestors_of_shoot(&path);
                 self.sidebar.selected_target = Some(SidebarTarget::Shoot(path.clone()));
                 self.open_sidebar_shoot(path, true, now, &mut effects);
+            }
+            WidgetEvent::SidebarCacheDrive(path) => {
+                self.request_cache_drive_by_path(&path, now, &mut effects);
             }
             WidgetEvent::SidebarRefreshLibrary => {
                 effects.push_command(SessionCommand::ScanIngestSources);
@@ -2698,6 +2725,216 @@ impl UiSession {
 
     pub fn mark_library_scan_disconnected(&mut self) {
         self.library_scanning = false;
+    }
+
+    fn resolve_drive_for_cache(&self, query: Option<&str>) -> Result<usize, String> {
+        if self.drives.is_empty() {
+            return Err("No Library Roots configured to cache".to_string());
+        }
+        if let Some(q) = query {
+            let trimmed = q.trim();
+            if let Some(idx) = self.drives.iter().position(|d| {
+                d.name.eq_ignore_ascii_case(trimmed) || d.root_path.to_string_lossy() == trimmed
+            }) {
+                return Ok(idx);
+            }
+            let names: Vec<&str> = self
+                .drives
+                .iter()
+                .filter(|d| d.status == DriveStatus::Online)
+                .map(|d| d.name.as_str())
+                .collect();
+            return if names.is_empty() {
+                Err(format!(
+                    "Library Root '{trimmed}' not found (no online drives)"
+                ))
+            } else {
+                Err(format!(
+                    "Library Root '{trimmed}' not found (online: {})",
+                    names.join(", ")
+                ))
+            };
+        }
+
+        // Contextual resolution: selected sidebar node -> active online shoot -> sole online drive.
+        if let Some(sel) = &self.sidebar.selected_target {
+            let idx = match sel {
+                SidebarTarget::LibraryRoot(root)
+                | SidebarTarget::Directory {
+                    root_path: root, ..
+                } => self.drives.iter().position(|d| &d.root_path == root),
+                SidebarTarget::Shoot(abs) => self
+                    .drives
+                    .iter()
+                    .position(|d| abs.starts_with(&d.root_path)),
+                SidebarTarget::IngestSource(_) => None,
+            };
+            if let Some(i) = idx {
+                return Ok(i);
+            }
+        }
+        if !self.is_offline_read_only()
+            && let Some(shoot) = &self.shoot
+            && let Some(i) = self
+                .drives
+                .iter()
+                .position(|d| shoot.root.starts_with(&d.root_path))
+        {
+            return Ok(i);
+        }
+        let online: Vec<usize> = self
+            .drives
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| (d.status == DriveStatus::Online).then_some(i))
+            .collect();
+        if online.len() == 1 {
+            return Ok(online[0]);
+        }
+        if online.is_empty() {
+            Err("No online Library Roots configured to cache".to_string())
+        } else {
+            let names: Vec<&str> = online
+                .iter()
+                .map(|&i| self.drives[i].name.as_str())
+                .collect();
+            Err(format!(
+                "Specify a drive: :cache-drive <{}>",
+                names.join("|")
+            ))
+        }
+    }
+
+    fn request_cache_drive(
+        &mut self,
+        query: Option<&str>,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        if self.drive_cache_in_flight.is_some() {
+            self.set_status("Drive caching already in progress", now);
+            return;
+        }
+        let idx = match self.resolve_drive_for_cache(query) {
+            Ok(i) => i,
+            Err(msg) => {
+                self.set_status(msg, now);
+                return;
+            }
+        };
+        let drive = &self.drives[idx];
+        if drive.status == DriveStatus::Offline {
+            self.set_status(
+                format!(
+                    "Library Root '{}' is offline — connect {} to cache",
+                    drive.name,
+                    drive.root_path.display()
+                ),
+                now,
+            );
+            return;
+        }
+        let drive_name = drive.name.clone();
+        let root_path = drive.root_path.clone();
+        self.drive_cache_in_flight = Some(root_path.clone());
+        self.set_status(format!("Caching offline previews for '{drive_name}'…"), now);
+        effects.push_command(SessionCommand::StartDriveCache {
+            drive_name,
+            root_path,
+        });
+        effects.repaint = true;
+    }
+
+    fn request_cache_drive_by_path(
+        &mut self,
+        root_path: &Path,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        let key = root_path.to_string_lossy().into_owned();
+        self.request_cache_drive(Some(&key), now, effects);
+    }
+
+    pub fn update_drive_cache_progress(
+        &mut self,
+        progress: DriveCacheProgress,
+        now: Instant,
+    ) -> SessionEffects {
+        let msg = if progress.current_shoot.is_empty() {
+            format!(
+                "Caching '{}' ({}/{})…",
+                progress.drive_name, progress.shoots_completed, progress.shoots_total
+            )
+        } else {
+            format!(
+                "Caching '{}' ({}/{}): {}",
+                progress.drive_name,
+                progress.shoots_completed + 1,
+                progress.shoots_total,
+                progress.current_shoot
+            )
+        };
+        self.set_status(msg, now);
+        SessionEffects {
+            repaint: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn adopt_drive_cache_completion(
+        &mut self,
+        result: Result<DriveCacheSummary, String>,
+        now: Instant,
+    ) -> SessionEffects {
+        self.drive_cache_in_flight = None;
+        match result {
+            Ok(s) => {
+                let msg = if s.failed > 0 {
+                    format!(
+                        "Cached '{}' ({} shoot(s): {} new, {} reused, {} failed)",
+                        s.drive_name, s.shoots_indexed, s.generated, s.reused, s.failed
+                    )
+                } else {
+                    format!(
+                        "Cached '{}' ({} shoot(s): {} new, {} reused)",
+                        s.drive_name, s.shoots_indexed, s.generated, s.reused
+                    )
+                };
+                self.set_status(msg, now);
+            }
+            Err(err) => {
+                self.set_status(format!("Drive cache failed: {err}"), now);
+            }
+        }
+        SessionEffects {
+            repaint: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn adopt_cache_prune_result(
+        &mut self,
+        mode: CachePruneMode,
+        summary: PruneSummary,
+        now: Instant,
+    ) -> SessionEffects {
+        let label = match mode {
+            CachePruneMode::Stale => "Pruned stale cache",
+            CachePruneMode::All => "Cleared offline cache",
+        };
+        self.set_status(
+            format!(
+                "{label}: {} shoot(s), {} preview(s) ({} reclaimed)",
+                summary.shoots_removed,
+                summary.previews_removed,
+                format_bytes_human(summary.bytes_reclaimed)
+            ),
+            now,
+        );
+        SessionEffects {
+            repaint: true,
+            ..Default::default()
+        }
     }
 
     /// Returns `(photo_key, display_path)` once per photo key if the active photo needs lazy EXIF
@@ -5954,5 +6191,95 @@ mod tests {
             ctx.now,
         );
         assert!((s.active_photo().unwrap().edit.exposure_ev - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cache_drive_and_cache_prune_commands_resolve_and_report_status() {
+        let ctx = t0();
+        let drives = vec![
+            LibraryDriveState {
+                name: "OnlineA".into(),
+                root_path: PathBuf::from("/mnt/a"),
+                status: DriveStatus::Online,
+                shoots: Vec::new(),
+            },
+            LibraryDriveState {
+                name: "OfflineB".into(),
+                root_path: PathBuf::from("/mnt/b"),
+                status: DriveStatus::Offline,
+                shoots: Vec::new(),
+            },
+        ];
+        let mut s = UiSession::new(Config::default(), None, drives, true);
+
+        // Explicit offline drive rejected with clear message.
+        let fx_off = s.apply_action(Action::CacheDrive(Some("OfflineB".into())), ctx);
+        assert!(fx_off.commands.is_empty());
+        assert!(s.status_message().unwrap_or("").contains("offline"));
+
+        // Contextual :cache-drive resolves to selected online root.
+        let fx_on = s.apply_action(Action::CacheDrive(None), ctx);
+        assert_eq!(
+            fx_on.commands,
+            vec![SessionCommand::StartDriveCache {
+                drive_name: "OnlineA".into(),
+                root_path: PathBuf::from("/mnt/a"),
+            }]
+        );
+        assert_eq!(s.drive_cache_in_flight(), Some(Path::new("/mnt/a")));
+
+        // Second request while in flight is rejected cleanly.
+        let fx_busy = s.apply_action(Action::CacheDrive(Some("OnlineA".into())), ctx);
+        assert!(fx_busy.commands.is_empty());
+        assert!(
+            s.status_message()
+                .unwrap_or("")
+                .contains("already in progress")
+        );
+
+        // Progress + completion update status and clear in-flight flag.
+        let _ = s.update_drive_cache_progress(
+            DriveCacheProgress {
+                drive_name: "OnlineA".into(),
+                root_path: PathBuf::from("/mnt/a"),
+                shoots_completed: 1,
+                shoots_total: 3,
+                current_shoot: "2026/2026-01-01".into(),
+            },
+            ctx.now,
+        );
+        assert!(s.status_message().unwrap_or("").contains("2/3"));
+        let _ = s.adopt_drive_cache_completion(
+            Ok(DriveCacheSummary {
+                drive_name: "OnlineA".into(),
+                root_path: PathBuf::from("/mnt/a"),
+                shoots_indexed: 3,
+                generated: 10,
+                reused: 2,
+                failed: 0,
+            }),
+            ctx.now,
+        );
+        assert!(s.drive_cache_in_flight().is_none());
+        assert!(s.status_message().unwrap_or("").contains("10 new"));
+
+        // :cache-prune emits PruneOfflineCache and reports reclaimed summary.
+        let fx_prune = s.apply_action(Action::CachePrune(CachePruneMode::All), ctx);
+        assert_eq!(
+            fx_prune.commands,
+            vec![SessionCommand::PruneOfflineCache {
+                mode: CachePruneMode::All
+            }]
+        );
+        let _ = s.adopt_cache_prune_result(
+            CachePruneMode::All,
+            PruneSummary {
+                shoots_removed: 2,
+                previews_removed: 8,
+                bytes_reclaimed: 2048,
+            },
+            ctx.now,
+        );
+        assert!(s.status_message().unwrap_or("").contains("2.0 KB"));
     }
 }

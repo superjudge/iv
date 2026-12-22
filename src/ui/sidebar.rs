@@ -22,6 +22,7 @@ pub enum SidebarAction {
     StartFilter,
     ClearFilter,
     JumpToShoot(PathBuf),
+    CacheDrive(PathBuf),
     RefreshLibrary,
     Collapse,
 }
@@ -94,6 +95,7 @@ pub struct LibrarySidebarInput<'a> {
     pub scroll_to_selected: bool,
     pub config_path: &'a Path,
     pub library_scanning: bool,
+    pub caching_drive_root: Option<&'a Path>,
 }
 
 /// Renders the collapsible library sidebar with detected sources, fuzzy shoot jump, and
@@ -115,6 +117,7 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
         scroll_to_selected,
         config_path,
         library_scanning,
+        caching_drive_root,
     } = *input;
     let mut action = SidebarAction::None;
 
@@ -542,12 +545,43 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                     expanded,
                                 } => {
                                     let is_offline = *status == DriveStatus::Offline;
+                                    let show_cache_btn = !is_offline && *shoot_count > 0;
+                                    let is_caching =
+                                        caching_drive_root.is_some_and(|p| p == root_path);
+                                    let cache_w = if show_cache_btn {
+                                        if is_caching { 54.0 } else { 44.0 }
+                                    } else {
+                                        0.0
+                                    };
+                                    let cache_rect = egui::Rect::from_min_max(
+                                        egui::pos2(
+                                            (rect.max.x - 4.0 - cache_w).max(rect.min.x),
+                                            rect.min.y + 3.0,
+                                        ),
+                                        egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
+                                    );
+                                    let cache_clicked = if show_cache_btn {
+                                        let c_resp = ui.interact(
+                                            cache_rect,
+                                            ui.id().with(("cache_drive", root_path)),
+                                            Sense::click(),
+                                        );
+                                        let hovered = c_resp.hovered();
+                                        let c_resp = c_resp.on_hover_text(format!(
+                                            "Cache offline previews for '{name}' (:cache-drive {name})"
+                                        ));
+                                        let clicked = c_resp.clicked();
+                                        (hovered, clicked)
+                                    } else {
+                                        (false, false)
+                                    };
+
                                     paint_row_bg(
                                         ui.painter(),
                                         rect,
                                         false,
                                         is_selected,
-                                        resp.hovered(),
+                                        resp.hovered() && !cache_clicked.0,
                                     );
                                     let chevron = if *expanded { "▾" } else { "▸" };
                                     let label = format!("{chevron} {name}");
@@ -561,9 +595,20 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                     } else {
                                         (format!("({shoot_count})"), TEXT_MUTED_130)
                                     };
+                                    let content_rect = if show_cache_btn {
+                                        egui::Rect::from_min_max(
+                                            rect.min,
+                                            egui::pos2(
+                                                (cache_rect.min.x - 2.0).max(rect.min.x),
+                                                rect.max.y,
+                                            ),
+                                        )
+                                    } else {
+                                        rect
+                                    };
                                     paint_label_and_badge(
                                         ui.painter(),
-                                        rect,
+                                        content_rect,
                                         indent,
                                         &label,
                                         egui::FontId::proportional(12.5),
@@ -572,6 +617,27 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                         egui::FontId::monospace(10.5),
                                         badge_color,
                                     );
+                                    if show_cache_btn {
+                                        let pill_bg = if is_caching {
+                                            PILL_ACTIVE_BG
+                                        } else if cache_clicked.0 {
+                                            Color32::from_rgb(48, 62, 82)
+                                        } else {
+                                            Color32::from_rgb(34, 42, 54)
+                                        };
+                                        ui.painter().rect_filled(cache_rect, 3.0, pill_bg);
+                                        ui.painter().text(
+                                            cache_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            if is_caching { "Cache…" } else { "Cache" },
+                                            egui::FontId::monospace(9.5),
+                                            if is_caching || cache_clicked.0 {
+                                                Color32::WHITE
+                                            } else {
+                                                SKY_ACCENT
+                                            },
+                                        );
+                                    }
                                     let tooltip = if is_offline {
                                         format!(
                                             "{} (offline)\n{}\nClick or Enter to expand cached shoots",
@@ -581,7 +647,10 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                     } else {
                                         format!("{}\n{}", name, root_path.display())
                                     };
-                                    if resp.on_hover_text(tooltip).clicked() {
+                                    let toggled = resp.on_hover_text(tooltip).clicked();
+                                    if cache_clicked.1 {
+                                        action = SidebarAction::CacheDrive(root_path.clone());
+                                    } else if toggled {
                                         action = SidebarAction::ToggleNode(row.target.clone());
                                     }
                                 }
@@ -858,6 +927,7 @@ mod tests {
                         scroll_to_selected: false,
                         config_path: Path::new("config.toml"),
                         library_scanning: false,
+                        caching_drive_root: None,
                     },
                 );
             },
@@ -955,6 +1025,7 @@ mod tests {
                         scroll_to_selected: true,
                         config_path: Path::new("config.toml"),
                         library_scanning: false,
+                        caching_drive_root: None,
                     },
                 );
                 assert_eq!(action, SidebarAction::None);
@@ -1053,6 +1124,7 @@ mod tests {
                         scroll_to_selected: false,
                         config_path: Path::new("config.toml"),
                         library_scanning: false,
+                        caching_drive_root: None,
                     },
                 );
             },
@@ -1094,6 +1166,7 @@ mod tests {
                         scroll_to_selected: true,
                         config_path: Path::new("config.toml"),
                         library_scanning: false,
+                        caching_drive_root: None,
                     },
                 );
             },
