@@ -1956,58 +1956,6 @@ impl UiSession {
     pub(super) fn take_scroll_sidebar_to_selected(&mut self) -> bool {
         std::mem::take(&mut self.sidebar.scroll_to_selected)
     }
-
-    #[cfg(test)]
-    pub(super) fn key_router_mut(&mut self) -> &mut KeyRouter {
-        &mut self.key_router
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_shoot_and_active(&mut self, shoot: Option<Shoot>, active_idx: Option<usize>) {
-        self.shoot = shoot;
-        self.active_idx = active_idx;
-    }
-
-    #[cfg(test)]
-    pub(super) fn clear_shoot_for_test(&mut self) {
-        self.shoot = None;
-        self.active_idx = None;
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_grid_view(&mut self, grid_view: bool) {
-        self.grid_view = grid_view;
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_sidebar_open(&mut self, open: bool) {
-        self.sidebar.open = open;
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_sidebar_focused(&mut self, focused: bool) {
-        self.sidebar.focused = focused;
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_execute_in_flight(&mut self, in_flight: bool) {
-        self.execute.in_flight = in_flight;
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_execute_summary_for_test(
-        &mut self,
-        summary: ExecuteSummary,
-        finished_at: Option<Instant>,
-    ) {
-        self.execute.last_summary = Some(summary);
-        self.execute.last_finished_at = finished_at;
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_execute_finished_at_for_test(&mut self, finished_at: Option<Instant>) {
-        self.execute.last_finished_at = finished_at;
-    }
 }
 
 #[cfg(test)]
@@ -2108,21 +2056,21 @@ mod tests {
                 .is_some_and(|m| m.contains("RAW-only"))
         );
 
-        // exit_crop_mode preserves Command buffer
+        // CloseCropToolbar preserves Command buffer
         session.handle_key_event(key(":"), ctx);
         session.handle_key_event(key("o"), ctx);
         assert_eq!(session.mode(), Mode::Command);
         assert_eq!(session.command_buffer(), "o");
-        session.exit_crop_mode();
+        session.apply_widget(WidgetEvent::CloseCropToolbar, now);
         assert_eq!(session.mode(), Mode::Command);
         assert_eq!(session.command_buffer(), "o");
 
-        // exit_crop_mode preserves Normal pending leader chord
+        // CloseCropToolbar preserves Normal pending leader chord
         session.handle_key_event(key("Escape"), ctx);
         assert_eq!(session.mode(), Mode::Normal);
         session.handle_key_event(key(" "), ctx);
         assert_eq!(session.pending_sequence(), "<leader>");
-        session.exit_crop_mode();
+        session.apply_widget(WidgetEvent::CloseCropToolbar, now);
         assert_eq!(session.pending_sequence(), "<leader>");
 
         // Empty shoot rejects EnterCrop cleanly
@@ -2145,8 +2093,9 @@ mod tests {
             EditParams::default(),
         )]);
         let mut session = UiSession::with_shoot(Config::default(), shoot);
-        session.set_sidebar_open(true);
-        session.set_sidebar_focused(true);
+        session.apply_action(Action::ShowSidebar, ctx);
+        assert!(session.sidebar_open());
+        assert!(session.sidebar_focused());
 
         // Pressing 'c' while sidebar is focused is blocked and keeps sidebar focus.
         session.handle_key_event(key("c"), ctx);
@@ -2229,8 +2178,7 @@ mod tests {
 
         // Layer everything: Crop + Sidebar open/focused + Zoom + Command + Help.
         session.handle_key_event(key("c"), unzoomed_ctx);
-        session.set_sidebar_open(true);
-        session.set_sidebar_focused(true);
+        session.apply_action(Action::ShowSidebar, unzoomed_ctx);
         session.handle_key_event(key(":"), zoomed_ctx);
         session.apply_widget(WidgetEvent::ToggleHelp, now);
 
@@ -2325,10 +2273,10 @@ mod tests {
         assert!(!session.is_peeking_original(true, true));
 
         // Grid view disables is_peeking_original even when can_peek_backslash is true.
-        session.set_grid_view(true);
+        session.apply_action(Action::ToggleGrid, ctx);
         assert!(session.can_peek_backslash(false));
         assert!(!session.is_peeking_original(false, true));
-        session.set_grid_view(false);
+        session.apply_action(Action::ToggleGrid, ctx);
 
         // Help modal disables peek.
         session.apply_widget(WidgetEvent::ToggleHelp, ctx.now);
@@ -2407,7 +2355,7 @@ mod tests {
         assert!(closed.retain_key(ctrl_x));
 
         // Normal mode with sidebar open consumes Tab.
-        session.set_sidebar_open(true);
+        session.apply_action(Action::ShowSidebar, ctx);
         let open = session.input_consumption(false, true);
         assert!(!open.retain_key(tab));
         assert!(!open.retain_key(ctrl_d));
@@ -2514,7 +2462,7 @@ mod tests {
 
         // 1. In Unhandled filter, marking P1 Keep ejects it and selects next matching (P2).
         let mut s = UiSession::new(Config::default(), None, vec![drive], false);
-        s.set_shoot_and_active(Some(shoot), Some(1));
+        s.adopt_opened_shoot(shoot, Some(1), false);
         s.apply_action(Action::SetFilter(Filter::Unhandled), ctx);
         let fx = s.apply_action(Action::SetMark(Mark::Keep), ctx);
         assert_eq!(s.active_photo().unwrap().stem, "P2");
@@ -2637,7 +2585,7 @@ mod tests {
         let mut s = UiSession::with_shoot(Config::default(), shoot);
 
         // Execute-in-flight rejects mark, edit, SetEdit, AutoLevels, and Quit.
-        s.set_execute_in_flight(true);
+        s.mark_execute_started();
         s.apply_action(Action::SetMark(Mark::Keep), ctx);
         assert_eq!(s.active_photo().unwrap().mark, Mark::Unmarked);
         s.apply_action(Action::AdjustExposure(0.5), ctx);
@@ -2656,16 +2604,22 @@ mod tests {
         assert!(s.active_photo().unwrap().edit.is_identity());
 
         // Normal Quit emits FlushManifest before CloseWindow.
-        s.set_execute_in_flight(false);
+        s.adopt_execute_completion(ExecuteCompletion::Disconnected, now);
         let ok_quit = s.apply_action(Action::Quit, ctx);
         assert_eq!(
             ok_quit.commands,
             vec![SessionCommand::FlushManifest, SessionCommand::CloseWindow]
         );
 
-        // RAW-only photo rejects edits and AutoLevels without emitting ComputeAutoLevels.
+        // RAW-only photo rejects edits, 'c', '<localleader>c', and AutoLevels without emitting ComputeAutoLevels.
         s.apply_action(Action::MoveNext(1), ctx);
         assert_eq!(s.active_photo().unwrap().stem, "RAW_ONLY");
+        s.handle_key_event(key("c"), ctx);
+        assert_eq!(s.mode(), Mode::Normal);
+        assert!(s.status_message().is_some_and(|m| m.contains("RAW-only")));
+        s.handle_key_event(key(","), ctx);
+        s.handle_key_event(key("c"), ctx);
+        assert_eq!(s.mode(), Mode::Normal);
         s.apply_action(Action::RotateCw, ctx);
         assert!(s.active_photo().unwrap().edit.is_identity());
         let raw_auto = s.apply_action(Action::AutoLevels, ctx);
@@ -2673,6 +2627,16 @@ mod tests {
         assert!(s.status_message().is_some_and(|m| m.contains("RAW-only")));
         s.apply_auto_levels(Some((10, 240)), now);
         assert!(s.active_photo().unwrap().edit.is_identity());
+
+        // Entering Crop on JPEG then marking Keep + filtering Unhandled onto RAW-only auto-exits Crop.
+        s.handle_key_event(key("h"), ctx);
+        assert_eq!(s.active_photo().unwrap().stem, "JPEG");
+        s.handle_key_event(key("c"), ctx);
+        assert_eq!(s.mode(), Mode::Crop);
+        s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        s.apply_action(Action::SetFilter(Filter::Unhandled), ctx);
+        assert_eq!(s.active_photo().unwrap().stem, "RAW_ONLY");
+        assert_eq!(s.mode(), Mode::Normal);
 
         // RAW-only edit guard preserves Command buffer and Normal pending chords.
         s.handle_key_event(key(":"), ctx);
@@ -2730,7 +2694,8 @@ mod tests {
             Vec::new(),
             true,
         );
-        s.set_shoot_and_active(Some(shoot), Some(0));
+        s.adopt_opened_shoot(shoot, Some(0), false);
+        s.apply_action(Action::ShowSidebar, SessionCtx::at(now));
 
         assert_eq!(s.config_error(), Some("bad config"));
         s.apply_widget(WidgetEvent::DismissConfigError, now);
@@ -2815,7 +2780,7 @@ mod tests {
 
         // Arm all three timers at t0: autosave (300ms), clean execute toast (3s), status (5s).
         s.apply_action(Action::SetMark(Mark::Keep), SessionCtx::at(t0));
-        s.set_status("hello", t0);
+        s.apply_action(Action::StatusMessage("hello".into()), SessionCtx::at(t0));
         s.adopt_execute_completion(
             ExecuteCompletion::Succeeded {
                 shoot: s.shoot().unwrap().clone(),
@@ -3168,7 +3133,9 @@ mod tests {
             FolderSlot::Root
         );
 
-        // 5. Accessible progressed shoot IS adopted on error.
+        // 5. Accessible progressed shoot IS adopted on error, preventing subsequent flush clobber.
+        progressed.manifest_dirty = false;
+        progressed.photos[0].mark_dirty = false;
         let fx5 = s.adopt_execute_completion(
             ExecuteCompletion::Failed {
                 shoot: progressed.clone(),
@@ -3182,6 +3149,9 @@ mod tests {
             s.shoot().unwrap().photos[0].physical_folder,
             FolderSlot::Selected
         );
+        assert!(!s.shoot().unwrap().photos[0].mark_dirty);
+        assert!(!s.shoot().unwrap().manifest_dirty);
+        assert!(s.take_dirty_manifest().is_none());
         assert_eq!(s.execute_last_error(), Some("ENOSPC"));
         assert!(s.execute_last_finished_at().is_none());
 
@@ -3205,5 +3175,298 @@ mod tests {
             s.execute_last_error(),
             Some("Execute worker disconnected unexpectedly")
         );
+    }
+
+    #[test]
+    fn adopt_empty_shoot_from_crop_mode_resets_to_normal_mode() {
+        let ctx = t0();
+        let shoot = make_shoot(vec![make_photo(
+            "IMG_1",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        let mut s = UiSession::with_shoot(Config::default(), shoot);
+        s.handle_key_event(key("c"), ctx);
+        assert_eq!(s.mode(), Mode::Crop);
+
+        let empty = Shoot {
+            root: PathBuf::from("/empty"),
+            photos: Vec::new(),
+            manifest_dirty: false,
+            had_manifest_on_disk: false,
+            stale_exports_to_clean: Vec::new(),
+        };
+        s.adopt_opened_shoot(empty, None, false);
+        assert!(s.active_photo().is_none());
+        assert_eq!(s.mode(), Mode::Normal);
+
+        s.handle_key_event(key("v"), ctx);
+        assert!(s.grid_view());
+        s.handle_key_event(key(":"), ctx);
+        assert_eq!(s.mode(), Mode::Command);
+    }
+
+    #[test]
+    fn sidebar_keyboard_navigation_paging_focus_and_toggling() {
+        use crate::shoot::ShootCounts;
+        use crate::shoot::library::{DriveStatus, LibraryDriveState, ShootSummary};
+
+        let ctx = t0();
+        let online_shoots: Vec<ShootSummary> = (0..25usize)
+            .map(|i| ShootSummary {
+                abs_path: PathBuf::from(format!("/lib/shoot_{i:02}")),
+                rel_path: format!("shoot_{i:02}"),
+                counts: ShootCounts::default(),
+            })
+            .collect();
+        let drives = vec![
+            LibraryDriveState {
+                name: "Online".into(),
+                root_path: PathBuf::from("/lib"),
+                status: DriveStatus::Online,
+                shoots: online_shoots,
+            },
+            LibraryDriveState {
+                name: "Offline".into(),
+                root_path: PathBuf::from("/offline"),
+                status: DriveStatus::Offline,
+                shoots: vec![ShootSummary {
+                    abs_path: PathBuf::from("/offline/hidden"),
+                    rel_path: "hidden".into(),
+                    counts: ShootCounts::default(),
+                }],
+            },
+        ];
+
+        let mut s = UiSession::new(Config::default(), None, drives, true);
+        assert!(s.sidebar_open() && s.sidebar_focused());
+        assert_eq!(s.online_shoot_paths().len(), 25);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_00")));
+
+        // j/k/gg/G navigation inside online shoots only.
+        s.handle_key_event(key("j"), ctx);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_01")));
+        s.handle_key_event(key("k"), ctx);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_00")));
+        s.handle_key_event(key("G"), ctx);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_24")));
+        s.handle_key_event(key("g"), ctx);
+        s.handle_key_event(key("g"), ctx);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_00")));
+
+        // Ctrl+d / Ctrl+u half-page paging (default last_visible_rows = 20 -> step 10).
+        s.handle_key_event(ctrl("d"), ctx);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_10")));
+        s.handle_key_event(ctrl("d"), ctx);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_20")));
+        s.handle_key_event(ctrl("u"), ctx);
+        assert_eq!(s.sidebar_selected_path(), Some(Path::new("/lib/shoot_10")));
+
+        // Enter emits [FlushManifest, OpenTarget { hide_sidebar: true }].
+        let enter_fx = s.handle_key_event(key("Enter"), ctx);
+        assert_eq!(
+            enter_fx.commands,
+            vec![
+                SessionCommand::FlushManifest,
+                SessionCommand::OpenTarget {
+                    path: PathBuf::from("/lib/shoot_10"),
+                    hide_sidebar: true,
+                },
+            ]
+        );
+        let mut shoot_10 = make_shoot(vec![
+            make_photo("A", true, Mark::Unmarked, EditParams::default()),
+            make_photo("B", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        shoot_10.root = PathBuf::from("/lib/shoot_10");
+        s.adopt_opened_shoot(shoot_10, Some(0), true);
+        assert!(!s.sidebar_open() && !s.sidebar_focused());
+
+        // 'j' now moves photos in viewport.
+        s.handle_key_event(key("j"), ctx);
+        assert_eq!(s.active_photo().unwrap().stem, "B");
+
+        // Ctrl+w reopens and focuses hidden sidebar; 'l' opens keeping sidebar visible.
+        s.handle_key_event(ctrl("w"), ctx);
+        assert!(s.sidebar_open() && s.sidebar_focused());
+        s.handle_key_event(key("k"), ctx);
+        let l_fx = s.handle_key_event(key("l"), ctx);
+        assert_eq!(
+            l_fx.commands,
+            vec![
+                SessionCommand::FlushManifest,
+                SessionCommand::OpenTarget {
+                    path: PathBuf::from("/lib/shoot_09"),
+                    hide_sidebar: false,
+                },
+            ]
+        );
+        let mut shoot_09 = make_shoot(vec![make_photo(
+            "IMG_09",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        shoot_09.root = PathBuf::from("/lib/shoot_09");
+        s.adopt_opened_shoot(shoot_09, Some(0), false);
+        assert!(s.sidebar_open() && !s.sidebar_focused());
+
+        // Tab focuses sidebar, Escape unfocuses keeping it open, 's' toggles it closed/open.
+        s.handle_key_event(key("Tab"), ctx);
+        assert!(s.sidebar_focused());
+        s.handle_key_event(key("Escape"), ctx);
+        assert!(s.sidebar_open() && !s.sidebar_focused());
+        s.handle_key_event(key("s"), ctx);
+        assert!(!s.sidebar_open() && !s.sidebar_focused());
+        s.handle_key_event(key("s"), ctx);
+        assert!(s.sidebar_open() && s.sidebar_focused());
+    }
+
+    #[test]
+    fn interactive_commands_and_remapped_normal_and_crop_keymaps_drive_session() {
+        let ctx = t0();
+        let shoot = make_shoot(
+            (0..4usize)
+                .map(|i| {
+                    make_photo(
+                        &format!("IMG_{i}"),
+                        true,
+                        Mark::Unmarked,
+                        EditParams::default(),
+                    )
+                })
+                .collect(),
+        );
+        let mut cfg = Config::default();
+        cfg.ux.auto_advance_on_mark = false;
+        cfg.ux.keymap.insert("<C-n>".into(), ":next 2".into());
+        cfg.ux.crop_keymap.insert("s".into(), "aspect 1:1".into());
+        let mut s = UiSession::with_shoot(cfg, shoot);
+
+        let run_cmd = |s: &mut UiSession, cmd: &str| {
+            s.handle_key_event(key(":"), ctx);
+            for ch in cmd.chars() {
+                s.handle_key_event(key(&ch.to_string()), ctx);
+            }
+            s.handle_key_event(key("Enter"), ctx);
+        };
+
+        s.handle_key_event(ctrl("n"), ctx);
+        assert_eq!(s.active_photo().unwrap().stem, "IMG_2");
+
+        run_cmd(&mut s, "keep");
+        assert_eq!(s.active_photo().unwrap().mark, Mark::Keep);
+
+        run_cmd(&mut s, "sidebar show");
+        assert!(s.sidebar_open() && s.sidebar_focused());
+
+        run_cmd(&mut s, "sidebar hide");
+        assert!(!s.sidebar_open() && !s.sidebar_focused());
+
+        run_cmd(&mut s, "exposure +0.2");
+        assert!((s.active_photo().unwrap().edit.exposure_ev - 0.2).abs() < 1e-4);
+
+        s.handle_key_event(key("c"), ctx);
+        assert_eq!(s.mode(), Mode::Crop);
+        s.handle_key_event(key("s"), ctx);
+        assert_eq!(
+            s.active_photo().unwrap().edit.aspect,
+            crate::model::AspectPreset::Ratio1x1
+        );
+    }
+
+    #[test]
+    fn crop_mode_transitions_with_unbound_c_and_escape_work_via_widgets() {
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let shoot = make_shoot(vec![
+            make_photo("IMG_1", true, Mark::Unmarked, EditParams::default()),
+            make_photo("RAW_ONLY", false, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut cfg = Config::default();
+        cfg.ux.keymap.insert("c".into(), "nop".into());
+        cfg.ux.crop_keymap.insert("Escape".into(), "nop".into());
+        let mut s = UiSession::with_shoot(cfg, shoot);
+
+        s.apply_action(Action::ShowSidebar, ctx);
+        assert!(s.sidebar_focused());
+        s.apply_widget(WidgetEvent::EnterCropFromStatusBar, now);
+        assert_eq!(s.mode(), Mode::Crop);
+        assert!(!s.sidebar_focused());
+
+        s.apply_widget(WidgetEvent::CloseCropToolbar, now);
+        assert_eq!(s.mode(), Mode::Normal);
+
+        // CloseCropToolbar preserves Command buffer and Normal pending leader chord.
+        s.handle_key_event(key(":"), ctx);
+        s.handle_key_event(key("o"), ctx);
+        s.apply_widget(WidgetEvent::CloseCropToolbar, now);
+        assert_eq!(s.mode(), Mode::Command);
+        assert_eq!(s.command_buffer(), "o");
+
+        s.apply_action(Action::ExitToNormal, ctx);
+        s.handle_key_event(key(" "), ctx);
+        assert_eq!(s.pending_sequence(), "<leader>");
+        s.apply_widget(WidgetEvent::CloseCropToolbar, now);
+        assert_eq!(s.pending_sequence(), "<leader>");
+    }
+
+    #[test]
+    fn crop_aspect_cycles_from_active_photo_and_command_escape_preserves_sidebar_focus() {
+        use crate::model::AspectPreset;
+
+        let ctx = t0();
+        let shoot = make_shoot(vec![
+            make_photo("A", true, Mark::Unmarked, EditParams::default()),
+            make_photo("B", true, Mark::Unmarked, EditParams::default()),
+        ]);
+        let mut s = UiSession::with_shoot(Config::default(), shoot);
+
+        s.handle_key_event(key("c"), ctx);
+        assert_eq!(s.mode(), Mode::Crop);
+        for expected in [
+            AspectPreset::Original,
+            AspectPreset::Ratio4x5,
+            AspectPreset::Ratio1x1,
+            AspectPreset::Ratio4x3,
+            AspectPreset::Ratio3x2,
+            AspectPreset::Ratio16x9,
+            AspectPreset::Free,
+        ] {
+            s.handle_key_event(key("c"), ctx);
+            assert_eq!(s.active_photo().unwrap().edit.aspect, expected);
+        }
+
+        // Switching from A (16:9) to B (Free) starts cycling from B's Free.
+        s.apply_action(Action::SetAspect(AspectPreset::Ratio16x9), ctx);
+        s.apply_action(Action::MoveNext(1), ctx);
+        assert_eq!(s.active_photo().unwrap().stem, "B");
+        assert_eq!(s.active_photo().unwrap().edit.aspect, AspectPreset::Free);
+        s.handle_key_event(key("c"), ctx);
+        assert_eq!(
+            s.active_photo().unwrap().edit.aspect,
+            AspectPreset::Original
+        );
+
+        // After :crop reset, cycling restarts from Free -> Original.
+        s.apply_action(Action::ResetCrop, ctx);
+        assert_eq!(s.active_photo().unwrap().edit.aspect, AspectPreset::Free);
+        s.handle_key_event(key("c"), ctx);
+        assert_eq!(
+            s.active_photo().unwrap().edit.aspect,
+            AspectPreset::Original
+        );
+
+        // Escape in Command mode exits Command without dropping sidebar focus.
+        s.handle_key_event(key("Escape"), ctx);
+        assert_eq!(s.mode(), Mode::Normal);
+        s.apply_action(Action::ShowSidebar, ctx);
+        assert!(s.sidebar_focused());
+        s.handle_key_event(key(":"), ctx);
+        assert_eq!(s.mode(), Mode::Command);
+        s.handle_key_event(key("Escape"), ctx);
+        assert_eq!(s.mode(), Mode::Normal);
+        assert!(s.sidebar_focused());
     }
 }

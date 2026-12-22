@@ -39,8 +39,6 @@ use self::overlays::{
     show_crop_toolbar, show_execute_toast, show_help_modal, show_histogram_overlay,
     show_status_bar,
 };
-#[cfg(test)]
-use self::session::EXECUTE_TOAST_TTL;
 use self::session::{
     ExecuteCompletion, KeyRetentionQuery, SessionCommand, SessionCtx, SessionEffects, UiSession,
     ViewportEffect, WidgetEvent,
@@ -769,11 +767,6 @@ impl IvApp {
             })
             .expect("failed to spawn execute thread");
         self.execute.handle = Some(handle);
-    }
-
-    #[cfg(test)]
-    fn online_shoot_paths(&self) -> Vec<PathBuf> {
-        self.session.online_shoot_paths()
     }
 
     fn request_decode_window(&self) {

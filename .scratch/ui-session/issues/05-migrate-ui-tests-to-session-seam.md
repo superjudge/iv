@@ -4,9 +4,9 @@
 
 **Blocked by:** 04: Move manifest flush, deterministic timers, reload, and background adoption into `UiSession`
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] No UI test mutates private fields on the desktop shell or key router to force modal, sidebar, help, or execute states.
-- [ ] Pure modal, focus, filter, edit-guard, timer, reload, and execute-error adoption behaviors are tested solely through `UiSession` (zero temp directories, threads, or sleeps) without redundant duplicate tests layered on top.
-- [ ] Real filesystem, worker-thread, `egui` frame rendering, and full end-to-end culling-to-execute-to-flush workflows remain covered through the desktop shell's public interface.
-- [ ] `just verify` passes cleanly with zero warnings or regressions.
+- [x] No UI test mutates private fields on the desktop shell or key router to force modal, sidebar, help, or execute states.
+- [x] Pure modal, focus, filter, edit-guard, timer, reload, and execute-error adoption behaviors are tested solely through `UiSession` (zero temp directories, threads, or sleeps) without redundant duplicate tests layered on top.
+- [x] Real filesystem, worker-thread, `egui` frame rendering, and full end-to-end culling-to-execute-to-flush workflows remain covered through the desktop shell's public interface.
+- [x] `just verify` passes cleanly with zero warnings or regressions.

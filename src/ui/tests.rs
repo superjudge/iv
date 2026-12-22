@@ -1,7 +1,7 @@
 use egui::Modifiers;
 
 use super::*;
-use crate::model::{AspectPreset, Mark};
+use crate::model::AspectPreset;
 use crate::test_fixtures::{encode_rgb_jpeg, encode_rgb_jpeg_with_exif, write_solid_jpeg};
 use tempfile::TempDir;
 
@@ -178,51 +178,6 @@ fn rotate_90_in_crop_mode_reapplies_aspect_and_clamps_crop_to_rotated_bounds() {
 }
 
 #[test]
-fn switching_to_empty_shoot_from_crop_mode_resets_to_normal_mode() {
-    let dir = TempDir::new().unwrap();
-    let shoot_a = dir.path().join("shoot_a");
-    let shoot_b_empty = dir.path().join("shoot_b_empty");
-    std::fs::create_dir_all(&shoot_b_empty).unwrap();
-    write_solid_jpeg(&shoot_a.join("IMG_1.JPG"), 32, 24, [100, 100, 100]);
-
-    let mut app = IvApp::new_headless(
-        Some(shoot_a),
-        Config::default(),
-        None,
-        dir.path().join("cache.json"),
-    );
-
-    app.handle_key_event(KeyEvent {
-        key: "c".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.mode(), Mode::Crop);
-
-    // Switch via open_target (same path as sidebar click or dropped folder) to empty shoot
-    app.open_target(&shoot_b_empty);
-    assert!(app.active_photo().is_none());
-    assert_eq!(app.mode(), Mode::Normal);
-
-    // Normal-mode commands must work immediately without pressing Esc
-    app.handle_key_event(KeyEvent {
-        key: "v".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert!(app.grid_view());
-    app.handle_key_event(KeyEvent {
-        key: ":".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.mode(), Mode::Command);
-}
-
-#[test]
 fn corrupt_file_stops_retrying_and_shows_preview_unavailable_without_60hz_spin() {
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
@@ -394,91 +349,6 @@ fn legacy_manifest_lazily_populates_active_exif_without_dirtying_disk() {
 }
 
 #[test]
-fn raw_only_photo_disables_crop_mode_mutations_and_exits_crop_on_navigation() {
-    let dir = TempDir::new().unwrap();
-    let shoot_dir = dir.path().join("shoot");
-    write_solid_jpeg(&shoot_dir.join("A_JPEG.JPG"), 16, 16, [120, 120, 120]);
-    std::fs::write(shoot_dir.join("B_RAW_ONLY.RAF"), b"RAW_BYTES").unwrap();
-
-    let mut app = IvApp::new_headless(
-        Some(shoot_dir.clone()),
-        Config::default(),
-        None,
-        dir.path().join("cache.json"),
-    );
-    // Active is A_JPEG, move to B_RAW_ONLY
-    app.handle_key_event(KeyEvent {
-        key: "l".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.active_photo().unwrap().stem, "B_RAW_ONLY");
-    assert!(app.active_photo().unwrap().jpeg_path.is_none());
-
-    // Pressing 'c' or ',c' must NOT enter Crop mode
-    app.handle_key_event(KeyEvent {
-        key: "c".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.mode(), Mode::Normal);
-    assert!(
-        app.session
-            .status_message()
-            .is_some_and(|m| m.contains("RAW-only"))
-    );
-
-    app.handle_key_event(KeyEvent {
-        key: ",".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    app.handle_key_event(KeyEvent {
-        key: "c".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.mode(), Mode::Normal);
-
-    // Programmatic edit mutations must do nothing and keep manifest clean
-    app.apply_action(Action::AdjustExposure(1.0));
-    app.apply_action(Action::RotateCw);
-    app.apply_widget(WidgetEvent::SetEdit(EditParams {
-        exposure_ev: 0.5,
-        ..Default::default()
-    }));
-    assert!(app.active_photo().unwrap().edit.is_identity());
-    assert!(!app.shoot().unwrap().manifest_dirty);
-    assert!(!shoot_dir.join(".iv.json").exists());
-
-    // Enter Crop mode on A_JPEG, then navigate/filter onto B_RAW_ONLY -> auto-exits Crop mode
-    app.handle_key_event(KeyEvent {
-        key: "h".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.active_photo().unwrap().stem, "A_JPEG");
-    app.handle_key_event(KeyEvent {
-        key: "c".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.mode(), Mode::Crop);
-
-    // Mark A_JPEG as Kept, filter Unhandled -> lands on B_RAW_ONLY -> must exit Crop mode!
-    app.apply_action(Action::SetMark(Mark::Keep));
-    app.apply_action(Action::SetFilter(Filter::Unhandled));
-    assert_eq!(app.active_photo().unwrap().stem, "B_RAW_ONLY");
-    assert_eq!(app.mode(), Mode::Normal);
-}
-
-#[test]
 fn zoom_toggle_routes_hjkl_and_arrows_to_pan_without_switching_photos() {
     let dir = TempDir::new().unwrap();
     let shoot_dir = dir.path().join("shoot");
@@ -581,124 +451,6 @@ fn zoom_toggle_routes_hjkl_and_arrows_to_pan_without_switching_photos() {
 }
 
 #[test]
-fn sidebar_keyboard_navigation_moves_through_online_shoots_opens_and_unfocuses() {
-    use crate::config::LibraryRoot;
-
-    let dir = TempDir::new().unwrap();
-    let online_root = dir.path().join("drive_online");
-    let shoot_1 = online_root.join("2026/01_first");
-    let shoot_2 = online_root.join("2026/02_second");
-
-    for (shoot, name) in [
-        (&shoot_1, "IMG_1A.JPG"),
-        (&shoot_1, "IMG_1B.JPG"),
-        (&shoot_2, "IMG_2A.JPG"),
-    ] {
-        write_solid_jpeg(&shoot.join(name), 16, 16, [100, 100, 100]);
-    }
-
-    let offline_root = dir.path().join("drive_offline_missing");
-    let cfg = Config {
-        library_roots: vec![
-            LibraryRoot {
-                name: "Online".to_string(),
-                path: online_root,
-            },
-            LibraryRoot {
-                name: "Offline".to_string(),
-                path: offline_root,
-            },
-        ],
-        ..Default::default()
-    };
-
-    // Launch in library mode: sidebar open and focused on first online shoot
-    let mut app = IvApp::new_headless(None, cfg, None, dir.path().join("cache.json"));
-    assert!(app.sidebar_open());
-    assert!(app.sidebar_focused());
-    assert_eq!(app.sidebar_selected_path(), Some(shoot_1.as_path()));
-
-    // Move down with 'j' to second online shoot, then open with Enter
-    app.handle_key_event(KeyEvent {
-        key: "j".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.sidebar_selected_path(), Some(shoot_2.as_path()));
-    app.handle_key_event(KeyEvent {
-        key: "Enter".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(
-        app.shoot().map(|s| s.root.as_path()),
-        Some(shoot_2.as_path())
-    );
-    assert!(!app.sidebar_open());
-    assert!(!app.sidebar_focused());
-
-    // Ctrl+w reopens and focuses hidden sidebar, 'k' moves back up to shoot_1, 'l' opens shoot_1 keeping sidebar open
-    app.handle_key_event(KeyEvent {
-        key: "w".to_string(),
-        ctrl: true,
-        shift: false,
-        alt: false,
-    });
-    assert!(app.sidebar_open());
-    assert!(app.sidebar_focused());
-    app.handle_key_event(KeyEvent {
-        key: "k".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.sidebar_selected_path(), Some(shoot_1.as_path()));
-    app.handle_key_event(KeyEvent {
-        key: "l".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(
-        app.shoot().map(|s| s.root.as_path()),
-        Some(shoot_1.as_path())
-    );
-    assert!(app.sidebar_open());
-    assert!(!app.sidebar_focused());
-
-    // Normal-mode 'j' switches photos in viewport when sidebar is NOT focused!
-    assert_eq!(app.active_photo().unwrap().stem, "IMG_1A");
-    app.handle_key_event(KeyEvent {
-        key: "j".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.active_photo().unwrap().stem, "IMG_1B");
-
-    // Tab focuses sidebar, Esc unfocuses without closing, <leader>s closes
-    app.handle_key_event(KeyEvent {
-        key: "Tab".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert!(app.sidebar_focused());
-    app.handle_key_event(KeyEvent {
-        key: "Escape".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert!(!app.sidebar_focused());
-    assert!(app.sidebar_open());
-    app.apply_action(Action::ToggleSidebar);
-    assert!(!app.sidebar_open());
-}
-
-#[test]
 fn toggling_sidebar_in_direct_mode_triggers_library_scan() {
     use crate::config::LibraryRoot;
 
@@ -753,57 +505,6 @@ fn toggling_sidebar_in_direct_mode_triggers_library_scan() {
     assert_eq!(app.drives().len(), 1);
     assert_eq!(app.drives()[0].shoots.len(), 1);
     assert_eq!(app.drives()[0].shoots[0].abs_path, shoot_dir);
-}
-
-#[test]
-fn quit_is_refused_while_execute_is_in_flight() {
-    let dir = TempDir::new().unwrap();
-    let shoot_dir = dir.path().join("shoot");
-    write_solid_jpeg(&shoot_dir.join("IMG_1.JPG"), 16, 16, [100, 100, 100]);
-
-    let mut app = IvApp::new_headless(
-        Some(shoot_dir),
-        Config::default(),
-        None,
-        dir.path().join("cache.json"),
-    );
-    let ctx = egui::Context::default();
-    let raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(1280.0, 800.0),
-        )),
-        ..Default::default()
-    };
-    let mut init_out = ctx.run_ui(raw, |ui| app.show_ui(ui));
-    init_out.textures_delta.clear();
-
-    // Simulate in-flight execute
-    app.session.set_execute_in_flight(true);
-    app.apply_action(Action::Quit);
-    assert!(
-        app.session
-            .status_message()
-            .is_some_and(|m| m.contains("Execute in progress"))
-    );
-
-    let raw2 = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(1280.0, 800.0),
-        )),
-        ..Default::default()
-    };
-    let mut out2 = ctx.run_ui(raw2, |ui| app.show_ui(ui));
-    out2.textures_delta.clear();
-    let sent_close = out2
-        .viewport_output
-        .get(&egui::ViewportId::ROOT)
-        .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close));
-    assert!(
-        !sent_close,
-        "Action::Quit must not send Close while execute is in flight"
-    );
 }
 
 #[test]
@@ -868,31 +569,21 @@ enabled = true
     assert_eq!(app.session.config().presets[0].max_long_edge, 1024);
     assert_eq!(app.session.config().ux.leader, ";");
     assert!(app.session.execute_pending_count() > 0);
-    // KeyRouter updated leader to ';'
-    assert_eq!(
-        app.session.key_router_mut().handle_key(
-            Mode::Normal,
-            KeyEvent {
-                key: ";".to_string(),
-                ctrl: false,
-                shift: false,
-                alt: false,
-            }
-        ),
-        Vec::<Action>::new()
-    );
-    assert_eq!(
-        app.session.key_router_mut().handle_key(
-            Mode::Normal,
-            KeyEvent {
-                key: "x".to_string(),
-                ctrl: false,
-                shift: false,
-                alt: false,
-            }
-        ),
-        vec![Action::Execute]
-    );
+    // Leader updated to ';': pressing ';' then 's' (<leader>s) toggles sidebar open.
+    assert!(!app.sidebar_open());
+    app.handle_key_event(KeyEvent {
+        key: ";".to_string(),
+        ctrl: false,
+        shift: false,
+        alt: false,
+    });
+    app.handle_key_event(KeyEvent {
+        key: "s".to_string(),
+        ctrl: false,
+        shift: false,
+        alt: false,
+    });
+    assert!(app.sidebar_open());
 
     // Malformed TOML on :reload surfaces error banner without crashing
     std::fs::write(&config_path, "[[presets]\nbroken = [").unwrap();
@@ -967,218 +658,6 @@ fn open_target_opens_immediately_and_hydrates_exif_in_background_preserving_acti
     assert_eq!(app.shoot().unwrap().photos[1].stem, "A_LATE");
     assert_eq!(app.active_photo().unwrap().stem, "A_LATE");
     assert_eq!(app.session.active_idx(), Some(1));
-}
-
-#[test]
-fn single_key_s_toggles_folder_sidebar_open_and_closed() {
-    let dir = TempDir::new().unwrap();
-    let shoot_dir = dir.path().join("shoot");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-
-    let mut app = IvApp::new_headless(
-        Some(shoot_dir),
-        Config::default(),
-        None,
-        dir.path().join("cache.json"),
-    );
-    assert!(!app.sidebar_open());
-
-    app.handle_key_event(KeyEvent {
-        key: "s".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert!(app.sidebar_open());
-    assert!(app.sidebar_focused());
-
-    app.handle_key_event(KeyEvent {
-        key: "s".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert!(!app.sidebar_open());
-    assert!(!app.sidebar_focused());
-}
-
-#[test]
-fn ctrl_d_u_pages_sidebar_ctrl_w_switches_focus_and_enter_focuses_image_window() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path().join("library");
-    for i in 0..25usize {
-        let shoot_dir = root.join(format!("shoot_{i:02}"));
-        write_solid_jpeg(&shoot_dir.join("A.JPG"), 8, 8, [100, 100, 100]);
-        write_solid_jpeg(&shoot_dir.join("B.JPG"), 8, 8, [100, 100, 100]);
-    }
-
-    let cfg = Config {
-        library_roots: vec![crate::config::LibraryRoot {
-            name: "Lib".to_string(),
-            path: root.clone(),
-        }],
-        ..Default::default()
-    };
-
-    let mut app = IvApp::new_headless(None, cfg, None, dir.path().join("cache.json"));
-    assert!(app.sidebar_open());
-    assert!(app.sidebar_focused());
-    assert_eq!(app.online_shoot_paths().len(), 25);
-    // sidebar.last_visible_rows defaults to 20 -> half-page is 10
-    let first_path = app.sidebar_selected_path().unwrap().to_path_buf();
-    assert_eq!(first_path, app.online_shoot_paths()[0]);
-
-    let ctrl_key = |k: &str| KeyEvent {
-        key: k.to_string(),
-        ctrl: true,
-        shift: false,
-        alt: false,
-    };
-    let plain_key = |k: &str| KeyEvent {
-        key: k.to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    };
-
-    // Ctrl+d pages down by half a screen (10 rows) in the folder list
-    app.handle_key_event(ctrl_key("d"));
-    assert_eq!(
-        app.sidebar_selected_path(),
-        Some(app.online_shoot_paths()[10].as_path())
-    );
-    app.handle_key_event(ctrl_key("d"));
-    assert_eq!(
-        app.sidebar_selected_path(),
-        Some(app.online_shoot_paths()[20].as_path())
-    );
-
-    // Ctrl+u pages back up
-    app.handle_key_event(ctrl_key("u"));
-    assert_eq!(
-        app.sidebar_selected_path(),
-        Some(app.online_shoot_paths()[10].as_path())
-    );
-
-    // Enter opens the selected shoot, hides the sidebar, and focuses the image viewport
-    app.handle_key_event(plain_key("Enter"));
-    assert!(!app.sidebar_open());
-    assert!(!app.sidebar_focused());
-    assert_eq!(app.shoot().unwrap().root, app.online_shoot_paths()[10]);
-    assert_eq!(app.active_photo().unwrap().stem, "A");
-
-    // Next motion ('j' / 'l') immediately navigates images instead of moving the sidebar
-    app.handle_key_event(plain_key("j"));
-    assert_eq!(app.active_photo().unwrap().stem, "B");
-    assert_eq!(
-        app.sidebar_selected_path(),
-        Some(app.online_shoot_paths()[10].as_path())
-    );
-
-    // Ctrl+w reopens and focuses the hidden sidebar, and again switches back to the image viewport
-    app.handle_key_event(ctrl_key("w"));
-    assert!(app.sidebar_open());
-    assert!(app.sidebar_focused());
-    app.handle_key_event(ctrl_key("w"));
-    assert!(app.sidebar_open());
-    assert!(!app.sidebar_focused());
-
-    // Mouse-click shoot open (open_target while sidebar.open) keeps sidebar open
-    let target_11 = app.online_shoot_paths()[11].clone();
-    assert!(app.open_target(&target_11));
-    assert!(app.sidebar_open());
-    assert!(!app.sidebar_focused());
-}
-
-#[test]
-fn interactive_commands_and_remapped_normal_and_crop_keymaps_drive_app() {
-    let dir = TempDir::new().unwrap();
-    let shoot_dir = dir.path().join("shoot");
-    for i in 0..4usize {
-        write_solid_jpeg(
-            &shoot_dir.join(format!("IMG_{i}.JPG")),
-            8,
-            8,
-            [100, 100, 100],
-        );
-    }
-
-    let mut cfg = Config::default();
-    cfg.ux.auto_advance_on_mark = false;
-    cfg.ux
-        .keymap
-        .insert("<C-n>".to_string(), ":next 2".to_string());
-    cfg.ux
-        .crop_keymap
-        .insert("s".to_string(), "aspect 1:1".to_string());
-
-    let mut app = IvApp::new_headless(Some(shoot_dir), cfg, None, dir.path().join("cache.json"));
-
-    let run_cmd = |app: &mut IvApp, cmd: &str| {
-        app.handle_key_event(KeyEvent {
-            key: ":".to_string(),
-            ctrl: false,
-            shift: false,
-            alt: false,
-        });
-        for ch in cmd.chars() {
-            app.handle_key_event(KeyEvent {
-                key: ch.to_string(),
-                ctrl: false,
-                shift: false,
-                alt: false,
-            });
-        }
-        app.handle_key_event(KeyEvent {
-            key: "Enter".to_string(),
-            ctrl: false,
-            shift: false,
-            alt: false,
-        });
-    };
-
-    // Remapped <C-n> advances 2 photos (IMG_0 -> IMG_2)
-    app.handle_key_event(KeyEvent {
-        key: "n".to_string(),
-        ctrl: true,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.active_photo().unwrap().stem, "IMG_2");
-
-    // Interactive commands: :keep, :sidebar show, :sidebar hide, :exposure +0.2
-    run_cmd(&mut app, "keep");
-    assert_eq!(app.active_photo().unwrap().mark, Mark::Keep);
-
-    run_cmd(&mut app, "sidebar show");
-    assert!(app.sidebar_open());
-    assert!(app.sidebar_focused());
-
-    run_cmd(&mut app, "sidebar hide");
-    assert!(!app.sidebar_open());
-    assert!(!app.sidebar_focused());
-
-    run_cmd(&mut app, "exposure +0.2");
-    assert!((app.active_photo().unwrap().edit.exposure_ev - 0.2).abs() < 1e-4);
-
-    // [ux.crop_keymap] override 's' sets 1:1 aspect in Crop mode
-    app.handle_key_event(KeyEvent {
-        key: "c".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.mode(), Mode::Crop);
-    app.handle_key_event(KeyEvent {
-        key: "s".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(
-        app.active_photo().unwrap().edit.aspect,
-        AspectPreset::Ratio1x1
-    );
 }
 
 #[test]
@@ -1359,178 +838,6 @@ fn histogram_levels_auto_levels_and_hold_backslash_peek_work_end_to_end() {
     assert!(app.active_photo().unwrap().edit.is_identity());
 }
 
-#[test]
-fn exposure_clamps_to_six_ev_and_clean_execute_toast_auto_closes_after_ttl() {
-    use crate::shoot::execute::ExecuteConflict;
-
-    let dir = TempDir::new().unwrap();
-    let shoot_dir = dir.path().join("shoot");
-    write_solid_jpeg(&shoot_dir.join("IMG_0.JPG"), 8, 8, [120, 120, 120]);
-
-    let mut app = IvApp::new_headless(
-        Some(shoot_dir),
-        Config::default(),
-        None,
-        dir.path().join("cache.json"),
-    );
-
-    // Exposure reaches +6.0 EV and -6.0 EV without over/under-flowing
-    app.apply_action(Action::AdjustExposure(6.0));
-    assert!((app.active_photo().unwrap().edit.exposure_ev - 6.0).abs() < 1e-4);
-    app.apply_action(Action::AdjustExposure(1.0));
-    assert!((app.active_photo().unwrap().edit.exposure_ev - 6.0).abs() < 1e-4);
-    app.apply_action(Action::AdjustExposure(-12.0));
-    assert!((app.active_photo().unwrap().edit.exposure_ev + 6.0).abs() < 1e-4);
-    app.apply_action(Action::AdjustExposure(-1.0));
-    assert!((app.active_photo().unwrap().edit.exposure_ev + 6.0).abs() < 1e-4);
-
-    // Clean execute summary stays visible within TTL and auto-closes after 3s
-    let clean_summary = ExecuteSummary {
-        moved: 1,
-        exported: 1,
-        skipped: 0,
-        removed_exports: 0,
-        conflicts: Vec::new(),
-        errors: Vec::new(),
-    };
-    app.session
-        .set_execute_summary_for_test(clean_summary.clone(), Some(Instant::now()));
-    app.poll_background();
-    assert!(app.last_execute_summary().is_some());
-
-    app.session.set_execute_finished_at_for_test(Some(
-        Instant::now() - EXECUTE_TOAST_TTL - Duration::from_millis(50),
-    ));
-    assert!(app.poll_background());
-    assert!(app.last_execute_summary().is_none());
-    assert!(app.session.execute_last_finished_at().is_none());
-
-    // Execute summary with conflicts/errors keeps finished_at unset so it does not auto-close
-    let warn_summary = ExecuteSummary {
-        conflicts: vec![ExecuteConflict {
-            stem: "IMG_0".to_string(),
-            reason: "already exists".to_string(),
-        }],
-        ..clean_summary
-    };
-    app.session.set_execute_summary_for_test(warn_summary, None);
-    app.poll_background();
-    assert!(app.last_execute_summary().is_some());
-}
-
-// CR-0001 INV-7, TR-1, TR-2, TR-3, TR-4, TR-5, EDGE-5..EDGE-10
-#[test]
-fn crop_mode_transitions_respect_sidebar_custom_keymaps_and_command_buffer() {
-    use std::collections::BTreeMap;
-
-    let dir = TempDir::new().unwrap();
-    let shoot_dir = dir.path().join("shoot");
-    write_solid_jpeg(&shoot_dir.join("IMG_1.JPG"), 8, 8, [120, 120, 120]);
-    std::fs::write(shoot_dir.join("RAW_ONLY.RAF"), b"DUMMY_RAW").unwrap();
-
-    let mut keymap = BTreeMap::new();
-    keymap.insert("c".to_string(), "nop".to_string());
-    let mut crop_keymap = BTreeMap::new();
-    crop_keymap.insert("Escape".to_string(), "nop".to_string());
-    let cfg = Config {
-        ux: crate::config::UxConfig {
-            keymap,
-            crop_keymap,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    let mut app = IvApp::new_headless(
-        Some(shoot_dir.clone()),
-        cfg.clone(),
-        None,
-        dir.path().join("cache.json"),
-    );
-
-    // EDGE-5 / TR-2: sidebar_focused_active blocks Normal-mode 'c'
-    let mut app_default = IvApp::new_headless(
-        Some(shoot_dir),
-        Config::default(),
-        None,
-        dir.path().join("cache2.json"),
-    );
-    app_default.session.set_sidebar_open(true);
-    app_default.session.set_sidebar_focused(true);
-    app_default.handle_key_event(KeyEvent {
-        key: "c".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app_default.mode(), Mode::Normal);
-
-    // EDGE-6 / TR-3: :crop while sidebar focused clears sidebar.focused and enters Crop
-    for ch in [":", "c", "r", "o", "p", "Enter"] {
-        app_default.handle_key_event(KeyEvent {
-            key: ch.to_string(),
-            ctrl: false,
-            shift: false,
-            alt: false,
-        });
-    }
-    assert_eq!(app_default.mode(), Mode::Crop);
-    assert!(!app_default.sidebar_focused());
-
-    // EDGE-7 / EDGE-9 / TR-5: direct ToggleCrop / CloseCropToolbar work when 'c' and 'Escape' are nop
-    app.session.set_sidebar_open(true);
-    app.session.set_sidebar_focused(true);
-    // Simulate StatusBarAction::ToggleCrop path
-    app.apply_widget(WidgetEvent::EnterCropFromStatusBar);
-    assert_eq!(app.mode(), Mode::Crop);
-    assert!(!app.sidebar_focused());
-    app.apply_widget(WidgetEvent::CloseCropToolbar);
-    assert_eq!(app.mode(), Mode::Normal);
-
-    // EDGE-8 / TR-4: RAW-only photo from Mode::Command settles cleanly in Mode::Normal
-    app.apply_action(Action::MoveNext(1));
-    assert!(app.active_photo().unwrap().jpeg_path.is_none());
-    app.handle_key_event(KeyEvent {
-        key: ":".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.mode(), Mode::Command);
-    app.apply_action(Action::EnterCrop);
-    assert_eq!(app.mode(), Mode::Normal);
-
-    // EDGE-10 / TR-5: CloseCropToolbar preserves active Mode::Command buffer & Normal pending chord
-    app.handle_key_event(KeyEvent {
-        key: ":".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    app.handle_key_event(KeyEvent {
-        key: "o".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.mode(), Mode::Command);
-    assert_eq!(app.session.command_buffer(), "o");
-    app.apply_widget(WidgetEvent::CloseCropToolbar);
-    assert_eq!(app.mode(), Mode::Command);
-    assert_eq!(app.session.command_buffer(), "o");
-
-    app.apply_action(Action::ExitToNormal);
-    app.handle_key_event(KeyEvent {
-        key: " ".to_string(),
-        ctrl: false,
-        shift: false,
-        alt: false,
-    });
-    assert_eq!(app.session.pending_sequence(), "<leader>");
-    app.apply_widget(WidgetEvent::CloseCropToolbar);
-    assert_eq!(app.session.pending_sequence(), "<leader>");
-}
-
 // CR-0001 INV-6, EDGE-15
 #[test]
 fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
@@ -1563,11 +870,11 @@ fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
     out.textures_delta.clear();
 
-    // Delete 4 of 5 files externally while in grid view and trigger reload_current (sidebar Rescan).
+    // Delete 4 of 5 files externally while in grid view and trigger reload (sidebar Rescan).
     for i in 2..=5 {
         std::fs::remove_file(shoot_a.join(format!("A{i}.JPG"))).unwrap();
     }
-    app.reload_current();
+    app.apply_action(Action::Reload);
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
     out.textures_delta.clear();
     assert_eq!(app.shoot().unwrap().photos.len(), 1);
@@ -1575,7 +882,7 @@ fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
     // Also test show_grid_view directly against stale out-of-bounds indices.
     let shoot_photos = &app.session.shoot().unwrap().photos;
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let _ = show_grid_view(
+        show_grid_view(
             ui,
             &mut app.grid,
             &app.decode_cache,
@@ -1588,7 +895,11 @@ fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
     out.textures_delta.clear();
 
     // Switching to a smaller shoot while in grid_view resets cleanly without panic.
-    assert!(app.open_target(&shoot_b));
+    app.apply_action(Action::OpenPath(shoot_b.clone()));
+    assert_eq!(
+        app.shoot().map(|s| s.root.as_path()),
+        Some(shoot_b.as_path())
+    );
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
     out.textures_delta.clear();
 }
@@ -1631,7 +942,7 @@ fn active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file(
     // Overwrite file with blue pixels and :reload; new pixels must be decoded fresh.
     write_solid_jpeg(&img_path, 12, 18, [10, 20, 245]);
 
-    app.reload_current();
+    app.apply_action(Action::Reload);
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.decode_cache.get_full(&img_path).is_none()
         || app.decode_cache.get_thumbnail(&img_path).is_none()
@@ -1645,171 +956,15 @@ fn active_upright_dims_uses_cached_thumbnail_and_reload_redecodes_modified_file(
     let reloaded_full = app.decode_cache.get_full(&img_path).unwrap();
     assert!(reloaded_full.rgba[2] > 180 && reloaded_full.rgba[0] < 60);
 
-    // EDGE-17: reload_current with no shoot open does not desync DecodeCache current_generation.
-    app.session.clear_shoot_for_test();
-    let gen_before = app.decode_generation;
-    app.reload_current();
-    app.reload_current();
-    assert_eq!(app.decode_generation, gen_before);
-}
-
-#[test]
-fn poll_background_adopts_progressed_shoot_on_accessible_err_and_ignores_panic_sentinel() {
-    // CR-0003 INV-9 / EDGE-10
-    let dir = TempDir::new().unwrap();
-    let shoot_dir = dir.path().join("shoot");
-    let cache_path = dir.path().join("library_cache.json");
-    std::fs::create_dir_all(&shoot_dir).unwrap();
-    write_solid_jpeg(&shoot_dir.join("A.JPG"), 20, 20, [100, 120, 140]);
-
-    let mut app = IvApp::new_headless(Some(shoot_dir.clone()), Config::default(), None, cache_path);
-    app.apply_action(Action::SetMark(Mark::Keep));
-    let initial_shoot = app.shoot().cloned().unwrap();
-
-    // Case 1: synthetic empty-root panic sentinel must NOT replace self.shoot.
-    let (tx1, rx1) = crossbeam_channel::bounded(1);
-    tx1.send((
-        Shoot {
-            root: PathBuf::new(),
-            photos: Vec::new(),
-            manifest_dirty: false,
-            had_manifest_on_disk: false,
-            stale_exports_to_clean: Vec::new(),
-        },
-        Err("execute worker panicked".to_string()),
-    ))
-    .unwrap();
-    app.session.set_execute_in_flight(true);
-    app.execute.done_rx = Some(rx1);
-    assert!(app.poll_background());
-    assert_eq!(app.shoot().unwrap().root, shoot_dir);
-    assert_eq!(app.shoot().unwrap().photos.len(), 1);
-    assert_eq!(
-        app.session.execute_last_error(),
-        Some("execute worker panicked")
-    );
-    assert!(app.session.execute_last_finished_at().is_none());
-
-    // Case 2: accessible root with progressed Shoot (checkpointed post-move state) MUST be adopted
-    // so subsequent flush_if_dirty() does not overwrite checkpointed `.iv.json`.
-    let mut progressed = initial_shoot.clone();
-    progressed.photos[0].jpeg_path = Some(shoot_dir.join("selected/A.JPG"));
-    progressed.photos[0].physical_folder = crate::model::FolderSlot::Selected;
-    progressed.photos[0].last_executed_folder = Some(crate::model::FolderSlot::Selected);
-    progressed.photos[0].mark_dirty = false;
-    progressed.manifest_dirty = false;
-    crate::shoot::manifest::save_manifest_atomic(&shoot_dir, &progressed.to_manifest()).unwrap();
-
-    let (tx2, rx2) = crossbeam_channel::bounded(1);
-    tx2.send((progressed.clone(), Err("ENOSPC: disk full".to_string())))
-        .unwrap();
-    app.session.set_execute_in_flight(true);
-    app.execute.done_rx = Some(rx2);
-    assert!(app.poll_background());
-    assert_eq!(
-        app.shoot().unwrap().photos[0].physical_folder,
-        crate::model::FolderSlot::Selected
-    );
-    assert!(!app.shoot().unwrap().photos[0].mark_dirty);
-    assert!(!app.shoot().unwrap().manifest_dirty);
-    assert_eq!(app.session.execute_last_error(), Some("ENOSPC: disk full"));
-    assert!(app.session.execute_last_finished_at().is_none());
-    app.flush_if_dirty();
-    let disk_manifest = crate::shoot::manifest::load_manifest(&shoot_dir)
-        .unwrap()
-        .unwrap();
-    let rec = disk_manifest.photos.values().next().unwrap();
-    assert!(!rec.mark_dirty);
-    assert_eq!(
-        rec.last_executed_folder,
-        Some(crate::model::FolderSlot::Selected)
-    );
-
-    // Case 3: unmounted/inaccessible root (`!root.is_dir()`) is NOT adopted.
-    let mut detached = progressed.clone();
-    detached.photos[0].mark = Mark::Reject;
-    std::fs::remove_dir_all(&shoot_dir).unwrap();
-    let (tx3, rx3) = crossbeam_channel::bounded(1);
-    tx3.send((detached, Err("ENODEV".to_string()))).unwrap();
-    app.session.set_execute_in_flight(true);
-    app.execute.done_rx = Some(rx3);
-    assert!(app.poll_background());
-    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Keep);
-    assert_eq!(app.session.execute_last_error(), Some("ENODEV"));
-}
-
-#[test]
-fn crop_aspect_cycles_from_active_photo_and_command_escape_preserves_sidebar_focus() {
-    let dir = TempDir::new().unwrap();
-    let shoot_dir = dir.path().join("shoot");
-    write_solid_jpeg(&shoot_dir.join("A.JPG"), 30, 20, [120, 120, 120]);
-    write_solid_jpeg(&shoot_dir.join("B.JPG"), 30, 20, [120, 120, 120]);
-
-    let mut app = IvApp::new_headless(
-        Some(shoot_dir),
+    // EDGE-17: reload with no shoot open does not desync DecodeCache current_generation.
+    let mut empty_app = IvApp::new_headless(
+        None,
         Config::default(),
         None,
-        dir.path().join("cache.json"),
+        dir.path().join("cache_empty.json"),
     );
-
-    let press = |app: &mut IvApp, key: &str| {
-        app.handle_key_event(KeyEvent {
-            key: key.to_string(),
-            ctrl: false,
-            shift: false,
-            alt: false,
-        });
-    };
-
-    // Enter Crop Mode and cycle through all aspect presets starting from Free.
-    press(&mut app, "c");
-    assert_eq!(app.mode(), Mode::Crop);
-    for expected in [
-        AspectPreset::Original,
-        AspectPreset::Ratio4x5,
-        AspectPreset::Ratio1x1,
-        AspectPreset::Ratio4x3,
-        AspectPreset::Ratio3x2,
-        AspectPreset::Ratio16x9,
-        AspectPreset::Free,
-    ] {
-        press(&mut app, "c");
-        assert_eq!(app.active_photo().unwrap().edit.aspect, expected);
-    }
-
-    // Set photo A to 16:9, switch to photo B (still Free), and verify cycling starts from B's Free.
-    app.apply_action(Action::SetAspect(AspectPreset::Ratio16x9));
-    assert_eq!(
-        app.active_photo().unwrap().edit.aspect,
-        AspectPreset::Ratio16x9
-    );
-    app.apply_action(Action::MoveNext(1));
-    assert_eq!(app.active_photo().unwrap().stem, "B");
-    assert_eq!(app.active_photo().unwrap().edit.aspect, AspectPreset::Free);
-    press(&mut app, "c");
-    assert_eq!(
-        app.active_photo().unwrap().edit.aspect,
-        AspectPreset::Original
-    );
-
-    // After :crop reset, cycling again starts from Free -> Original.
-    app.apply_action(Action::ResetCrop);
-    assert_eq!(app.active_photo().unwrap().edit.aspect, AspectPreset::Free);
-    press(&mut app, "c");
-    assert_eq!(
-        app.active_photo().unwrap().edit.aspect,
-        AspectPreset::Original
-    );
-
-    // Escape in Command Mode exits Command Mode to Normal without dropping sidebar focus.
-    press(&mut app, "Escape");
-    assert_eq!(app.mode(), Mode::Normal);
-    app.session.set_sidebar_open(true);
-    app.session.set_sidebar_focused(true);
-    press(&mut app, ":");
-    assert_eq!(app.mode(), Mode::Command);
-    assert!(app.sidebar_focused());
-    press(&mut app, "Escape");
-    assert_eq!(app.mode(), Mode::Normal);
-    assert!(app.sidebar_focused());
+    let gen_before = empty_app.decode_generation;
+    empty_app.apply_action(Action::Reload);
+    empty_app.apply_action(Action::Reload);
+    assert_eq!(empty_app.decode_generation, gen_before);
 }
