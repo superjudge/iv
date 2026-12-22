@@ -1,13 +1,20 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
 
 use crate::config::LibraryRoot;
 use crate::fs_atomic::{TargetLeafKind, ensure_no_symlink_components, sha256_file};
-use crate::model::FolderSlot;
+use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
 
 use super::{IngestDateSource, IngestFileRef, IngestItem, IngestScan};
+
+/// In-memory pre-ingest mark and preview edit staged for a scanned [`IngestItem`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IngestItemDraft {
+    pub mark: Mark,
+    pub edit: EditParams,
+}
 
 /// Online **Library Root** eligible to receive ingested **Shoots**.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,19 +90,24 @@ pub struct PlannedIngestFile {
 }
 
 /// Planned placement for a single [`IngestItem`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlannedIngestItem {
     pub item_id: String,
     pub original_stem: String,
     pub resolved_stem: String,
     pub slot: FolderSlot,
+    pub mark: Mark,
+    pub edit: EditParams,
+    pub capture_time: Option<NaiveDateTime>,
+    pub exif: ExifSummary,
     pub date_source: IngestDateSource,
     pub files_to_copy: Vec<PlannedIngestFile>,
     pub already_present: bool,
+    pub skipped_trash: bool,
 }
 
 /// All items grouped into one target **Shoot** (`<YYYY>/<YYYY-MM-DD>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlannedIngestShoot {
     pub shoot_rel_path: String,
     pub shoot_abs_path: PathBuf,
@@ -103,7 +115,9 @@ pub struct PlannedIngestShoot {
     pub root_slot_count: usize,
     pub selected_slot_count: usize,
     pub rejected_slot_count: usize,
+    pub trash_skipped_count: usize,
     pub already_present_count: usize,
+    pub will_write_manifest: bool,
 }
 
 /// Record of an automatic filename collision disambiguation (`_2`, `_3`, ...).
@@ -127,7 +141,7 @@ pub enum IngestRefusal {
 }
 
 /// Safety-validated dry-run plan derived from an [`IngestScan`] and a target **Library Root**.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IngestPlan {
     pub target_root_name: String,
     pub target_root_path: PathBuf,
@@ -137,6 +151,7 @@ pub struct IngestPlan {
     pub total_bytes_to_copy: u64,
     pub available_bytes: Option<u64>,
     pub already_present_count: usize,
+    pub trash_skipped_count: usize,
     pub mtime_fallback_count: usize,
     pub renames: Vec<IngestRename>,
     pub video_count: usize,
@@ -145,9 +160,9 @@ pub struct IngestPlan {
 }
 
 impl IngestPlan {
-    /// Returns `true` when there are no refusals and at least one file to copy.
+    /// Returns `true` when there are no refusals and at least one file to copy or `Trash`-skip.
     pub fn is_executable(&self) -> bool {
-        self.refusals.is_empty() && self.total_files_to_copy > 0
+        self.refusals.is_empty() && (self.total_files_to_copy > 0 || self.trash_skipped_count > 0)
     }
 }
 
@@ -157,12 +172,24 @@ pub fn plan_ingest(
     target_root_name: &str,
     target_root_path: &Path,
 ) -> IngestPlan {
+    let empty = BTreeMap::new();
+    plan_ingest_with_drafts(scan, target_root_name, target_root_path, &empty)
+}
+
+/// Builds a dry-run [`IngestPlan`] incorporating staged pre-ingest marks and JPEG preview edits.
+pub fn plan_ingest_with_drafts(
+    scan: &IngestScan,
+    target_root_name: &str,
+    target_root_path: &Path,
+    drafts: &BTreeMap<String, IngestItemDraft>,
+) -> IngestPlan {
     let fallback_today = Local::now().date_naive();
     let avail = available_disk_bytes(target_root_path);
-    plan_ingest_with_options(
+    plan_ingest_with_drafts_and_options(
         scan,
         target_root_name,
         target_root_path,
+        drafts,
         fallback_today,
         avail,
     )
@@ -176,6 +203,26 @@ pub fn plan_ingest_with_options(
     fallback_today: NaiveDate,
     available_bytes: Option<u64>,
 ) -> IngestPlan {
+    let empty = BTreeMap::new();
+    plan_ingest_with_drafts_and_options(
+        scan,
+        target_root_name,
+        target_root_path,
+        &empty,
+        fallback_today,
+        available_bytes,
+    )
+}
+
+/// Builds a dry-run [`IngestPlan`] with staged drafts, explicit fallback date, and free-space budget.
+pub fn plan_ingest_with_drafts_and_options(
+    scan: &IngestScan,
+    target_root_name: &str,
+    target_root_path: &Path,
+    drafts: &BTreeMap<String, IngestItemDraft>,
+    fallback_today: NaiveDate,
+    available_bytes: Option<u64>,
+) -> IngestPlan {
     let mut plan = IngestPlan {
         target_root_name: target_root_name.to_string(),
         target_root_path: target_root_path.to_path_buf(),
@@ -185,6 +232,7 @@ pub fn plan_ingest_with_options(
         total_bytes_to_copy: 0,
         available_bytes,
         already_present_count: 0,
+        trash_skipped_count: 0,
         mtime_fallback_count: 0,
         renames: Vec::new(),
         video_count: scan.video_count,
@@ -232,17 +280,52 @@ pub fn plan_ingest_with_options(
             root_slot_count: 0,
             selected_slot_count: 0,
             rejected_slot_count: 0,
+            trash_skipped_count: 0,
             already_present_count: 0,
+            will_write_manifest: false,
         };
 
         for item in items {
-            let slot = FolderSlot::Root;
+            let draft = drafts.get(&item.id).cloned().unwrap_or_default();
+            if draft.mark == Mark::Trash {
+                planned_shoot.trash_skipped_count += 1;
+                plan.trash_skipped_count += 1;
+                planned_shoot.items.push(PlannedIngestItem {
+                    item_id: item.id.clone(),
+                    original_stem: item.stem.clone(),
+                    resolved_stem: item.stem.clone(),
+                    slot: FolderSlot::Trash,
+                    mark: Mark::Trash,
+                    edit: EditParams::default(),
+                    capture_time: item.capture_time,
+                    exif: item.exif.clone(),
+                    date_source: item.date_source,
+                    files_to_copy: Vec::new(),
+                    already_present: false,
+                    skipped_trash: true,
+                });
+                continue;
+            }
+
+            let slot = match draft.mark {
+                Mark::Keep => FolderSlot::Selected,
+                Mark::Reject => FolderSlot::Rejected,
+                Mark::Unmarked => FolderSlot::Root,
+                Mark::Trash => unreachable!(),
+            };
+            let effective_edit = if item.jpeg.is_some() {
+                draft.edit
+            } else {
+                EditParams::default()
+            };
             let dest_dir = slot_dir(&shoot_abs_path, slot);
             let planned_item = plan_item_in_shoot(
                 &shoot_rel_path,
                 &dest_dir,
                 item,
                 slot,
+                draft.mark,
+                effective_edit,
                 &existing_files,
                 &mut reserved_names,
                 &mut plan.renames,
@@ -262,6 +345,9 @@ pub fn plan_ingest_with_options(
                     .iter()
                     .map(|f| f.source.size_bytes)
                     .sum::<u64>();
+                if !planned_item.edit.is_identity() {
+                    planned_shoot.will_write_manifest = true;
+                }
                 match slot {
                     FolderSlot::Root => planned_shoot.root_slot_count += 1,
                     FolderSlot::Selected => planned_shoot.selected_slot_count += 1,
@@ -349,11 +435,14 @@ fn files_have_identical_content(src: &IngestFileRef, dst_path: &Path) -> bool {
     src_len == dst_len && src_hash == dst_hash
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_item_in_shoot(
     shoot_rel_path: &str,
     dest_dir: &Path,
     item: &IngestItem,
     slot: FolderSlot,
+    mark: Mark,
+    edit: EditParams,
     existing_files: &BTreeMap<String, PathBuf>,
     reserved_names: &mut HashSet<String>,
     renames: &mut Vec<IngestRename>,
@@ -408,9 +497,14 @@ fn plan_item_in_shoot(
             original_stem: item.stem.clone(),
             resolved_stem: item.stem.clone(),
             slot,
+            mark,
+            edit,
+            capture_time: item.capture_time,
+            exif: item.exif.clone(),
             date_source: item.date_source,
             files_to_copy: Vec::new(),
             already_present: true,
+            skipped_trash: false,
         };
     }
 
@@ -460,9 +554,14 @@ fn plan_item_in_shoot(
         original_stem: item.stem.clone(),
         resolved_stem,
         slot,
+        mark,
+        edit,
+        capture_time: item.capture_time,
+        exif: item.exif.clone(),
         date_source: item.date_source,
         files_to_copy,
         already_present: false,
+        skipped_trash: false,
     }
 }
 
@@ -609,5 +708,158 @@ mod tests {
         assert_eq!(plan.total_items_to_copy, 2);
         assert_eq!(plan.renames.len(), 1);
         assert_eq!(plan.renames[0].resolved_stem, "DSCF0001_2");
+    }
+
+    #[test]
+    fn plan_routes_marks_to_slots_skips_trash_and_tracks_lazy_manifest_flag() {
+        let dir = TempDir::new().unwrap();
+        let card = dir.path().join("CARD");
+        let lib = dir.path().join("LIB");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let jpg_keep = make_exif_jpeg(16, 16, "2026:12:22 08:00:00");
+        let jpg_reject = make_exif_jpeg(16, 16, "2026:12:22 08:01:00");
+        let jpg_trash = make_exif_jpeg(16, 16, "2026:12:22 08:02:00");
+        let jpg_unmarked = make_exif_jpeg(16, 16, "2026:12:22 08:03:00");
+        let raf_only = make_minimal_fuji_raf(&make_exif_jpeg(16, 16, "2026:12:22 08:04:00"));
+        let jpg_edited = make_exif_jpeg(16, 16, "2026:12:23 09:00:00");
+
+        write_file(&card.join("DCIM/100_FUJI/A_KEEP.JPG"), &jpg_keep);
+        write_file(&card.join("DCIM/100_FUJI/B_REJ.JPG"), &jpg_reject);
+        write_file(&card.join("DCIM/100_FUJI/C_TRASH.JPG"), &jpg_trash);
+        write_file(&card.join("DCIM/100_FUJI/D_ROOT.JPG"), &jpg_unmarked);
+        write_file(&card.join("DCIM/100_FUJI/E_RAW.RAF"), &raf_only);
+        write_file(&card.join("DCIM/100_FUJI/F_EDIT.JPG"), &jpg_edited);
+
+        let scan = MountedIngestSource::new(card).scan().unwrap();
+        let mut drafts = BTreeMap::new();
+        drafts.insert(
+            "dcim/100_fuji/a_keep".to_string(),
+            IngestItemDraft {
+                mark: Mark::Keep,
+                edit: EditParams::default(),
+            },
+        );
+        drafts.insert(
+            "dcim/100_fuji/b_rej".to_string(),
+            IngestItemDraft {
+                mark: Mark::Reject,
+                edit: EditParams::default(),
+            },
+        );
+        drafts.insert(
+            "dcim/100_fuji/c_trash".to_string(),
+            IngestItemDraft {
+                mark: Mark::Trash,
+                edit: EditParams {
+                    exposure_ev: 1.5,
+                    ..Default::default()
+                },
+            },
+        );
+        drafts.insert(
+            "dcim/100_fuji/e_raw".to_string(),
+            IngestItemDraft {
+                mark: Mark::Keep,
+                edit: EditParams {
+                    exposure_ev: 1.0,
+                    ..Default::default()
+                },
+            },
+        );
+        drafts.insert(
+            "dcim/100_fuji/f_edit".to_string(),
+            IngestItemDraft {
+                mark: Mark::Keep,
+                edit: EditParams {
+                    exposure_ev: 0.5,
+                    rotate_90: 1,
+                    ..Default::default()
+                },
+            },
+        );
+
+        let fallback = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let plan = plan_ingest_with_drafts_and_options(
+            &scan,
+            "Main",
+            &lib,
+            &drafts,
+            fallback,
+            Some(100_000_000),
+        );
+
+        assert!(plan.is_executable());
+        assert_eq!(plan.trash_skipped_count, 1);
+        assert_eq!(plan.total_items_to_copy, 5);
+        assert_eq!(plan.total_files_to_copy, 5);
+
+        // Day 1: culling marks only (+ ignored edit on Trash & RAW-only) -> no manifest write!
+        let day1 = &plan.shoots[0];
+        assert_eq!(day1.shoot_rel_path, "2026/2026-12-22");
+        assert_eq!(day1.selected_slot_count, 2);
+        assert_eq!(day1.rejected_slot_count, 1);
+        assert_eq!(day1.root_slot_count, 1);
+        assert_eq!(day1.trash_skipped_count, 1);
+        assert!(!day1.will_write_manifest);
+
+        let trashed = day1
+            .items
+            .iter()
+            .find(|i| i.original_stem == "C_TRASH")
+            .unwrap();
+        assert!(trashed.skipped_trash);
+        assert!(trashed.files_to_copy.is_empty());
+        assert!(trashed.edit.is_identity());
+
+        let raw_item = day1
+            .items
+            .iter()
+            .find(|i| i.original_stem == "E_RAW")
+            .unwrap();
+        assert!(raw_item.edit.is_identity());
+
+        // Day 2: edited JPEG -> manifest will be written lazily.
+        let day2 = &plan.shoots[1];
+        assert_eq!(day2.shoot_rel_path, "2026/2026-12-23");
+        assert_eq!(day2.selected_slot_count, 1);
+        assert!(day2.will_write_manifest);
+    }
+
+    #[test]
+    fn trash_only_batch_is_executable_and_does_not_reserve_filename() {
+        let dir = TempDir::new().unwrap();
+        let card = dir.path().join("CARD");
+        let lib = dir.path().join("LIB");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let jpg_1 = make_exif_jpeg(16, 16, "2026:12:22 08:00:00");
+        let jpg_2 = make_exif_jpeg(24, 16, "2026:12:22 09:00:00");
+        write_file(&card.join("DCIM/100_FUJI/DUP.JPG"), &jpg_1);
+        write_file(&card.join("DCIM/101_FUJI/DUP.JPG"), &jpg_2);
+
+        let scan = MountedIngestSource::new(card).scan().unwrap();
+        let mut drafts = BTreeMap::new();
+        drafts.insert(
+            "dcim/100_fuji/dup".to_string(),
+            IngestItemDraft {
+                mark: Mark::Trash,
+                edit: Default::default(),
+            },
+        );
+        let fallback = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let plan = plan_ingest_with_drafts_and_options(
+            &scan,
+            "Main",
+            &lib,
+            &drafts,
+            fallback,
+            Some(100_000_000),
+        );
+        assert!(plan.is_executable());
+        assert_eq!(plan.trash_skipped_count, 1);
+        // Because the first DUP was Trash-skipped, the second DUP keeps its original name!
+        assert!(plan.renames.is_empty());
+        assert_eq!(plan.total_files_to_copy, 1);
     }
 }

@@ -1,11 +1,13 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::fs_atomic::{
     LockError, PathLock, TargetLeafKind, acquire_path_lock_with_fallback,
     ensure_no_symlink_components, is_fatal_storage_error,
 };
+use crate::shoot::manifest::{MANIFEST_FILENAME, PhotoRecord, load_manifest, save_manifest_atomic};
 
-use super::plan::IngestPlan;
+use super::plan::{IngestPlan, PlannedIngestItem};
 use super::{IngestCopyOutcome, IngestError, IngestSource};
 
 /// Progress event emitted while executing an [`IngestPlan`].
@@ -24,7 +26,9 @@ pub struct IngestSummary {
     pub files_copied: usize,
     pub bytes_copied: u64,
     pub skipped_existing: usize,
+    pub trash_skipped: usize,
     pub renamed: usize,
+    pub manifests_written: usize,
     pub errors: Vec<String>,
 }
 
@@ -89,6 +93,7 @@ pub fn execute_ingest(
 
     let mut summary = IngestSummary {
         skipped_existing: plan.already_present_count,
+        trash_skipped: plan.trash_skipped_count,
         renamed: plan.renames.len(),
         ..Default::default()
     };
@@ -114,6 +119,7 @@ pub fn execute_ingest(
         let _lock = acquire_shoot_lock(&shoot.shoot_abs_path)?;
 
         let mut shoot_copied_any = false;
+        let mut copied_items: Vec<&PlannedIngestItem> = Vec::new();
         for item in &shoot.items {
             if item.files_to_copy.is_empty() {
                 continue;
@@ -173,11 +179,67 @@ pub fn execute_ingest(
             }
             if item_copied_any {
                 summary.items_copied += 1;
+                copied_items.push(item);
             }
         }
 
         if shoot_copied_any {
             summary.shoots_touched.push(shoot.shoot_abs_path.clone());
+            // Write or merge destination `.iv.json` lazily only when at least one copied photo
+            // has non-default preview edits; otherwise filesystem Slots alone carry the cull.
+            let edited_items: Vec<&PlannedIngestItem> = copied_items
+                .into_iter()
+                .filter(|item| !item.edit.is_identity())
+                .collect();
+            if !edited_items.is_empty() {
+                if let Err(err) = ensure_no_symlink_components(
+                    &shoot.shoot_abs_path,
+                    &[MANIFEST_FILENAME],
+                    TargetLeafKind::RegularFile,
+                ) {
+                    summary.errors.push(format!(
+                        "unsafe manifest path in {}: {err}",
+                        shoot.shoot_rel_path
+                    ));
+                } else {
+                    match load_manifest(&shoot.shoot_abs_path) {
+                        Ok(existing) => {
+                            let mut manifest = existing.unwrap_or_default();
+                            for item in edited_items {
+                                let key = item.resolved_stem.to_ascii_lowercase();
+                                manifest.photos.insert(
+                                    key,
+                                    PhotoRecord {
+                                        stem: item.resolved_stem.clone(),
+                                        mark: item.mark,
+                                        last_executed_folder: Some(item.slot),
+                                        mark_dirty: false,
+                                        capture_time: item.capture_time,
+                                        exif: item.exif.clone(),
+                                        edit: item.edit,
+                                        exports: BTreeMap::new(),
+                                    },
+                                );
+                            }
+                            if let Err(err) = save_manifest_atomic(&shoot.shoot_abs_path, &manifest)
+                            {
+                                summary.errors.push(format!(
+                                    "failed to save manifest in {}: {err}",
+                                    shoot.shoot_rel_path
+                                ));
+                            } else {
+                                summary.manifests_written += 1;
+                            }
+                        }
+                        Err(err) => {
+                            summary.errors.push(format!(
+                                "skipped manifest merge in {} (unreadable existing .iv.json): {err}",
+                                shoot.shoot_rel_path
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -280,5 +342,160 @@ mod tests {
         assert_eq!(plan2.total_files_to_copy, 0);
         assert_eq!(plan2.already_present_count, 1);
         assert!(!plan2.is_executable());
+    }
+
+    #[test]
+    fn executes_mark_routing_skips_trash_and_writes_manifest_lazily_with_merge() {
+        use crate::ingest::plan::{IngestItemDraft, plan_ingest_with_drafts_and_options};
+        use crate::model::{EditParams, FolderSlot, Mark};
+        use crate::shoot::manifest::Manifest;
+        use crate::shoot::open_shoot;
+
+        let dir = TempDir::new().unwrap();
+        let card = dir.path().join("CARD");
+        let lib = dir.path().join("LIB");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        // Day 1: culling only (+ edit on Trash photo which must be discarded) -> NO .iv.json
+        let d1_keep = make_exif_jpeg(16, 16, "2026:12:20 08:00:00");
+        let d1_rej = make_exif_jpeg(16, 16, "2026:12:20 08:01:00");
+        let d1_root = make_exif_jpeg(16, 16, "2026:12:20 08:02:00");
+        let d1_trash = make_exif_jpeg(16, 16, "2026:12:20 08:03:00");
+        write_file(&card.join("DCIM/100_FUJI/D1_KEEP.JPG"), &d1_keep);
+        write_file(&card.join("DCIM/100_FUJI/D1_REJ.JPG"), &d1_rej);
+        write_file(&card.join("DCIM/100_FUJI/D1_ROOT.JPG"), &d1_root);
+        write_file(&card.join("DCIM/100_FUJI/D1_TRASH.JPG"), &d1_trash);
+
+        // Day 2: edited JPEG + pre-existing edited shoot manifest to test merge
+        let day2_dir = lib.join("2026/2026-12-21");
+        std::fs::create_dir_all(day2_dir.join("selected")).unwrap();
+        let existing_jpg = make_exif_jpeg(16, 16, "2026:12:21 07:00:00");
+        write_file(&day2_dir.join("selected/OLD.JPG"), &existing_jpg);
+        let mut existing_manifest = Manifest::default();
+        existing_manifest.photos.insert(
+            "old".to_string(),
+            PhotoRecord {
+                stem: "OLD".to_string(),
+                mark: Mark::Keep,
+                last_executed_folder: Some(FolderSlot::Selected),
+                mark_dirty: false,
+                edit: EditParams {
+                    exposure_ev: -0.25,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        save_manifest_atomic(&day2_dir, &existing_manifest).unwrap();
+
+        let d2_new = make_exif_jpeg(24, 16, "2026:12:21 09:00:00");
+        write_file(&card.join("DCIM/100_FUJI/OLD.JPG"), &d2_new); // collides -> OLD_2!
+
+        let source = MountedIngestSource::new(card);
+        let scan = source.scan().unwrap();
+        let mut drafts = BTreeMap::new();
+        drafts.insert(
+            "dcim/100_fuji/d1_keep".into(),
+            IngestItemDraft {
+                mark: Mark::Keep,
+                edit: EditParams::default(),
+            },
+        );
+        drafts.insert(
+            "dcim/100_fuji/d1_rej".into(),
+            IngestItemDraft {
+                mark: Mark::Reject,
+                edit: EditParams::default(),
+            },
+        );
+        drafts.insert(
+            "dcim/100_fuji/d1_trash".into(),
+            IngestItemDraft {
+                mark: Mark::Trash,
+                edit: EditParams {
+                    exposure_ev: 2.0,
+                    ..Default::default()
+                },
+            },
+        );
+        drafts.insert(
+            "dcim/100_fuji/old".into(),
+            IngestItemDraft {
+                mark: Mark::Keep,
+                edit: EditParams {
+                    exposure_ev: 0.75,
+                    rotate_90: 1,
+                    ..Default::default()
+                },
+            },
+        );
+
+        let fallback = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let plan = plan_ingest_with_drafts_and_options(
+            &scan,
+            "Main",
+            &lib,
+            &drafts,
+            fallback,
+            Some(100_000_000),
+        );
+        let summary = execute_ingest(&source, &plan, None).unwrap();
+
+        assert!(summary.errors.is_empty());
+        assert_eq!(summary.items_copied, 4);
+        assert_eq!(summary.trash_skipped, 1);
+        assert_eq!(summary.manifests_written, 1);
+
+        // Day 1: slots carry marks, no .iv.json created, trashed file absent.
+        let day1_dir = lib.join("2026/2026-12-20");
+        assert!(day1_dir.join("selected/D1_KEEP.JPG").exists());
+        assert!(day1_dir.join("rejected/D1_REJ.JPG").exists());
+        assert!(day1_dir.join("D1_ROOT.JPG").exists());
+        assert!(!day1_dir.join("D1_TRASH.JPG").exists());
+        assert!(!day1_dir.join("trash/D1_TRASH.JPG").exists());
+        assert!(!day1_dir.join(MANIFEST_FILENAME).exists());
+
+        let day1_shoot = open_shoot(&day1_dir).unwrap();
+        assert_eq!(
+            day1_shoot
+                .photos
+                .iter()
+                .find(|p| p.stem == "D1_KEEP")
+                .unwrap()
+                .mark,
+            Mark::Keep
+        );
+        assert_eq!(
+            day1_shoot
+                .photos
+                .iter()
+                .find(|p| p.stem == "D1_REJ")
+                .unwrap()
+                .mark,
+            Mark::Reject
+        );
+        assert_eq!(
+            day1_shoot
+                .photos
+                .iter()
+                .find(|p| p.stem == "D1_ROOT")
+                .unwrap()
+                .mark,
+            Mark::Unmarked
+        );
+
+        // Day 2: manifest merged cleanly preserving OLD and adding OLD_2 with its edits.
+        assert!(day2_dir.join("selected/OLD_2.JPG").exists());
+        let merged = load_manifest(&day2_dir).unwrap().unwrap();
+        assert_eq!(merged.photos.len(), 2);
+        assert_eq!(merged.photos["old"].edit.exposure_ev, -0.25);
+        assert_eq!(merged.photos["old_2"].stem, "OLD_2");
+        assert_eq!(merged.photos["old_2"].edit.exposure_ev, 0.75);
+        assert_eq!(merged.photos["old_2"].edit.rotate_90, 1);
+        assert_eq!(
+            merged.photos["old_2"].last_executed_folder,
+            Some(FolderSlot::Selected)
+        );
+        assert!(!merged.photos["old_2"].mark_dirty);
     }
 }

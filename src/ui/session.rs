@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -7,15 +7,17 @@ use crate::decode::ExifHeader;
 use crate::histogram::HistogramMode;
 use crate::ingest::IngestScan;
 use crate::ingest::execute::{IngestProgress, IngestSummary};
-use crate::ingest::plan::{IngestPlan, IngestTargetRoot, default_ingest_root_index};
+use crate::ingest::plan::{
+    IngestItemDraft, IngestPlan, IngestTargetRoot, default_ingest_root_index,
+};
 use crate::model::{
-    EditParams, Mark, apply_aspect_preset, apply_rotate_90_step, clamp_crop_to_rotated_bounds,
-    rotated_aspect,
+    EditParams, FolderSlot, Mark, apply_aspect_preset, apply_rotate_90_step,
+    clamp_crop_to_rotated_bounds, rotated_aspect,
 };
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
 use crate::shoot::library::{DriveStatus, LibraryDriveState};
 use crate::shoot::manifest::Manifest;
-use crate::shoot::{PhotoItem, Shoot, apply_hydrated_exif};
+use crate::shoot::{PhotoItem, Shoot, ShootCounts, apply_hydrated_exif};
 
 use super::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
 
@@ -160,6 +162,9 @@ pub enum WidgetEvent {
     IngestCancelPlanModal,
     IngestClose,
     IngestOpenResultShoot(PathBuf),
+    IngestConfirmDiscard,
+    IngestCancelDiscard,
+    IngestRequestQuit,
 }
 
 /// Coalesced side-effect bundle returned by every [`UiSession`] transition.
@@ -278,6 +283,7 @@ impl<'a> InputConsumption<'a> {
 enum FocusOwner {
     Help,
     CommandLine,
+    IngestModal,
     Crop,
     Sidebar,
     ZoomedViewport,
@@ -313,6 +319,15 @@ struct ExecuteUiState {
     pending_count: usize,
 }
 
+/// Action paused pending user confirmation to discard un-executed pre-ingest marks or edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingIngestDiscard {
+    CloseIngest,
+    QuitApp,
+    OpenShoot { path: PathBuf, hide_sidebar: bool },
+    OpenNewIngest { path: Option<PathBuf> },
+}
+
 /// Pure session state for the active **Ingest** view.
 #[derive(Debug, Clone)]
 pub struct IngestSessionState {
@@ -321,6 +336,12 @@ pub struct IngestSessionState {
     pub scanning: bool,
     pub scan: Option<IngestScan>,
     pub scan_error: Option<String>,
+    pub photos: Vec<PhotoItem>,
+    pub active_idx: Option<usize>,
+    pub filter: Filter,
+    pub unexecuted_dirty: bool,
+    pub plan_stale: bool,
+    pub pending_discard: Option<PendingIngestDiscard>,
     pub online_roots: Vec<IngestTargetRoot>,
     pub selected_root_idx: Option<usize>,
     pub plan: Option<IngestPlan>,
@@ -347,6 +368,12 @@ impl IngestSessionState {
             scanning,
             scan: None,
             scan_error: None,
+            photos: Vec::new(),
+            active_idx: None,
+            filter: Filter::All,
+            unexecuted_dirty: false,
+            plan_stale: false,
+            pending_discard: None,
             online_roots: Vec::new(),
             selected_root_idx: None,
             plan: None,
@@ -361,6 +388,62 @@ impl IngestSessionState {
     pub fn selected_root(&self) -> Option<&IngestTargetRoot> {
         self.selected_root_idx
             .and_then(|idx| self.online_roots.get(idx))
+    }
+
+    /// Collects non-default pre-ingest marks and edits keyed by item ID (`photo.key`).
+    pub fn drafts(&self) -> BTreeMap<String, IngestItemDraft> {
+        let mut out = BTreeMap::new();
+        for photo in &self.photos {
+            if photo.mark != Mark::Unmarked || !photo.edit.is_identity() {
+                out.insert(
+                    photo.key.clone(),
+                    IngestItemDraft {
+                        mark: photo.mark,
+                        edit: photo.edit,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Computes live culling mark counts over the scanned **Ingest Source** items.
+    pub fn counts(&self) -> ShootCounts {
+        let mut counts = ShootCounts {
+            total: self.photos.len(),
+            ..Default::default()
+        };
+        for photo in &self.photos {
+            match photo.mark {
+                Mark::Unmarked => counts.unhandled += 1,
+                Mark::Keep => counts.kept += 1,
+                Mark::Reject => counts.rejected += 1,
+                Mark::Trash => counts.trashed += 1,
+            }
+        }
+        counts
+    }
+
+    /// Returns the number of scanned items carrying non-default preview edits.
+    pub fn edited_count(&self) -> usize {
+        self.photos.iter().filter(|p| !p.edit.is_identity()).count()
+    }
+
+    /// Returns `true` when un-executed pre-ingest marks or edits would be lost on discard.
+    pub fn has_unexecuted_changes(&self) -> bool {
+        self.unexecuted_dirty
+            && self
+                .photos
+                .iter()
+                .any(|p| p.mark != Mark::Unmarked || !p.edit.is_identity())
+    }
+
+    fn refresh_dirty_flag(&mut self) {
+        self.unexecuted_dirty = self
+            .photos
+            .iter()
+            .any(|p| p.mark != Mark::Unmarked || !p.edit.is_identity());
+        self.plan_stale = true;
     }
 }
 
@@ -503,6 +586,20 @@ impl UiSession {
         self.ingest.as_ref().is_some_and(|s| s.executing)
     }
 
+    pub fn ingest_has_unexecuted_changes(&self) -> bool {
+        self.ingest
+            .as_ref()
+            .is_some_and(IngestSessionState::has_unexecuted_changes)
+    }
+
+    pub fn active_photos(&self) -> Option<&[PhotoItem]> {
+        if let Some(ing) = &self.ingest {
+            Some(ing.photos.as_slice())
+        } else {
+            self.shoot.as_ref().map(|s| s.photos.as_slice())
+        }
+    }
+
     pub fn is_exif_checked(&self, key: &str) -> bool {
         self.lazy_exif_checked.contains(key)
     }
@@ -516,17 +613,25 @@ impl UiSession {
     }
 
     pub fn active_idx(&self) -> Option<usize> {
-        self.active_idx
+        if let Some(ing) = &self.ingest {
+            ing.active_idx
+        } else {
+            self.active_idx
+        }
     }
 
     pub fn active_photo(&self) -> Option<&PhotoItem> {
-        let shoot = self.shoot.as_ref()?;
-        let idx = self.active_idx?;
-        shoot.photos.get(idx)
+        let photos = self.active_photos()?;
+        let idx = self.active_idx()?;
+        photos.get(idx)
     }
 
     pub fn filter(&self) -> Filter {
-        self.filter
+        if let Some(ing) = &self.ingest {
+            ing.filter
+        } else {
+            self.filter
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -581,16 +686,16 @@ impl UiSession {
         self.status_message.as_ref().map(|(m, _)| m.as_str())
     }
 
-    /// Returns indices of photos in the active `Shoot` matching the active `Filter`.
+    /// Returns indices of photos in the active **Shoot** or **Ingest Source** matching the active `Filter`.
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let Some(shoot) = &self.shoot else {
+        let Some(photos) = self.active_photos() else {
             return Vec::new();
         };
-        shoot
-            .photos
+        let filter = self.filter();
+        photos
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| photo_matches_filter(p, self.filter).then_some(i))
+            .filter_map(|(i, p)| photo_matches_filter(p, filter).then_some(i))
             .collect()
     }
 
@@ -612,7 +717,7 @@ impl UiSession {
         !text_edit_focused
             && !matches!(
                 self.focus_owner_modal(),
-                FocusOwner::Help | FocusOwner::CommandLine
+                FocusOwner::Help | FocusOwner::CommandLine | FocusOwner::IngestModal
             )
             && self.config.ux.leader != "\\"
             && self.config.ux.localleader != "\\"
@@ -645,11 +750,19 @@ impl UiSession {
         }
     }
 
+    fn ingest_modal_open(&self) -> bool {
+        self.ingest
+            .as_ref()
+            .is_some_and(|s| s.pending_discard.is_some() || s.plan_modal_open)
+    }
+
     fn focus_owner(&self, ctx: SessionCtx) -> FocusOwner {
         if self.help_open {
             FocusOwner::Help
         } else if self.mode == Mode::Command {
             FocusOwner::CommandLine
+        } else if self.ingest_modal_open() {
+            FocusOwner::IngestModal
         } else if self.mode == Mode::Crop {
             FocusOwner::Crop
         } else if self.sidebar.open && self.sidebar.focused {
@@ -668,6 +781,8 @@ impl UiSession {
             FocusOwner::Help
         } else if self.mode == Mode::Command {
             FocusOwner::CommandLine
+        } else if self.ingest_modal_open() {
+            FocusOwner::IngestModal
         } else if self.mode == Mode::Crop {
             FocusOwner::Crop
         } else if self.sidebar.open && self.sidebar.focused {
@@ -693,6 +808,11 @@ impl UiSession {
         let mut effects = SessionEffects::default();
         for action in actions {
             if prev_focus == FocusOwner::Sidebar && matches!(action, Action::EnterCrop) {
+                continue;
+            }
+            if prev_focus == FocusOwner::IngestModal
+                && !matches!(action, Action::ExitToNormal | Action::ToggleHelp)
+            {
                 continue;
             }
             effects.merge(self.apply_action(action, ctx));
@@ -877,7 +997,7 @@ impl UiSession {
                 }
             }
             Action::ToggleGrid => {
-                if self.shoot.is_some() {
+                if self.active_photos().is_some() {
                     self.sidebar.focused = false;
                     self.grid_view = !self.grid_view;
                     effects.set_viewport(ViewportEffect::Reset);
@@ -945,9 +1065,13 @@ impl UiSession {
                     self.mode = Mode::Normal;
                     self.key_router.clear_pending_input();
                 }
-                _ if self.ingest.as_ref().is_some_and(|s| s.plan_modal_open) => {
+                FocusOwner::IngestModal => {
                     if let Some(ing) = &mut self.ingest {
-                        ing.plan_modal_open = false;
+                        if ing.pending_discard.is_some() {
+                            ing.pending_discard = None;
+                        } else if ing.plan_modal_open {
+                            ing.plan_modal_open = false;
+                        }
                     }
                 }
                 FocusOwner::Crop => {
@@ -1008,14 +1132,7 @@ impl UiSession {
                 self.request_open_ingest(path, ctx.now, &mut effects);
             }
             Action::Quit => {
-                if self.execute.in_flight {
-                    self.set_status("Execute in progress; please wait…", ctx.now);
-                } else if self.ingest_executing() {
-                    self.set_status("Ingest in progress; please wait…", ctx.now);
-                } else {
-                    effects.push_command(SessionCommand::FlushManifest);
-                    effects.push_command(SessionCommand::CloseWindow);
-                }
+                self.request_quit(ctx.now, &mut effects);
             }
             Action::Noop => {}
             Action::StatusMessage(msg) => {
@@ -1222,10 +1339,16 @@ impl UiSession {
             }
             WidgetEvent::GridClickPhoto(idx) => {
                 self.sidebar.focused = false;
-                self.active_idx = Some(idx);
-                self.exit_crop_if_uneditable();
-                effects.cache.active_exif = true;
-                effects.cache.decode_window = true;
+                if let Some(ing) = &mut self.ingest {
+                    ing.active_idx = Some(idx);
+                    self.exit_crop_if_uneditable();
+                    effects.cache.decode_window = true;
+                } else {
+                    self.active_idx = Some(idx);
+                    self.exit_crop_if_uneditable();
+                    effects.cache.active_exif = true;
+                    effects.cache.decode_window = true;
+                }
             }
             WidgetEvent::GridOpenSingle => {
                 self.grid_view = false;
@@ -1265,7 +1388,7 @@ impl UiSession {
                 }
             }
             WidgetEvent::IngestOpenPlanModal => {
-                self.open_ingest_plan_modal(now);
+                self.open_ingest_plan_modal(now, &mut effects);
             }
             WidgetEvent::IngestConfirmExecute => {
                 if let Some(ing) = &mut self.ingest {
@@ -1293,8 +1416,14 @@ impl UiSession {
             WidgetEvent::IngestClose => {
                 if self.ingest_executing() {
                     self.set_status("Ingest in progress; please wait…", now);
+                } else if self.ingest_has_unexecuted_changes() {
+                    self.prompt_ingest_discard(PendingIngestDiscard::CloseIngest);
                 } else {
                     self.ingest = None;
+                    self.exit_crop_mode();
+                    self.grid_view = false;
+                    effects.cache.clear_grid_textures = true;
+                    effects.cache.decode_window = true;
                     effects.repaint = true;
                 }
             }
@@ -1304,6 +1433,42 @@ impl UiSession {
                 } else {
                     self.request_open_target(path, false, now, &mut effects);
                 }
+            }
+            WidgetEvent::IngestConfirmDiscard => {
+                if let Some(pending) = self.ingest.as_mut().and_then(|ing| {
+                    ing.unexecuted_dirty = false;
+                    ing.pending_discard.take()
+                }) {
+                    match pending {
+                        PendingIngestDiscard::CloseIngest => {
+                            self.ingest = None;
+                            self.exit_crop_mode();
+                            self.grid_view = false;
+                            effects.cache.clear_grid_textures = true;
+                            effects.cache.decode_window = true;
+                            effects.repaint = true;
+                        }
+                        PendingIngestDiscard::QuitApp => {
+                            effects.push_command(SessionCommand::FlushManifest);
+                            effects.push_command(SessionCommand::CloseWindow);
+                        }
+                        PendingIngestDiscard::OpenShoot { path, hide_sidebar } => {
+                            effects.push_command(SessionCommand::FlushManifest);
+                            effects.push_command(SessionCommand::OpenTarget { path, hide_sidebar });
+                        }
+                        PendingIngestDiscard::OpenNewIngest { path } => {
+                            self.request_open_ingest(path, now, &mut effects);
+                        }
+                    }
+                }
+            }
+            WidgetEvent::IngestCancelDiscard => {
+                if let Some(ing) = &mut self.ingest {
+                    ing.pending_discard = None;
+                }
+            }
+            WidgetEvent::IngestRequestQuit => {
+                self.request_quit(now, &mut effects);
             }
         }
 
@@ -1367,7 +1532,14 @@ impl UiSession {
             );
             return;
         }
-        let Some(idx) = self.active_idx else {
+        if self.ingest_executing() {
+            self.set_status(
+                "Ingest in progress; wait for completion before marking",
+                now,
+            );
+            return;
+        }
+        let Some(idx) = self.active_idx() else {
             return;
         };
 
@@ -1376,19 +1548,29 @@ impl UiSession {
         let auto_advance = self.config.ux.auto_advance_on_mark;
         let grid_view = self.grid_view;
 
-        let Some(shoot) = &mut self.shoot else {
-            return;
-        };
-        let was_dirty = shoot.manifest_dirty;
-        let prev_mark = shoot.photos.get(idx).map(|p| p.mark);
-        shoot.set_mark(idx, mark);
-        if shoot.manifest_dirty && (!was_dirty || prev_mark != Some(mark)) {
-            self.last_edit_at = Some(now);
+        if let Some(ing) = &mut self.ingest {
+            let Some(photo) = ing.photos.get_mut(idx) else {
+                return;
+            };
+            if photo.mark != mark {
+                photo.mark = mark;
+                ing.refresh_dirty_flag();
+            }
+        } else {
+            let Some(shoot) = &mut self.shoot else {
+                return;
+            };
+            let was_dirty = shoot.manifest_dirty;
+            let prev_mark = shoot.photos.get(idx).map(|p| p.mark);
+            shoot.set_mark(idx, mark);
+            if shoot.manifest_dirty && (!was_dirty || prev_mark != Some(mark)) {
+                self.last_edit_at = Some(now);
+            }
         }
 
         let filtered_after = self.filtered_indices();
         if filtered_after.is_empty() {
-            self.active_idx = None;
+            self.set_active_idx_raw(None);
         } else if !filtered_after.contains(&idx) {
             let fallback = pos_before
                 .and_then(|pos| {
@@ -1405,7 +1587,7 @@ impl UiSession {
                         })
                 })
                 .unwrap_or(filtered_after[0]);
-            self.active_idx = Some(fallback);
+            self.set_active_idx_raw(Some(fallback));
             effects.set_viewport(ViewportEffect::Reset);
             self.scroll_grid_to_active = true;
         } else if auto_advance
@@ -1413,16 +1595,18 @@ impl UiSession {
             && let Some(pos) = filtered_after.iter().position(|&p| p == idx)
             && pos + 1 < filtered_after.len()
         {
-            self.active_idx = Some(filtered_after[pos + 1]);
+            self.set_active_idx_raw(Some(filtered_after[pos + 1]));
             effects.set_viewport(ViewportEffect::Reset);
         }
 
-        self.sync_active_shoot_counts_into_drives();
-        self.recompute_pending_count();
-        self.exit_crop_if_uneditable();
-        if self.active_idx.is_some() {
-            effects.cache.active_exif = true;
+        if self.ingest.is_none() {
+            self.sync_active_shoot_counts_into_drives();
+            self.recompute_pending_count();
+            if self.active_idx().is_some() {
+                effects.cache.active_exif = true;
+            }
         }
+        self.exit_crop_if_uneditable();
         effects.cache.decode_window = true;
     }
 
@@ -1438,10 +1622,17 @@ impl UiSession {
             );
             return;
         }
-        let Some(idx) = self.active_idx else {
+        if self.ingest_executing() {
+            self.set_status(
+                "Ingest in progress; wait for completion before editing",
+                ctx.now,
+            );
+            return;
+        }
+        let Some(idx) = self.active_idx() else {
             return;
         };
-        let Some(photo) = self.shoot.as_ref().and_then(|s| s.photos.get(idx)) else {
+        let Some(photo) = self.active_photos().and_then(|p| p.get(idx)) else {
             return;
         };
         if photo.jpeg_path.is_none() {
@@ -1453,11 +1644,18 @@ impl UiSession {
         let mut next = current;
         f(&mut next, ctx.active_dims);
         if next != current {
-            if let Some(shoot) = &mut self.shoot {
-                shoot.set_edit(idx, next);
+            if let Some(ing) = &mut self.ingest {
+                if let Some(item) = ing.photos.get_mut(idx) {
+                    item.edit = next;
+                    ing.refresh_dirty_flag();
+                }
+            } else {
+                if let Some(shoot) = &mut self.shoot {
+                    shoot.set_edit(idx, next);
+                }
+                self.last_edit_at = Some(ctx.now);
+                self.recompute_pending_count();
             }
-            self.last_edit_at = Some(ctx.now);
-            self.recompute_pending_count();
         }
     }
 
@@ -1469,10 +1667,17 @@ impl UiSession {
             );
             return;
         }
-        let Some(idx) = self.active_idx else {
+        if self.ingest_executing() {
+            self.set_status(
+                "Ingest in progress; wait for completion before editing",
+                now,
+            );
+            return;
+        }
+        let Some(idx) = self.active_idx() else {
             return;
         };
-        let Some(photo) = self.shoot.as_ref().and_then(|s| s.photos.get(idx)) else {
+        let Some(photo) = self.active_photos().and_then(|p| p.get(idx)) else {
             return;
         };
         if photo.jpeg_path.is_none() {
@@ -1482,11 +1687,26 @@ impl UiSession {
         }
         let current = photo.edit;
         if next != current {
-            if let Some(shoot) = &mut self.shoot {
-                shoot.set_edit(idx, next);
+            if let Some(ing) = &mut self.ingest {
+                if let Some(item) = ing.photos.get_mut(idx) {
+                    item.edit = next;
+                    ing.refresh_dirty_flag();
+                }
+            } else {
+                if let Some(shoot) = &mut self.shoot {
+                    shoot.set_edit(idx, next);
+                }
+                self.last_edit_at = Some(now);
+                self.recompute_pending_count();
             }
-            self.last_edit_at = Some(now);
-            self.recompute_pending_count();
+        }
+    }
+
+    fn set_active_idx_raw(&mut self, idx: Option<usize>) {
+        if let Some(ing) = &mut self.ingest {
+            ing.active_idx = idx;
+        } else {
+            self.active_idx = idx;
         }
     }
 
@@ -1501,11 +1721,15 @@ impl UiSession {
     }
 
     fn apply_filter(&mut self, filter: Filter, effects: &mut SessionEffects) {
-        self.filter = filter;
+        if let Some(ing) = &mut self.ingest {
+            ing.filter = filter;
+        } else {
+            self.filter = filter;
+        }
         self.ensure_active_in_filter();
         effects.set_viewport(ViewportEffect::Reset);
         self.scroll_grid_to_active = true;
-        if self.active_idx.is_some() {
+        if self.ingest.is_none() && self.active_idx().is_some() {
             effects.cache.active_exif = true;
         }
         effects.cache.decode_window = true;
@@ -1514,11 +1738,11 @@ impl UiSession {
     fn move_in_filtered(&mut self, delta: isize, effects: &mut SessionEffects) {
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
-            self.active_idx = None;
+            self.set_active_idx_raw(None);
             return;
         }
         let current_pos = self
-            .active_idx
+            .active_idx()
             .and_then(|idx| filtered.iter().position(|&p| p == idx))
             .unwrap_or(0);
         let next_pos = if delta >= 0 {
@@ -1528,18 +1752,20 @@ impl UiSession {
         } else {
             current_pos.saturating_sub((-delta) as usize)
         };
-        self.active_idx = Some(filtered[next_pos]);
+        self.set_active_idx_raw(Some(filtered[next_pos]));
         effects.set_viewport(ViewportEffect::Reset);
         self.scroll_grid_to_active = true;
         self.exit_crop_if_uneditable();
-        effects.cache.active_exif = true;
+        if self.ingest.is_none() {
+            effects.cache.active_exif = true;
+        }
         effects.cache.decode_window = true;
     }
 
     fn jump_filtered(&mut self, first: bool, effects: &mut SessionEffects) {
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
-            self.active_idx = None;
+            self.set_active_idx_raw(None);
             self.exit_crop_mode();
             return;
         }
@@ -1548,11 +1774,13 @@ impl UiSession {
         } else {
             *filtered.last().unwrap()
         };
-        self.active_idx = Some(idx);
+        self.set_active_idx_raw(Some(idx));
         effects.set_viewport(ViewportEffect::Reset);
         self.scroll_grid_to_active = true;
         self.exit_crop_if_uneditable();
-        effects.cache.active_exif = true;
+        if self.ingest.is_none() {
+            effects.cache.active_exif = true;
+        }
         effects.cache.decode_window = true;
     }
 
@@ -1964,6 +2192,27 @@ impl UiSession {
         effects
     }
 
+    fn prompt_ingest_discard(&mut self, pending: PendingIngestDiscard) {
+        self.exit_crop_mode();
+        if let Some(ing) = &mut self.ingest {
+            ing.plan_modal_open = false;
+            ing.pending_discard = Some(pending);
+        }
+    }
+
+    fn request_quit(&mut self, now: Instant, effects: &mut SessionEffects) {
+        if self.execute.in_flight {
+            self.set_status("Execute in progress; please wait…", now);
+        } else if self.ingest_executing() {
+            self.set_status("Ingest in progress; please wait…", now);
+        } else if self.ingest_has_unexecuted_changes() {
+            self.prompt_ingest_discard(PendingIngestDiscard::QuitApp);
+        } else {
+            effects.push_command(SessionCommand::FlushManifest);
+            effects.push_command(SessionCommand::CloseWindow);
+        }
+    }
+
     fn request_open_target(
         &mut self,
         path: PathBuf,
@@ -1980,6 +2229,10 @@ impl UiSession {
                 "Ingest in progress; wait for completion before switching shoots",
                 now,
             );
+            return;
+        }
+        if self.ingest_has_unexecuted_changes() {
+            self.prompt_ingest_discard(PendingIngestDiscard::OpenShoot { path, hide_sidebar });
             return;
         }
         effects.push_command(SessionCommand::FlushManifest);
@@ -2003,6 +2256,10 @@ impl UiSession {
             self.set_status("Ingest in progress; please wait…", now);
             return;
         }
+        if self.ingest_has_unexecuted_changes() {
+            self.prompt_ingest_discard(PendingIngestDiscard::OpenNewIngest { path });
+            return;
+        }
         effects.push_command(SessionCommand::FlushManifest);
         self.help_open = false;
         self.exit_crop_mode();
@@ -2010,12 +2267,13 @@ impl UiSession {
         if path.is_some() {
             self.sidebar.open = false;
         }
+        self.grid_view = false;
         self.ingest = Some(IngestSessionState::new(path.clone()));
         effects.push_command(SessionCommand::OpenIngest { path });
         effects.repaint = true;
     }
 
-    fn open_ingest_plan_modal(&mut self, now: Instant) {
+    fn open_ingest_plan_modal(&mut self, now: Instant, effects: &mut SessionEffects) {
         let state = match self.ingest.as_mut() {
             Some(s) => s,
             None => return,
@@ -2032,9 +2290,17 @@ impl UiSession {
             self.set_status("No ingest source scanned yet", now);
             return;
         }
-        if state.plan.is_none() {
+        if state.plan.is_none() && state.selected_root().is_none() {
             self.set_status("Select an online Library Root to build an Ingest Plan", now);
             return;
+        }
+        if state.plan_stale
+            && let Some(root) = state.selected_root()
+        {
+            effects.push_command(SessionCommand::ReplanIngest {
+                target_root_name: root.name.clone(),
+                target_root_path: root.path.clone(),
+            });
         }
         state.plan_modal_open = true;
     }
@@ -2068,6 +2334,10 @@ impl UiSession {
         ing.selected_root_idx = default_ingest_root_index(&ing.online_roots);
         ing.plan = None;
         ing.plan_modal_open = false;
+        ing.pending_discard = None;
+        ing.unexecuted_dirty = false;
+        ing.plan_stale = false;
+        ing.filter = Filter::All;
         ing.last_summary = None;
         ing.last_error = None;
 
@@ -2075,11 +2345,36 @@ impl UiSession {
             Ok(scan) => {
                 ing.source_label = scan.source_label.clone();
                 ing.scan_error = None;
+                ing.photos = scan
+                    .items
+                    .iter()
+                    .map(|item| PhotoItem {
+                        key: item.id.clone(),
+                        stem: item.stem.clone(),
+                        jpeg_path: item.jpeg.as_ref().map(|f| f.path.clone()),
+                        raw_path: item.raw.as_ref().map(|f| f.path.clone()),
+                        physical_folder: FolderSlot::Root,
+                        mark: Mark::Unmarked,
+                        last_executed_folder: None,
+                        mark_dirty: false,
+                        capture_time: item.capture_time,
+                        exif: item.exif.clone(),
+                        edit: EditParams::default(),
+                        exports: BTreeMap::new(),
+                    })
+                    .collect();
+                ing.active_idx = (!ing.photos.is_empty()).then_some(0);
                 let selected_root = ing
                     .selected_root_idx
                     .and_then(|idx| ing.online_roots.get(idx))
                     .map(|r| (r.name.clone(), r.path.clone()));
                 ing.scan = Some(scan);
+                self.grid_view = false;
+                effects.set_viewport(ViewportEffect::Reset);
+                effects.cache.bump_decode_generation = true;
+                effects.cache.clear_full_decode_cache = true;
+                effects.cache.clear_grid_textures = true;
+                effects.cache.decode_window = true;
                 if let Some((target_root_name, target_root_path)) = selected_root {
                     effects.push_command(SessionCommand::ReplanIngest {
                         target_root_name,
@@ -2091,6 +2386,8 @@ impl UiSession {
             }
             Err(err) => {
                 ing.scan = None;
+                ing.photos.clear();
+                ing.active_idx = None;
                 ing.scan_error = Some(err.clone());
                 self.set_status(format!("Ingest scan failed: {err}"), now);
             }
@@ -2103,6 +2400,7 @@ impl UiSession {
     pub fn adopt_ingest_plan(&mut self, plan: IngestPlan) {
         if let Some(ing) = &mut self.ingest {
             ing.plan = Some(plan);
+            ing.plan_stale = false;
         }
     }
 
@@ -2140,6 +2438,7 @@ impl UiSession {
                 ing.last_summary = Some(summary);
                 ing.last_error = None;
                 if errors == 0 {
+                    ing.unexecuted_dirty = false;
                     self.set_status(format!("Ingest complete: copied {copied} file(s)"), now);
                 } else {
                     self.set_status(
@@ -2170,7 +2469,7 @@ impl UiSession {
 
     fn request_execute(&mut self, now: Instant, effects: &mut SessionEffects) {
         if self.ingest.is_some() {
-            self.open_ingest_plan_modal(now);
+            self.open_ingest_plan_modal(now, effects);
             return;
         }
         if self.execute.in_flight {
@@ -2254,12 +2553,12 @@ impl UiSession {
     fn ensure_active_in_filter(&mut self) {
         let filtered = self.filtered_indices();
         if filtered.is_empty() {
-            self.active_idx = None;
+            self.set_active_idx_raw(None);
             self.exit_crop_mode();
             return;
         }
-        if self.active_idx.is_none_or(|idx| !filtered.contains(&idx)) {
-            self.active_idx = Some(filtered[0]);
+        if self.active_idx().is_none_or(|idx| !filtered.contains(&idx)) {
+            self.set_active_idx_raw(Some(filtered[0]));
         }
         self.exit_crop_if_uneditable();
     }
@@ -3886,6 +4185,7 @@ mod tests {
             total_bytes_to_copy: 100,
             available_bytes: Some(10_000),
             already_present_count: 0,
+            trash_skipped_count: 0,
             mtime_fallback_count: 0,
             renames: Vec::new(),
             video_count: 1,
@@ -3922,7 +4222,9 @@ mod tests {
                 files_copied: 1,
                 bytes_copied: 100,
                 skipped_existing: 0,
+                trash_skipped: 0,
                 renamed: 0,
+                manifests_written: 0,
                 errors: Vec::new(),
             }),
             now,
@@ -3933,5 +4235,155 @@ mod tests {
         // Closing Ingest succeeds now.
         let _ = s.apply_widget(WidgetEvent::IngestClose, now);
         assert!(!s.ingest_open());
+    }
+
+    #[test]
+    fn ingest_pre_culling_edits_raw_guard_replan_and_discard_confirmation() {
+        use crate::ingest::{IngestDateSource, IngestFileRef, IngestItem};
+
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let mut s = UiSession::new(Config::default(), None, Vec::new(), false);
+        let card = PathBuf::from("/mnt/sd");
+        let _ = s.apply_action(Action::OpenIngest(Some(card.clone())), ctx);
+
+        let scan = IngestScan {
+            source_label: "SD".into(),
+            source_root: Some(card.clone()),
+            items: vec![
+                IngestItem {
+                    id: "dcim/100/a".into(),
+                    rel_dir: PathBuf::from("DCIM/100"),
+                    stem: "A".into(),
+                    jpeg: Some(IngestFileRef {
+                        path: card.join("DCIM/100/A.JPG"),
+                        file_name: "A.JPG".into(),
+                        size_bytes: 100,
+                        mtime: None,
+                    }),
+                    raw: None,
+                    capture_time: None,
+                    date_source: IngestDateSource::FileMtime,
+                    exif: Default::default(),
+                    total_bytes: 100,
+                },
+                IngestItem {
+                    id: "dcim/100/b_raw".into(),
+                    rel_dir: PathBuf::from("DCIM/100"),
+                    stem: "B_RAW".into(),
+                    jpeg: None,
+                    raw: Some(IngestFileRef {
+                        path: card.join("DCIM/100/B_RAW.RAF"),
+                        file_name: "B_RAW.RAF".into(),
+                        size_bytes: 200,
+                        mtime: None,
+                    }),
+                    capture_time: None,
+                    date_source: IngestDateSource::FileMtime,
+                    exif: Default::default(),
+                    total_bytes: 200,
+                },
+                IngestItem {
+                    id: "dcim/100/c".into(),
+                    rel_dir: PathBuf::from("DCIM/100"),
+                    stem: "C".into(),
+                    jpeg: Some(IngestFileRef {
+                        path: card.join("DCIM/100/C.JPG"),
+                        file_name: "C.JPG".into(),
+                        size_bytes: 100,
+                        mtime: None,
+                    }),
+                    raw: None,
+                    capture_time: None,
+                    date_source: IngestDateSource::FileMtime,
+                    exif: Default::default(),
+                    total_bytes: 100,
+                },
+            ],
+            video_count: 0,
+            video_examples: Vec::new(),
+        };
+        let roots = vec![IngestTargetRoot {
+            config_index: 0,
+            name: "Main".into(),
+            path: PathBuf::from("/mnt/main"),
+            ingest_default: true,
+        }];
+        let fx_scan = s.adopt_ingest_scan(&card, Ok(scan), roots, now);
+        assert!(fx_scan.cache.decode_window);
+        assert!(fx_scan.cache.bump_decode_generation);
+        assert_eq!(s.active_photo().unwrap().stem, "A");
+        assert!(!s.ingest_has_unexecuted_changes());
+
+        // Edit active JPEG (exposure + crop rotate), mark Keep (auto-advances to B_RAW).
+        let _ = s.apply_action(Action::EnterCrop, ctx);
+        assert_eq!(s.mode(), Mode::Crop);
+        let _ = s.apply_action(Action::AdjustExposure(0.5), ctx);
+        let _ = s.apply_action(Action::RotateCw, ctx);
+        assert_eq!(s.active_photo().unwrap().edit.exposure_ev, 0.5);
+        assert_eq!(s.active_photo().unwrap().edit.rotate_90, 1);
+        let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert!(s.ingest_has_unexecuted_changes());
+        assert!(s.take_dirty_manifest().is_none());
+        assert!(s.last_edit_at().is_none());
+
+        // Auto-advanced onto RAW-only photo -> Crop mode exited and editing blocked!
+        assert_eq!(s.active_photo().unwrap().stem, "B_RAW");
+        assert_eq!(s.mode(), Mode::Normal);
+        let _ = s.apply_action(Action::EnterCrop, ctx);
+        assert_eq!(s.mode(), Mode::Normal);
+        let _ = s.apply_action(Action::AdjustExposure(1.0), ctx);
+        assert!(s.active_photo().unwrap().edit.is_identity());
+        let _ = s.apply_action(Action::AutoLevels, ctx);
+        assert!(s.status_message().unwrap().contains("RAW-only"));
+
+        // Mark B_RAW Trash and filter to Kept -> only A visible.
+        let _ = s.apply_action(Action::SetMark(Mark::Trash), ctx);
+        let _ = s.apply_action(Action::SetFilter(Filter::Kept), ctx);
+        assert_eq!(s.filtered_indices(), vec![0]);
+        assert_eq!(s.active_photo().unwrap().stem, "A");
+        let _ = s.apply_action(Action::SetFilter(Filter::All), ctx);
+
+        // Execute replans stale drafts and opens modal; stray mark key is blocked while modal open.
+        let fx_plan = s.apply_action(Action::Execute, ctx);
+        assert!(s.ingest().unwrap().plan_modal_open);
+        assert!(fx_plan.commands.contains(&SessionCommand::ReplanIngest {
+            target_root_name: "Main".into(),
+            target_root_path: PathBuf::from("/mnt/main"),
+        }));
+        let _ = s.handle_key_event(key("x"), ctx);
+        assert_eq!(s.active_photo().unwrap().mark, Mark::Keep);
+        let _ = s.apply_action(Action::ExitToNormal, ctx);
+        assert!(!s.ingest().unwrap().plan_modal_open);
+
+        // Discard guard intercepts Close, Quit, OpenPath, and OpenIngest; Escape cancels.
+        let _ = s.apply_widget(WidgetEvent::IngestClose, now);
+        assert_eq!(
+            s.ingest().unwrap().pending_discard,
+            Some(PendingIngestDiscard::CloseIngest)
+        );
+        let _ = s.apply_action(Action::ExitToNormal, ctx);
+        assert!(s.ingest().unwrap().pending_discard.is_none());
+        assert!(s.ingest_open());
+
+        let fx_quit = s.apply_action(Action::Quit, ctx);
+        assert!(fx_quit.commands.is_empty());
+        assert_eq!(
+            s.ingest().unwrap().pending_discard,
+            Some(PendingIngestDiscard::QuitApp)
+        );
+        let _ = s.apply_widget(WidgetEvent::IngestCancelDiscard, now);
+
+        let fx_open = s.apply_action(Action::OpenPath(PathBuf::from("/other")), ctx);
+        assert!(fx_open.commands.is_empty());
+        assert!(matches!(
+            s.ingest().unwrap().pending_discard,
+            Some(PendingIngestDiscard::OpenShoot { .. })
+        ));
+        let fx_confirm = s.apply_widget(WidgetEvent::IngestConfirmDiscard, now);
+        assert!(fx_confirm.commands.contains(&SessionCommand::OpenTarget {
+            path: PathBuf::from("/other"),
+            hide_sidebar: false,
+        }));
     }
 }

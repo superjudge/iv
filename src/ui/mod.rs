@@ -27,7 +27,7 @@ use crate::decode::cache::DecodeCache;
 use crate::decode::{DecodedImage, ExifHeader, read_exif_header};
 use crate::histogram::{HistogramData, HistogramMode, compute_auto_levels, compute_histogram};
 use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest};
-use crate::ingest::plan::{online_ingest_roots, plan_ingest};
+use crate::ingest::plan::{online_ingest_roots, plan_ingest_with_drafts};
 use crate::ingest::{IngestScan, IngestSource, MountedIngestSource};
 use crate::model::EditParams;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
@@ -36,7 +36,9 @@ use crate::shoot::manifest::save_manifest_atomic;
 use crate::shoot::{PhotoItem, Shoot, open_shoot_fast, reconcile_shoot_in_place};
 
 use self::grid::{GridState, show_grid_view};
-use self::ingest_view::{IngestViewAction, show_ingest_view};
+use self::ingest_view::{
+    IngestViewAction, show_ingest_empty_or_status, show_ingest_modals, show_ingest_top_panel,
+};
 use self::input::egui_key_to_ascii_char;
 use self::keymap::{Action, Filter, KeyEvent, Mode};
 use self::overlays::{
@@ -892,10 +894,14 @@ impl IvApp {
     }
 
     fn replan_ingest(&mut self, target_root_name: &str, target_root_path: &Path) {
-        let Some(scan) = self.session.ingest().and_then(|s| s.scan.as_ref()) else {
+        let Some(ing) = self.session.ingest() else {
             return;
         };
-        let plan = plan_ingest(scan, target_root_name, target_root_path);
+        let Some(scan) = ing.scan.as_ref() else {
+            return;
+        };
+        let drafts = ing.drafts();
+        let plan = plan_ingest_with_drafts(scan, target_root_name, target_root_path, &drafts);
         self.session.adopt_ingest_plan(plan);
     }
 
@@ -946,7 +952,7 @@ impl IvApp {
     }
 
     fn request_decode_window(&self) {
-        let Some(shoot) = self.session.shoot() else {
+        let Some(photos_slice) = self.session.active_photos() else {
             return;
         };
         let filtered = self.session.filtered_indices();
@@ -955,7 +961,7 @@ impl IvApp {
         }
         let paths: Vec<Option<PathBuf>> = filtered
             .iter()
-            .map(|&idx| shoot.photos[idx].display_path().map(Path::to_path_buf))
+            .map(|&idx| photos_slice[idx].display_path().map(Path::to_path_buf))
             .collect();
         let active_pos = self
             .session
@@ -967,7 +973,18 @@ impl IvApp {
     }
 
     fn sync_window_title(&mut self, ctx: &egui::Context) {
-        let title = if let Some(shoot) = self.session.shoot() {
+        let title = if let Some(ing) = self.session.ingest() {
+            let source = if ing.source_label.is_empty() {
+                "Ingest"
+            } else {
+                ing.source_label.as_str()
+            };
+            if let Some(photo) = self.active_photo() {
+                format!("iv — Ingest — {source} — {}", photo.stem)
+            } else {
+                format!("iv — Ingest — {source}")
+            }
+        } else if let Some(shoot) = self.session.shoot() {
             let folder = shoot
                 .root
                 .file_name()
@@ -1008,6 +1025,11 @@ impl IvApp {
         } else if self.session.ingest_executing() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.set_status("Ingest in progress; please wait…");
+        } else if self.session.ingest_has_unexecuted_changes()
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.apply_widget(WidgetEvent::IngestRequestQuit);
         }
 
         // Handle dropped files/folders
@@ -1081,7 +1103,7 @@ impl IvApp {
             .session
             .active_idx()
             .and_then(|idx| filtered.iter().position(|&p| p == idx));
-        let total_photos = self.session.shoot().map_or(0, |s| s.photos.len());
+        let total_photos = self.session.active_photos().map_or(0, <[PhotoItem]>::len);
         let pending_exec = self.session.execute_pending_count();
         let execute_in_flight = self.session.execute_in_flight();
         let status_msg = self.session.status_message();
@@ -1173,7 +1195,7 @@ impl IvApp {
 
         if self.session.histogram_open()
             && !self.session.grid_view()
-            && self.session.shoot().is_some()
+            && self.session.active_photos().is_some()
             && !self.session.help_open()
         {
             let hist_edit = if peeking_original {
@@ -1234,31 +1256,49 @@ impl IvApp {
                 self.apply_widget(WidgetEvent::UnfocusSidebar);
             }
             if let Some(ingest_state) = self.session.ingest() {
-                let ingest_action = show_ingest_view(ui, &ctx, ingest_state);
-                match ingest_action {
-                    IngestViewAction::None => {}
-                    IngestViewAction::SelectRoot(idx) => {
-                        self.apply_widget(WidgetEvent::IngestSelectRoot(idx));
-                    }
-                    IngestViewAction::OpenPlanModal => {
-                        self.apply_widget(WidgetEvent::IngestOpenPlanModal);
-                    }
-                    IngestViewAction::ConfirmExecute => {
-                        self.apply_widget(WidgetEvent::IngestConfirmExecute);
-                    }
-                    IngestViewAction::CancelPlanModal => {
-                        self.apply_widget(WidgetEvent::IngestCancelPlanModal);
-                    }
-                    IngestViewAction::Close => {
-                        self.apply_widget(WidgetEvent::IngestClose);
-                    }
-                    IngestViewAction::OpenResultShoot(path) => {
-                        self.apply_widget(WidgetEvent::IngestOpenResultShoot(path));
+                let top_action = show_ingest_top_panel(ui, ingest_state);
+                let show_empty = ingest_state.source_path.is_none()
+                    || ingest_state.scanning
+                    || ingest_state.scan_error.is_some()
+                    || ingest_state.photos.is_empty();
+                let modal_action = show_ingest_modals(&ctx, ingest_state);
+                if show_empty {
+                    show_ingest_empty_or_status(ui, ingest_state);
+                }
+                for ingest_action in [top_action, modal_action] {
+                    match ingest_action {
+                        IngestViewAction::None => {}
+                        IngestViewAction::SelectRoot(idx) => {
+                            self.apply_widget(WidgetEvent::IngestSelectRoot(idx));
+                        }
+                        IngestViewAction::OpenPlanModal => {
+                            self.apply_widget(WidgetEvent::IngestOpenPlanModal);
+                        }
+                        IngestViewAction::ConfirmExecute => {
+                            self.apply_widget(WidgetEvent::IngestConfirmExecute);
+                        }
+                        IngestViewAction::CancelPlanModal => {
+                            self.apply_widget(WidgetEvent::IngestCancelPlanModal);
+                        }
+                        IngestViewAction::Close => {
+                            self.apply_widget(WidgetEvent::IngestClose);
+                        }
+                        IngestViewAction::OpenResultShoot(path) => {
+                            self.apply_widget(WidgetEvent::IngestOpenResultShoot(path));
+                        }
+                        IngestViewAction::ConfirmDiscard => {
+                            self.apply_widget(WidgetEvent::IngestConfirmDiscard);
+                        }
+                        IngestViewAction::CancelDiscard => {
+                            self.apply_widget(WidgetEvent::IngestCancelDiscard);
+                        }
                     }
                 }
-                return;
+                if show_empty {
+                    return;
+                }
             }
-            if self.session.shoot().is_none() {
+            if self.session.active_photos().is_none() {
                 let rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(rect, 0.0, CANVAS_BG);
                 ui.centered_and_justified(|ui| {
@@ -1319,12 +1359,12 @@ impl IvApp {
                 let scroll_flag = self.session.take_scroll_grid_to_active();
                 let active_idx = self.session.active_idx();
                 let grid_out = {
-                    let shoot = self.session.shoot().unwrap();
+                    let photos = self.session.active_photos().unwrap();
                     show_grid_view(
                         ui,
                         &mut self.grid,
                         &self.decode_cache,
-                        &shoot.photos,
+                        photos,
                         &filtered,
                         active_idx,
                         scroll_flag,
