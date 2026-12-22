@@ -7,6 +7,7 @@ use crate::decode::ExifHeader;
 use crate::histogram::HistogramMode;
 use crate::ingest::IngestScan;
 use crate::ingest::execute::{IngestProgress, IngestSummary};
+use crate::ingest::history::IngestDisposition;
 use crate::ingest::plan::{
     IngestItemDraft, IngestPlan, IngestTargetRoot, default_ingest_root_index,
 };
@@ -165,6 +166,7 @@ pub enum WidgetEvent {
     IngestConfirmDiscard,
     IngestCancelDiscard,
     IngestRequestQuit,
+    IngestToggleShowHandled,
 }
 
 /// Coalesced side-effect bundle returned by every [`UiSession`] transition.
@@ -342,6 +344,8 @@ pub struct IngestSessionState {
     pub unexecuted_dirty: bool,
     pub plan_stale: bool,
     pub pending_discard: Option<PendingIngestDiscard>,
+    pub handled_dispositions: BTreeMap<String, IngestDisposition>,
+    pub show_handled: bool,
     pub online_roots: Vec<IngestTargetRoot>,
     pub selected_root_idx: Option<usize>,
     pub plan: Option<IngestPlan>,
@@ -374,6 +378,8 @@ impl IngestSessionState {
             unexecuted_dirty: false,
             plan_stale: false,
             pending_discard: None,
+            handled_dispositions: BTreeMap::new(),
+            show_handled: false,
             online_roots: Vec::new(),
             selected_root_idx: None,
             plan: None,
@@ -390,10 +396,14 @@ impl IngestSessionState {
             .and_then(|idx| self.online_roots.get(idx))
     }
 
-    /// Collects non-default pre-ingest marks and edits keyed by item ID (`photo.key`).
+    /// Collects non-default pre-ingest marks and edits keyed by item ID (`photo.key`),
+    /// excluding already-handled items still tracked in `handled_dispositions`.
     pub fn drafts(&self) -> BTreeMap<String, IngestItemDraft> {
         let mut out = BTreeMap::new();
         for photo in &self.photos {
+            if self.handled_dispositions.contains_key(&photo.key) {
+                continue;
+            }
             if photo.mark != Mark::Unmarked || !photo.edit.is_identity() {
                 out.insert(
                     photo.key.clone(),
@@ -405,6 +415,21 @@ impl IngestSessionState {
             }
         }
         out
+    }
+
+    /// Number of scanned items matched against the disposable ingest history log.
+    pub fn handled_count(&self) -> usize {
+        self.handled_dispositions.len()
+    }
+
+    /// Returns the previously recorded disposition for `key`, if any.
+    pub fn disposition_for(&self, key: &str) -> Option<IngestDisposition> {
+        self.handled_dispositions.get(key).copied()
+    }
+
+    /// Returns the set of item IDs currently excluded from planning as already handled.
+    pub fn excluded_item_ids(&self) -> HashSet<String> {
+        self.handled_dispositions.keys().cloned().collect()
     }
 
     /// Computes live culling mark counts over the scanned **Ingest Source** items.
@@ -432,17 +457,17 @@ impl IngestSessionState {
     /// Returns `true` when un-executed pre-ingest marks or edits would be lost on discard.
     pub fn has_unexecuted_changes(&self) -> bool {
         self.unexecuted_dirty
-            && self
-                .photos
-                .iter()
-                .any(|p| p.mark != Mark::Unmarked || !p.edit.is_identity())
+            && self.photos.iter().any(|p| {
+                !self.handled_dispositions.contains_key(&p.key)
+                    && (p.mark != Mark::Unmarked || !p.edit.is_identity())
+            })
     }
 
     fn refresh_dirty_flag(&mut self) {
-        self.unexecuted_dirty = self
-            .photos
-            .iter()
-            .any(|p| p.mark != Mark::Unmarked || !p.edit.is_identity());
+        self.unexecuted_dirty = self.photos.iter().any(|p| {
+            !self.handled_dispositions.contains_key(&p.key)
+                && (p.mark != Mark::Unmarked || !p.edit.is_identity())
+        });
         self.plan_stale = true;
     }
 }
@@ -688,14 +713,26 @@ impl UiSession {
 
     /// Returns indices of photos in the active **Shoot** or **Ingest Source** matching the active `Filter`.
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let Some(photos) = self.active_photos() else {
+        if let Some(ing) = &self.ingest {
+            return ing
+                .photos
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    let visible =
+                        ing.show_handled || !ing.handled_dispositions.contains_key(&p.key);
+                    (visible && photo_matches_filter(p, ing.filter)).then_some(i)
+                })
+                .collect();
+        }
+        let Some(shoot) = &self.shoot else {
             return Vec::new();
         };
-        let filter = self.filter();
-        photos
+        shoot
+            .photos
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| photo_matches_filter(p, filter).then_some(i))
+            .filter_map(|(i, p)| photo_matches_filter(p, self.filter).then_some(i))
             .collect()
     }
 
@@ -1470,6 +1507,16 @@ impl UiSession {
             WidgetEvent::IngestRequestQuit => {
                 self.request_quit(now, &mut effects);
             }
+            WidgetEvent::IngestToggleShowHandled => {
+                if let Some(ing) = &mut self.ingest {
+                    ing.show_handled = !ing.show_handled;
+                }
+                self.ensure_active_in_filter();
+                effects.set_viewport(ViewportEffect::Reset);
+                self.scroll_grid_to_active = true;
+                effects.cache.decode_window = true;
+                effects.repaint = true;
+            }
         }
 
         effects
@@ -1552,7 +1599,8 @@ impl UiSession {
             let Some(photo) = ing.photos.get_mut(idx) else {
                 return;
             };
-            if photo.mark != mark {
+            let was_handled = ing.handled_dispositions.remove(&photo.key).is_some();
+            if photo.mark != mark || was_handled {
                 photo.mark = mark;
                 ing.refresh_dirty_flag();
             }
@@ -1646,6 +1694,7 @@ impl UiSession {
         if next != current {
             if let Some(ing) = &mut self.ingest {
                 if let Some(item) = ing.photos.get_mut(idx) {
+                    ing.handled_dispositions.remove(&item.key);
                     item.edit = next;
                     ing.refresh_dirty_flag();
                 }
@@ -1689,6 +1738,7 @@ impl UiSession {
         if next != current {
             if let Some(ing) = &mut self.ingest {
                 if let Some(item) = ing.photos.get_mut(idx) {
+                    ing.handled_dispositions.remove(&item.key);
                     item.edit = next;
                     ing.refresh_dirty_flag();
                 }
@@ -2320,6 +2370,7 @@ impl UiSession {
         source_path: &Path,
         result: Result<IngestScan, String>,
         online_roots: Vec<IngestTargetRoot>,
+        handled: BTreeMap<String, IngestDisposition>,
         now: Instant,
     ) -> SessionEffects {
         let mut effects = SessionEffects::default();
@@ -2337,6 +2388,8 @@ impl UiSession {
         ing.pending_discard = None;
         ing.unexecuted_dirty = false;
         ing.plan_stale = false;
+        ing.handled_dispositions = handled;
+        ing.show_handled = false;
         ing.filter = Filter::All;
         ing.last_summary = None;
         ing.last_error = None;
@@ -2348,27 +2401,37 @@ impl UiSession {
                 ing.photos = scan
                     .items
                     .iter()
-                    .map(|item| PhotoItem {
-                        key: item.id.clone(),
-                        stem: item.stem.clone(),
-                        jpeg_path: item.jpeg.as_ref().map(|f| f.path.clone()),
-                        raw_path: item.raw.as_ref().map(|f| f.path.clone()),
-                        physical_folder: FolderSlot::Root,
-                        mark: Mark::Unmarked,
-                        last_executed_folder: None,
-                        mark_dirty: false,
-                        capture_time: item.capture_time,
-                        exif: item.exif.clone(),
-                        edit: EditParams::default(),
-                        exports: BTreeMap::new(),
+                    .map(|item| {
+                        let initial_mark = if matches!(
+                            ing.handled_dispositions.get(&item.id),
+                            Some(IngestDisposition::SkippedTrash)
+                        ) {
+                            Mark::Trash
+                        } else {
+                            Mark::Unmarked
+                        };
+                        PhotoItem {
+                            key: item.id.clone(),
+                            stem: item.stem.clone(),
+                            jpeg_path: item.jpeg.as_ref().map(|f| f.path.clone()),
+                            raw_path: item.raw.as_ref().map(|f| f.path.clone()),
+                            physical_folder: FolderSlot::Root,
+                            mark: initial_mark,
+                            last_executed_folder: None,
+                            mark_dirty: false,
+                            capture_time: item.capture_time,
+                            exif: item.exif.clone(),
+                            edit: EditParams::default(),
+                            exports: BTreeMap::new(),
+                        }
                     })
                     .collect();
-                ing.active_idx = (!ing.photos.is_empty()).then_some(0);
                 let selected_root = ing
                     .selected_root_idx
                     .and_then(|idx| ing.online_roots.get(idx))
                     .map(|r| (r.name.clone(), r.path.clone()));
                 ing.scan = Some(scan);
+                self.ensure_active_in_filter();
                 self.grid_view = false;
                 effects.set_viewport(ViewportEffect::Reset);
                 effects.cache.bump_decode_generation = true;
@@ -2431,7 +2494,18 @@ impl UiSession {
         match result {
             Ok(summary) => {
                 let copied = summary.files_copied;
+                let trash_skipped = summary.trash_skipped;
                 let errors = summary.errors.len();
+                if let Some(scan) = &ing.scan {
+                    for (fp, entry) in &summary.recorded_outcomes {
+                        for item in &scan.items {
+                            if &item.fingerprint == fp {
+                                ing.handled_dispositions
+                                    .insert(item.id.clone(), entry.disposition);
+                            }
+                        }
+                    }
+                }
                 let selected_root = ing
                     .selected_root()
                     .map(|r| (r.name.clone(), r.path.clone()));
@@ -2446,16 +2520,17 @@ impl UiSession {
                         now,
                     );
                 }
-                if copied > 0 {
-                    if !self.config.library_roots.is_empty() {
-                        effects.push_command(SessionCommand::StartLibraryScan);
-                    }
-                    if let Some((target_root_name, target_root_path)) = selected_root {
-                        effects.push_command(SessionCommand::ReplanIngest {
-                            target_root_name,
-                            target_root_path,
-                        });
-                    }
+                self.ensure_active_in_filter();
+                if copied > 0 && !self.config.library_roots.is_empty() {
+                    effects.push_command(SessionCommand::StartLibraryScan);
+                }
+                if (copied > 0 || trash_skipped > 0)
+                    && let Some((target_root_name, target_root_path)) = selected_root
+                {
+                    effects.push_command(SessionCommand::ReplanIngest {
+                        target_root_name,
+                        target_root_path,
+                    });
                 }
             }
             Err(err) => {
@@ -4160,7 +4235,7 @@ mod tests {
             video_count: 1,
             video_examples: vec!["CLIP.MOV".into()],
         };
-        let fx_scan = s.adopt_ingest_scan(&card, Ok(scan), roots, now);
+        let fx_scan = s.adopt_ingest_scan(&card, Ok(scan), roots, BTreeMap::new(), now);
         assert_eq!(s.ingest().unwrap().selected_root_idx, Some(1));
         assert!(fx_scan.commands.contains(&SessionCommand::ReplanIngest {
             target_root_name: "Current".into(),
@@ -4185,6 +4260,7 @@ mod tests {
             total_bytes_to_copy: 100,
             available_bytes: Some(10_000),
             already_present_count: 0,
+            excluded_handled_count: 0,
             trash_skipped_count: 0,
             mtime_fallback_count: 0,
             renames: Vec::new(),
@@ -4225,6 +4301,7 @@ mod tests {
                 trash_skipped: 0,
                 renamed: 0,
                 manifests_written: 0,
+                recorded_outcomes: Vec::new(),
                 errors: Vec::new(),
             }),
             now,
@@ -4266,6 +4343,7 @@ mod tests {
                     date_source: IngestDateSource::FileMtime,
                     exif: Default::default(),
                     total_bytes: 100,
+                    fingerprint: "fp-a".into(),
                 },
                 IngestItem {
                     id: "dcim/100/b_raw".into(),
@@ -4282,6 +4360,7 @@ mod tests {
                     date_source: IngestDateSource::FileMtime,
                     exif: Default::default(),
                     total_bytes: 200,
+                    fingerprint: "fp-b".into(),
                 },
                 IngestItem {
                     id: "dcim/100/c".into(),
@@ -4298,6 +4377,7 @@ mod tests {
                     date_source: IngestDateSource::FileMtime,
                     exif: Default::default(),
                     total_bytes: 100,
+                    fingerprint: "fp-c".into(),
                 },
             ],
             video_count: 0,
@@ -4309,7 +4389,7 @@ mod tests {
             path: PathBuf::from("/mnt/main"),
             ingest_default: true,
         }];
-        let fx_scan = s.adopt_ingest_scan(&card, Ok(scan), roots, now);
+        let fx_scan = s.adopt_ingest_scan(&card, Ok(scan), roots, BTreeMap::new(), now);
         assert!(fx_scan.cache.decode_window);
         assert!(fx_scan.cache.bump_decode_generation);
         assert_eq!(s.active_photo().unwrap().stem, "A");
@@ -4385,5 +4465,105 @@ mod tests {
             path: PathBuf::from("/other"),
             hide_sidebar: false,
         }));
+    }
+
+    #[test]
+    fn ingest_hides_handled_items_reveals_on_toggle_and_allows_remarking_skipped_trash() {
+        use crate::ingest::history::IngestHistoryEntry;
+        use crate::ingest::{IngestDateSource, IngestFileRef, IngestItem};
+
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let mut s = UiSession::new(Config::default(), None, Vec::new(), false);
+        let card = PathBuf::from("/mnt/sd");
+        let _ = s.apply_action(Action::OpenIngest(Some(card.clone())), ctx);
+
+        let make_item = |name: &str, fp: &str| IngestItem {
+            id: format!("dcim/100/{}", name.to_ascii_lowercase()),
+            rel_dir: PathBuf::from("DCIM/100"),
+            stem: name.into(),
+            jpeg: Some(IngestFileRef {
+                path: card.join(format!("DCIM/100/{name}.JPG")),
+                file_name: format!("{name}.JPG"),
+                size_bytes: 100,
+                mtime: None,
+            }),
+            raw: None,
+            capture_time: None,
+            date_source: IngestDateSource::FileMtime,
+            exif: Default::default(),
+            total_bytes: 100,
+            fingerprint: fp.into(),
+        };
+        let scan = IngestScan {
+            source_label: "SD".into(),
+            source_root: Some(card.clone()),
+            items: vec![
+                make_item("OLD_COPY", "fp-1"),
+                make_item("OLD_TRASH", "fp-2"),
+                make_item("NEW_ONE", "fp-3"),
+            ],
+            video_count: 0,
+            video_examples: Vec::new(),
+        };
+        let mut handled = BTreeMap::new();
+        handled.insert("dcim/100/old_copy".into(), IngestDisposition::Copied);
+        handled.insert("dcim/100/old_trash".into(), IngestDisposition::SkippedTrash);
+        let roots = vec![IngestTargetRoot {
+            config_index: 0,
+            name: "Main".into(),
+            path: PathBuf::from("/mnt/main"),
+            ingest_default: true,
+        }];
+        let _ = s.adopt_ingest_scan(&card, Ok(scan), roots, handled, now);
+
+        // Handled items are hidden by default; active photo lands directly on NEW_ONE.
+        assert_eq!(s.filtered_indices(), vec![2]);
+        assert_eq!(s.active_photo().unwrap().stem, "NEW_ONE");
+        assert!(!s.ingest_has_unexecuted_changes());
+
+        // Reveal toggle exposes all 3, with OLD_TRASH initialized as Mark::Trash (still clean!).
+        let _ = s.apply_widget(WidgetEvent::IngestToggleShowHandled, now);
+        assert_eq!(s.filtered_indices(), vec![0, 1, 2]);
+        assert_eq!(s.ingest().unwrap().photos[1].mark, Mark::Trash);
+        assert!(!s.ingest_has_unexecuted_changes());
+
+        // User changes mind on OLD_TRASH -> marks Keep -> leaves excluded_item_ids() and dirties session!
+        let _ = s.apply_widget(WidgetEvent::GridClickPhoto(1), now);
+        let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert!(s.ingest_has_unexecuted_changes());
+        assert!(
+            !s.ingest()
+                .unwrap()
+                .excluded_item_ids()
+                .contains("dcim/100/old_trash")
+        );
+
+        // Completion updates handled_dispositions so newly handled items hide when show_handled is false.
+        let _ = s.apply_widget(WidgetEvent::IngestToggleShowHandled, now);
+        let _ = s.adopt_ingest_completion(
+            Ok(IngestSummary {
+                shoots_touched: vec![PathBuf::from("/mnt/main/2026/2026-12-22")],
+                items_copied: 1,
+                files_copied: 1,
+                bytes_copied: 100,
+                skipped_existing: 0,
+                trash_skipped: 0,
+                renamed: 0,
+                manifests_written: 0,
+                recorded_outcomes: vec![(
+                    "fp-2".into(),
+                    IngestHistoryEntry {
+                        disposition: IngestDisposition::Copied,
+                        target_shoot: None,
+                        resolved_stem: None,
+                    },
+                )],
+                errors: Vec::new(),
+            }),
+            now,
+        );
+        assert!(!s.ingest_has_unexecuted_changes());
+        assert_eq!(s.filtered_indices(), vec![2]);
     }
 }

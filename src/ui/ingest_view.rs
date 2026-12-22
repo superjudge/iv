@@ -11,6 +11,7 @@ use super::theme::{
     COMMAND_GREEN, ERROR_RED, ERROR_SOFT, PILL_ACTIVE_BG, SKY_ACCENT, SLATE_MUTED, SUCCESS_GREEN,
     TEXT_LIGHT_205, TEXT_MUTED_130, TEXT_MUTED_135, TEXT_MUTED_165, TITLE_SLATE,
 };
+use crate::ingest::history::IngestDisposition;
 use crate::ingest::plan::{IngestPlan, IngestRefusal};
 
 /// Actions emitted by user interactions inside the **Ingest** panels and modals.
@@ -25,6 +26,7 @@ pub enum IngestViewAction {
     OpenResultShoot(PathBuf),
     ConfirmDiscard,
     CancelDiscard,
+    ToggleShowHandled,
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -171,6 +173,32 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
                                 .size(11.0)
                                 .color(AMBER_ACCENT),
                         );
+                    }
+                    let handled_count = state.handled_count();
+                    if handled_count > 0 {
+                        let toggle_label = if state.show_handled {
+                            format!("Hide handled ({handled_count})")
+                        } else {
+                            format!("Show handled ({handled_count})")
+                        };
+                        if ui
+                            .small_button(toggle_label)
+                            .on_hover_text(
+                                "Toggle visibility of previously ingested or Trash-skipped photos from ingest history",
+                            )
+                            .clicked()
+                        {
+                            action = IngestViewAction::ToggleShowHandled;
+                        }
+                    }
+                    if let Some(active) = state.active_idx.and_then(|i| state.photos.get(i))
+                        && let Some(disp) = state.disposition_for(&active.key)
+                    {
+                        let (badge, color) = match disp {
+                            IngestDisposition::Copied => ("[ingested]", COMMAND_GREEN),
+                            IngestDisposition::SkippedTrash => ("[skipped]", AMBER_ACCENT),
+                        };
+                        ui.label(RichText::new(badge).monospace().size(10.5).color(color));
                     }
                     ui.label(
                         RichText::new("· read-only source")
@@ -461,6 +489,16 @@ fn show_ingest_plan_modal(ctx: &egui::Context, plan: &IngestPlan) -> IngestViewA
                 .color(TEXT_LIGHT_205),
             );
 
+            if plan.excluded_handled_count > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "Hiding {} already-handled photo(s) from ingest history",
+                        plan.excluded_handled_count
+                    ))
+                    .size(11.5)
+                    .color(TEXT_MUTED_135),
+                );
+            }
             if plan.trash_skipped_count > 0 {
                 ui.label(
                     RichText::new(format!(

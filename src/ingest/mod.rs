@@ -1,4 +1,5 @@
 pub mod execute;
+pub mod history;
 pub mod plan;
 
 use std::collections::{BTreeMap, HashSet};
@@ -87,6 +88,8 @@ pub struct IngestItem {
     pub date_source: IngestDateSource,
     pub exif: ExifSummary,
     pub total_bytes: u64,
+    /// Fast content fingerprint (file size + EXIF capture time + partial header hash).
+    pub fingerprint: String,
 }
 
 impl IngestItem {
@@ -360,6 +363,8 @@ fn build_ingest_item(rel_dir: PathBuf, stem_lower: String, builder: PairBuilder)
         format!("{rel_lower}/{stem_lower}")
     };
 
+    let fingerprint = history::compute_item_fingerprint(jpeg.as_ref(), raw.as_ref(), exif_time);
+
     IngestItem {
         id,
         rel_dir,
@@ -370,6 +375,7 @@ fn build_ingest_item(rel_dir: PathBuf, stem_lower: String, builder: PairBuilder)
         date_source,
         exif,
         total_bytes,
+        fingerprint,
     }
 }
 

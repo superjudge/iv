@@ -7,6 +7,7 @@ use crate::fs_atomic::{
 };
 use crate::shoot::manifest::{MANIFEST_FILENAME, PhotoRecord, load_manifest, save_manifest_atomic};
 
+use super::history::{IngestDisposition, IngestHistoryEntry, record_ingest_outcomes};
 use super::plan::{IngestPlan, PlannedIngestItem};
 use super::{IngestCopyOutcome, IngestError, IngestSource};
 
@@ -29,6 +30,7 @@ pub struct IngestSummary {
     pub trash_skipped: usize,
     pub renamed: usize,
     pub manifests_written: usize,
+    pub recorded_outcomes: Vec<(String, IngestHistoryEntry)>,
     pub errors: Vec<String>,
 }
 
@@ -84,6 +86,17 @@ pub fn execute_ingest(
     plan: &IngestPlan,
     progress_tx: Option<crossbeam_channel::Sender<IngestProgress>>,
 ) -> Result<IngestSummary, IngestError> {
+    execute_ingest_with_history(source, plan, progress_tx, None)
+}
+
+/// Executes a safety-validated [`IngestPlan`] and optionally records copied and `Trash`-skipped
+/// fingerprints into the disposable local ingest history log at `history_path`.
+pub fn execute_ingest_with_history(
+    source: &dyn IngestSource,
+    plan: &IngestPlan,
+    progress_tx: Option<crossbeam_channel::Sender<IngestProgress>>,
+    history_path: Option<&Path>,
+) -> Result<IngestSummary, IngestError> {
     if !plan.refusals.is_empty() {
         return Err(IngestError::InvalidPlan(format!(
             "plan contains {} refusal(s)",
@@ -102,6 +115,30 @@ pub fn execute_ingest(
     let mut completed_files = 0usize;
 
     for shoot in &plan.shoots {
+        // Record Trash-skipped and already-present outcomes even when nothing needs copying,
+        // without creating empty target shoot directories.
+        for item in &shoot.items {
+            if item.skipped_trash {
+                summary.recorded_outcomes.push((
+                    item.fingerprint.clone(),
+                    IngestHistoryEntry {
+                        disposition: IngestDisposition::SkippedTrash,
+                        target_shoot: None,
+                        resolved_stem: None,
+                    },
+                ));
+            } else if item.already_present {
+                summary.recorded_outcomes.push((
+                    item.fingerprint.clone(),
+                    IngestHistoryEntry {
+                        disposition: IngestDisposition::Copied,
+                        target_shoot: Some(shoot.shoot_abs_path.clone()),
+                        resolved_stem: Some(item.resolved_stem.clone()),
+                    },
+                ));
+            }
+        }
+
         let has_work = shoot.items.iter().any(|i| !i.files_to_copy.is_empty());
         if !has_work {
             continue;
@@ -136,6 +173,7 @@ pub fn execute_ingest(
             }
 
             let mut item_copied_any = false;
+            let mut item_all_ok = true;
             for file in &item.files_to_copy {
                 emit_progress(
                     &progress_tx,
@@ -151,6 +189,7 @@ pub fn execute_ingest(
                         shoot_copied_any = true;
                     }
                     Ok(IngestCopyOutcome::Collision) => {
+                        item_all_ok = false;
                         summary.errors.push(format!(
                             "destination already exists: {}",
                             file.dest_path.display()
@@ -162,6 +201,7 @@ pub fn execute_ingest(
                         return Err(IngestError::Io(io_err));
                     }
                     Err(err) => {
+                        item_all_ok = false;
                         summary.errors.push(format!(
                             "failed to copy {} -> {}: {err}",
                             file.source.file_name,
@@ -180,6 +220,16 @@ pub fn execute_ingest(
             if item_copied_any {
                 summary.items_copied += 1;
                 copied_items.push(item);
+            }
+            if item_all_ok && item_copied_any {
+                summary.recorded_outcomes.push((
+                    item.fingerprint.clone(),
+                    IngestHistoryEntry {
+                        disposition: IngestDisposition::Copied,
+                        target_shoot: Some(shoot.shoot_abs_path.clone()),
+                        resolved_stem: Some(item.resolved_stem.clone()),
+                    },
+                ));
             }
         }
 
@@ -241,6 +291,15 @@ pub fn execute_ingest(
                 }
             }
         }
+    }
+
+    if let Some(path) = history_path
+        && !summary.recorded_outcomes.is_empty()
+        && let Err(err) = record_ingest_outcomes(path, &summary.recorded_outcomes)
+    {
+        summary
+            .errors
+            .push(format!("failed to update ingest history cache: {err}"));
     }
 
     Ok(summary)
@@ -497,5 +556,69 @@ mod tests {
             Some(FolderSlot::Selected)
         );
         assert!(!merged.photos["old_2"].mark_dirty);
+    }
+
+    #[test]
+    fn records_copied_and_trash_skipped_fingerprints_without_creating_empty_trash_shoot() {
+        use crate::ingest::history::{load_ingest_history, match_scan_history};
+        use crate::ingest::plan::{IngestItemDraft, plan_ingest_with_drafts_and_options};
+        use crate::model::{EditParams, Mark};
+
+        let dir = TempDir::new().unwrap();
+        let card = dir.path().join("CARD");
+        let lib = dir.path().join("LIB");
+        let history_path = dir.path().join("cache/ingest_history.json");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        write_file(
+            &card.join("DCIM/100_FUJI/KEEP.JPG"),
+            &make_exif_jpeg(16, 16, "2026:12:20 08:00:00"),
+        );
+        write_file(
+            &card.join("DCIM/100_FUJI/ONLY_TRASH.JPG"),
+            &make_exif_jpeg(16, 16, "2026:12:21 09:00:00"),
+        );
+
+        let source = MountedIngestSource::new(card);
+        let scan = source.scan().unwrap();
+        let mut drafts = BTreeMap::new();
+        drafts.insert(
+            "dcim/100_fuji/keep".into(),
+            IngestItemDraft {
+                mark: Mark::Keep,
+                edit: EditParams::default(),
+            },
+        );
+        drafts.insert(
+            "dcim/100_fuji/only_trash".into(),
+            IngestItemDraft {
+                mark: Mark::Trash,
+                edit: EditParams::default(),
+            },
+        );
+        let fallback = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let plan = plan_ingest_with_drafts_and_options(
+            &scan,
+            "Main",
+            &lib,
+            &drafts,
+            fallback,
+            Some(100_000_000),
+        );
+        let summary =
+            execute_ingest_with_history(&source, &plan, None, Some(&history_path)).unwrap();
+
+        assert!(summary.errors.is_empty());
+        assert_eq!(summary.recorded_outcomes.len(), 2);
+        // Shoot containing only Trash-skipped photo was never created on disk!
+        assert!(!lib.join("2026/2026-12-21").exists());
+
+        let hist = load_ingest_history(&history_path);
+        let matched = match_scan_history(&scan, &hist);
+        assert_eq!(matched["dcim/100_fuji/keep"], IngestDisposition::Copied);
+        assert_eq!(
+            matched["dcim/100_fuji/only_trash"],
+            IngestDisposition::SkippedTrash
+        );
     }
 }

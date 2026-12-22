@@ -336,3 +336,137 @@ fn headless_iv_app_pre_culls_edits_skips_trash_writes_lazy_manifest_and_guards_d
     assert_eq!(img1.mark, Mark::Keep);
     assert_eq!(img1.edit.exposure_ev, 0.5);
 }
+
+#[test]
+fn headless_iv_app_reinsert_dedup_counter_rollover_reveal_and_cleared_cache_fallback() {
+    use iv::ingest::history::{
+        IngestDisposition, ingest_history_path_for_cache, load_ingest_history,
+    };
+    use iv::model::Mark;
+    use iv::ui::command::Action;
+
+    let dir = TempDir::new().unwrap();
+    let card = dir.path().join("SD_CARD");
+    let lib = dir.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    let cache_path = dir.path().join("cache/library_cache.json");
+    let history_path = ingest_history_path_for_cache(&cache_path);
+
+    let img1 = make_exif_jpeg(16, 16, "2026:12:22 08:00:00");
+    let img2 = make_exif_jpeg(16, 16, "2026:12:22 08:01:00");
+    let img3 = make_exif_jpeg(16, 16, "2026:12:22 08:02:00");
+    let img4 = make_exif_jpeg(16, 16, "2026:12:22 08:03:00");
+
+    write_file(&card.join("DCIM/100_FUJI/IMG1.JPG"), &img1);
+    write_file(&card.join("DCIM/100_FUJI/IMG2.JPG"), &img2);
+    write_file(&card.join("DCIM/100_FUJI/IMG3.JPG"), &img3);
+    write_file(&card.join("DCIM/100_FUJI/IMG4.JPG"), &img4);
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".to_string(),
+            path: lib.clone(),
+            ingest_default: true,
+        }],
+        ..Default::default()
+    };
+
+    let wait_exec = |app: &mut IvApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.ingest_state().is_some_and(|s| s.executing) && Instant::now() < deadline {
+            app.poll_background();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Session 1: Keep IMG1, Reject IMG2, Trash IMG3, leave IMG4 Unmarked.
+    let mut app = IvApp::new_headless(None, cfg.clone(), None, cache_path.clone());
+    app.open_ingest(Some(card.clone()));
+    app.apply_action(Action::SetMark(Mark::Keep));
+    app.apply_action(Action::SetMark(Mark::Reject));
+    app.apply_action(Action::SetMark(Mark::Trash));
+    app.apply_action(Action::Execute);
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+    wait_exec(&mut app);
+
+    let summary1 = app.ingest_state().unwrap().last_summary.clone().unwrap();
+    assert!(summary1.errors.is_empty());
+    assert_eq!(summary1.files_copied, 3);
+    assert_eq!(summary1.trash_skipped, 1);
+    assert!(history_path.exists());
+    let hist1 = load_ingest_history(&history_path);
+    assert_eq!(hist1.entries.len(), 4);
+    assert_eq!(
+        hist1
+            .entries
+            .values()
+            .filter(|e| e.disposition == IngestDisposition::SkippedTrash)
+            .count(),
+        1
+    );
+
+    // Add 2 new photos: IMG5 and a counter-rollover IMG1 with DISTINCT content.
+    let img5 = make_exif_jpeg(16, 16, "2026:12:22 09:00:00");
+    let img1_rollover = make_exif_jpeg(32, 16, "2026:12:22 09:01:00");
+    write_file(&card.join("DCIM/100_FUJI/IMG5.JPG"), &img5);
+    write_file(&card.join("DCIM/101_FUJI/IMG1.JPG"), &img1_rollover);
+
+    // Session 2: re-open unformatted card -> only 2 new photos shown by default!
+    let mut app2 = IvApp::new_headless(None, cfg.clone(), None, cache_path.clone());
+    app2.open_ingest(Some(card.clone()));
+    let state2 = app2.ingest_state().unwrap();
+    assert_eq!(state2.handled_count(), 4);
+    assert_eq!(state2.plan.as_ref().unwrap().excluded_handled_count, 4);
+    assert_eq!(state2.plan.as_ref().unwrap().total_items_to_copy, 2);
+    assert_eq!(state2.plan.as_ref().unwrap().renames.len(), 1);
+    assert_eq!(
+        state2.plan.as_ref().unwrap().renames[0].resolved_stem,
+        "IMG1_2"
+    );
+
+    // Reveal handled items, verify IMG3 is Mark::Trash, re-mark IMG3 as Keep and execute!
+    app2.apply_widget(WidgetEvent::IngestToggleShowHandled);
+    let idx_img3 = app2
+        .ingest_state()
+        .unwrap()
+        .photos
+        .iter()
+        .position(|p| p.stem == "IMG3")
+        .unwrap();
+    assert_eq!(
+        app2.ingest_state().unwrap().photos[idx_img3].mark,
+        Mark::Trash
+    );
+    app2.apply_widget(WidgetEvent::GridClickPhoto(idx_img3));
+    app2.apply_action(Action::SetMark(Mark::Keep));
+    app2.apply_action(Action::Execute);
+    app2.apply_widget(WidgetEvent::IngestConfirmExecute);
+    wait_exec(&mut app2);
+
+    let shoot_dir = lib.join("2026/2026-12-22");
+    assert!(shoot_dir.join("selected/IMG1.JPG").exists());
+    assert!(shoot_dir.join("selected/IMG3.JPG").exists());
+    assert!(shoot_dir.join("rejected/IMG2.JPG").exists());
+    assert!(shoot_dir.join("IMG4.JPG").exists());
+    assert!(shoot_dir.join("IMG5.JPG").exists());
+    assert!(shoot_dir.join("IMG1_2.JPG").exists());
+    assert_eq!(
+        std::fs::read(shoot_dir.join("IMG1_2.JPG")).unwrap(),
+        img1_rollover
+    );
+
+    // Session 3: wipe ingest_history.json completely and add a rollover IMG2 colliding with rejected/IMG2.JPG.
+    std::fs::remove_file(&history_path).unwrap();
+    let img2_rollover = make_exif_jpeg(40, 16, "2026:12:22 10:00:00");
+    write_file(&card.join("DCIM/102_FUJI/IMG2.JPG"), &img2_rollover);
+
+    let mut app3 = IvApp::new_headless(None, cfg, None, cache_path);
+    app3.open_ingest(Some(card));
+    let plan3 = app3.ingest_state().unwrap().plan.as_ref().unwrap();
+    // On-disk 4-slot check recognizes all 6 existing photos (including IMG1_2.JPG!) as already_present!
+    assert_eq!(plan3.excluded_handled_count, 0);
+    assert_eq!(plan3.already_present_count, 6);
+    assert_eq!(plan3.total_items_to_copy, 1);
+    assert_eq!(plan3.renames.len(), 1);
+    assert_eq!(plan3.renames[0].resolved_stem, "IMG2_2");
+}

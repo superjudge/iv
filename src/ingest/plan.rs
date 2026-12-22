@@ -93,6 +93,7 @@ pub struct PlannedIngestFile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedIngestItem {
     pub item_id: String,
+    pub fingerprint: String,
     pub original_stem: String,
     pub resolved_stem: String,
     pub slot: FolderSlot,
@@ -151,6 +152,7 @@ pub struct IngestPlan {
     pub total_bytes_to_copy: u64,
     pub available_bytes: Option<u64>,
     pub already_present_count: usize,
+    pub excluded_handled_count: usize,
     pub trash_skipped_count: usize,
     pub mtime_fallback_count: usize,
     pub renames: Vec<IngestRename>,
@@ -214,12 +216,56 @@ pub fn plan_ingest_with_options(
     )
 }
 
+/// Builds a dry-run [`IngestPlan`] incorporating staged drafts and excluded already-handled IDs.
+pub fn plan_ingest_with_drafts_and_exclusions(
+    scan: &IngestScan,
+    target_root_name: &str,
+    target_root_path: &Path,
+    drafts: &BTreeMap<String, IngestItemDraft>,
+    excluded_item_ids: &HashSet<String>,
+) -> IngestPlan {
+    let fallback_today = Local::now().date_naive();
+    let avail = available_disk_bytes(target_root_path);
+    plan_ingest_with_drafts_exclusions_and_options(
+        scan,
+        target_root_name,
+        target_root_path,
+        drafts,
+        excluded_item_ids,
+        fallback_today,
+        avail,
+    )
+}
+
 /// Builds a dry-run [`IngestPlan`] with staged drafts, explicit fallback date, and free-space budget.
 pub fn plan_ingest_with_drafts_and_options(
     scan: &IngestScan,
     target_root_name: &str,
     target_root_path: &Path,
     drafts: &BTreeMap<String, IngestItemDraft>,
+    fallback_today: NaiveDate,
+    available_bytes: Option<u64>,
+) -> IngestPlan {
+    let empty_excluded = HashSet::new();
+    plan_ingest_with_drafts_exclusions_and_options(
+        scan,
+        target_root_name,
+        target_root_path,
+        drafts,
+        &empty_excluded,
+        fallback_today,
+        available_bytes,
+    )
+}
+
+/// Builds a dry-run [`IngestPlan`] with staged drafts, history exclusions, explicit fallback date,
+/// and free-space budget.
+pub fn plan_ingest_with_drafts_exclusions_and_options(
+    scan: &IngestScan,
+    target_root_name: &str,
+    target_root_path: &Path,
+    drafts: &BTreeMap<String, IngestItemDraft>,
+    excluded_item_ids: &HashSet<String>,
     fallback_today: NaiveDate,
     available_bytes: Option<u64>,
 ) -> IngestPlan {
@@ -232,6 +278,7 @@ pub fn plan_ingest_with_drafts_and_options(
         total_bytes_to_copy: 0,
         available_bytes,
         already_present_count: 0,
+        excluded_handled_count: 0,
         trash_skipped_count: 0,
         mtime_fallback_count: 0,
         renames: Vec::new(),
@@ -249,6 +296,10 @@ pub fn plan_ingest_with_drafts_and_options(
 
     let mut groups: BTreeMap<NaiveDate, Vec<&IngestItem>> = BTreeMap::new();
     for item in &scan.items {
+        if excluded_item_ids.contains(&item.id) {
+            plan.excluded_handled_count += 1;
+            continue;
+        }
         let date = item.capture_date(fallback_today);
         groups.entry(date).or_default().push(item);
     }
@@ -292,6 +343,7 @@ pub fn plan_ingest_with_drafts_and_options(
                 plan.trash_skipped_count += 1;
                 planned_shoot.items.push(PlannedIngestItem {
                     item_id: item.id.clone(),
+                    fingerprint: item.fingerprint.clone(),
                     original_stem: item.stem.clone(),
                     resolved_stem: item.stem.clone(),
                     slot: FolderSlot::Trash,
@@ -494,6 +546,7 @@ fn plan_item_in_shoot(
     if all_identical_on_disk {
         return PlannedIngestItem {
             item_id: item.id.clone(),
+            fingerprint: item.fingerprint.clone(),
             original_stem: item.stem.clone(),
             resolved_stem: item.stem.clone(),
             slot,
@@ -512,20 +565,53 @@ fn plan_item_in_shoot(
         let mut suffix = 2u32;
         loop {
             let candidate_stem = format!("{}_{suffix}", item.stem);
-            let clear = members.iter().all(|(file, _)| {
+            let reserved_conflict = members.iter().any(|(file, _)| {
                 let candidate_name =
                     make_filename(&candidate_stem, file_ext_preserving_case(&file.file_name));
-                let lower = candidate_name.to_ascii_lowercase();
-                !reserved_names.contains(&lower) && !existing_files.contains_key(&lower)
+                reserved_names.contains(&candidate_name.to_ascii_lowercase())
             });
-            if clear {
-                renames.push(IngestRename {
-                    shoot_rel_path: shoot_rel_path.to_string(),
-                    original_stem: item.stem.clone(),
-                    resolved_stem: candidate_stem.clone(),
-                    reason: collision_reason,
+            if !reserved_conflict {
+                let matches_existing_disambiguated = members.iter().all(|(file, _)| {
+                    let candidate_name =
+                        make_filename(&candidate_stem, file_ext_preserving_case(&file.file_name));
+                    let lower = candidate_name.to_ascii_lowercase();
+                    existing_files.get(&lower).is_some_and(|existing_path| {
+                        files_have_identical_content(file, existing_path)
+                    })
                 });
-                break candidate_stem;
+                if matches_existing_disambiguated {
+                    return PlannedIngestItem {
+                        item_id: item.id.clone(),
+                        fingerprint: item.fingerprint.clone(),
+                        original_stem: item.stem.clone(),
+                        resolved_stem: candidate_stem,
+                        slot,
+                        mark,
+                        edit,
+                        capture_time: item.capture_time,
+                        exif: item.exif.clone(),
+                        date_source: item.date_source,
+                        files_to_copy: Vec::new(),
+                        already_present: true,
+                        skipped_trash: false,
+                    };
+                }
+
+                let clear = members.iter().all(|(file, _)| {
+                    let candidate_name =
+                        make_filename(&candidate_stem, file_ext_preserving_case(&file.file_name));
+                    let lower = candidate_name.to_ascii_lowercase();
+                    !existing_files.contains_key(&lower)
+                });
+                if clear {
+                    renames.push(IngestRename {
+                        shoot_rel_path: shoot_rel_path.to_string(),
+                        original_stem: item.stem.clone(),
+                        resolved_stem: candidate_stem.clone(),
+                        reason: collision_reason,
+                    });
+                    break candidate_stem;
+                }
             }
             suffix += 1;
         }
@@ -551,6 +637,7 @@ fn plan_item_in_shoot(
 
     PlannedIngestItem {
         item_id: item.id.clone(),
+        fingerprint: item.fingerprint.clone(),
         original_stem: item.stem.clone(),
         resolved_stem,
         slot,
@@ -861,5 +948,55 @@ mod tests {
         // Because the first DUP was Trash-skipped, the second DUP keeps its original name!
         assert!(plan.renames.is_empty());
         assert_eq!(plan.total_files_to_copy, 1);
+    }
+
+    #[test]
+    fn exclusions_hide_handled_items_and_cleared_cache_recognizes_disambiguated_on_disk_files() {
+        let dir = TempDir::new().unwrap();
+        let card = dir.path().join("CARD");
+        let lib = dir.path().join("LIB");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let jpg_orig = make_exif_jpeg(16, 16, "2026:12:22 08:00:00");
+        let jpg_rollover_saved = make_exif_jpeg(24, 16, "2026:12:22 09:00:00");
+        let jpg_rollover_new = make_exif_jpeg(32, 16, "2026:12:22 10:00:00");
+
+        write_file(&card.join("DCIM/100_FUJI/IMG.JPG"), &jpg_orig);
+        write_file(&card.join("DCIM/101_FUJI/IMG.JPG"), &jpg_rollover_saved);
+        write_file(&card.join("DCIM/102_FUJI/IMG.JPG"), &jpg_rollover_new);
+
+        // Existing files across different slots, including previously disambiguated IMG_2.JPG!
+        write_file(&lib.join("2026/2026-12-22/trash/IMG.JPG"), &jpg_orig);
+        write_file(
+            &lib.join("2026/2026-12-22/selected/IMG_2.JPG"),
+            &jpg_rollover_saved,
+        );
+
+        let scan = MountedIngestSource::new(card).scan().unwrap();
+        let fallback = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+
+        // With empty exclusions (cleared cache), 4-slot check skips IMG (in trash/) and IMG_2 (in selected/)!
+        let plan_cleared =
+            plan_ingest_with_options(&scan, "Main", &lib, fallback, Some(100_000_000));
+        assert_eq!(plan_cleared.already_present_count, 2);
+        assert_eq!(plan_cleared.total_items_to_copy, 1);
+        assert_eq!(plan_cleared.renames.len(), 1);
+        assert_eq!(plan_cleared.renames[0].resolved_stem, "IMG_3");
+
+        // With exclusions active, handled item is excluded before planning.
+        let mut excluded = HashSet::new();
+        excluded.insert("dcim/100_fuji/img".to_string());
+        let plan_excl = plan_ingest_with_drafts_exclusions_and_options(
+            &scan,
+            "Main",
+            &lib,
+            &BTreeMap::new(),
+            &excluded,
+            fallback,
+            Some(100_000_000),
+        );
+        assert_eq!(plan_excl.excluded_handled_count, 1);
+        assert_eq!(plan_excl.already_present_count, 1);
+        assert_eq!(plan_excl.total_items_to_copy, 1);
     }
 }

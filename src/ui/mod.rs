@@ -26,8 +26,11 @@ use crate::config::{Config, load_or_init_config};
 use crate::decode::cache::DecodeCache;
 use crate::decode::{DecodedImage, ExifHeader, read_exif_header};
 use crate::histogram::{HistogramData, HistogramMode, compute_auto_levels, compute_histogram};
-use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest};
-use crate::ingest::plan::{online_ingest_roots, plan_ingest_with_drafts};
+use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest_with_history};
+use crate::ingest::history::{
+    IngestDisposition, ingest_history_path_for_cache, load_ingest_history, match_scan_history,
+};
+use crate::ingest::plan::{online_ingest_roots, plan_ingest_with_drafts_and_exclusions};
 use crate::ingest::{IngestScan, IngestSource, MountedIngestSource};
 use crate::model::EditParams;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
@@ -100,9 +103,15 @@ struct ExecuteWorker {
     done_rx: Option<crossbeam_channel::Receiver<(Shoot, Result<ExecuteSummary, String>)>>,
 }
 
+type IngestScanResult = (
+    PathBuf,
+    Result<IngestScan, String>,
+    std::collections::BTreeMap<String, IngestDisposition>,
+);
+
 #[derive(Default)]
 struct IngestWorker {
-    scan_rx: Option<crossbeam_channel::Receiver<(PathBuf, Result<IngestScan, String>)>>,
+    scan_rx: Option<crossbeam_channel::Receiver<IngestScanResult>>,
     exec_handle: Option<std::thread::JoinHandle<()>>,
     progress_rx: Option<crossbeam_channel::Receiver<IngestProgress>>,
     done_rx: Option<crossbeam_channel::Receiver<Result<IngestSummary, String>>>,
@@ -124,6 +133,7 @@ pub struct IvApp {
     config_path: PathBuf,
     has_real_config_path: bool,
     library_cache_path: PathBuf,
+    ingest_history_path: PathBuf,
     library_rx: Option<crossbeam_channel::Receiver<Vec<LibraryDriveState>>>,
     session: UiSession,
     decode_cache: DecodeCache,
@@ -245,10 +255,12 @@ impl IvApp {
             decode_cache.set_repaint_callback(Arc::new(move || ctx_wake.request_repaint()));
         }
 
+        let ingest_history_path = ingest_history_path_for_cache(&library_cache_path);
         let mut app = Self {
             config_path,
             has_real_config_path,
             library_cache_path,
+            ingest_history_path,
             library_rx: None,
             session,
             decode_cache,
@@ -606,13 +618,14 @@ impl IvApp {
 
         if let Some(rx) = &self.ingest_worker.scan_rx {
             match rx.try_recv() {
-                Ok((src_path, res)) => {
+                Ok((src_path, res, handled)) => {
                     self.ingest_worker.scan_rx = None;
                     let online = online_ingest_roots(&self.session.config().library_roots);
                     effects.merge(self.session.adopt_ingest_scan(
                         &src_path,
                         res,
                         online,
+                        handled,
                         Instant::now(),
                     ));
                     updated = true;
@@ -865,14 +878,26 @@ impl IvApp {
             return;
         };
 
+        let history_path = self.ingest_history_path.clone();
         // Run scan synchronously in headless mode for deterministic tests; background thread in GUI.
         if self.egui_ctx.is_none() {
             let res = MountedIngestSource::new(src_path.clone())
                 .scan()
                 .map_err(|e| e.to_string());
-            let fx = self
-                .session
-                .adopt_ingest_scan(&src_path, res, online_roots, Instant::now());
+            let handled = res
+                .as_ref()
+                .map(|scan| {
+                    let history = load_ingest_history(&history_path);
+                    match_scan_history(scan, &history)
+                })
+                .unwrap_or_default();
+            let fx = self.session.adopt_ingest_scan(
+                &src_path,
+                res,
+                online_roots,
+                handled,
+                Instant::now(),
+            );
             self.run_effects(fx);
             return;
         }
@@ -886,7 +911,14 @@ impl IvApp {
                 let res = MountedIngestSource::new(src_path.clone())
                     .scan()
                     .map_err(|e| e.to_string());
-                let _ = tx.send((src_path, res));
+                let handled = res
+                    .as_ref()
+                    .map(|scan| {
+                        let history = load_ingest_history(&history_path);
+                        match_scan_history(scan, &history)
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send((src_path, res, handled));
                 if let Some(c) = ctx {
                     c.request_repaint();
                 }
@@ -901,7 +933,14 @@ impl IvApp {
             return;
         };
         let drafts = ing.drafts();
-        let plan = plan_ingest_with_drafts(scan, target_root_name, target_root_path, &drafts);
+        let excluded = ing.excluded_item_ids();
+        let plan = plan_ingest_with_drafts_and_exclusions(
+            scan,
+            target_root_name,
+            target_root_path,
+            &drafts,
+            &excluded,
+        );
         self.session.adopt_ingest_plan(plan);
     }
 
@@ -919,6 +958,7 @@ impl IvApp {
         };
 
         let ctx = self.egui_ctx.clone();
+        let history_path = self.ingest_history_path.clone();
         let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         self.ingest_worker.progress_rx = Some(prog_rx);
@@ -931,7 +971,8 @@ impl IvApp {
                 let (fwd_tx, fwd_rx) = crossbeam_channel::unbounded::<IngestProgress>();
                 let source = MountedIngestSource::new(src_path);
                 let worker = std::thread::spawn(move || {
-                    execute_ingest(&source, &plan, Some(fwd_tx)).map_err(|e| e.to_string())
+                    execute_ingest_with_history(&source, &plan, Some(fwd_tx), Some(&history_path))
+                        .map_err(|e| e.to_string())
                 });
                 while let Ok(p) = fwd_rx.recv() {
                     let _ = prog_tx.send(p);
@@ -1292,6 +1333,9 @@ impl IvApp {
                         IngestViewAction::CancelDiscard => {
                             self.apply_widget(WidgetEvent::IngestCancelDiscard);
                         }
+                        IngestViewAction::ToggleShowHandled => {
+                            self.apply_widget(WidgetEvent::IngestToggleShowHandled);
+                        }
                     }
                 }
                 if show_empty {
@@ -1427,12 +1471,24 @@ impl IvApp {
                     self.apply_widget(WidgetEvent::SetEdit(draft_edit));
                 }
             } else {
+                let empty_msg = if let Some(ing) = self.session.ingest()
+                    && !ing.photos.is_empty()
+                    && !ing.show_handled
+                    && ing.handled_count() > 0
+                {
+                    format!(
+                        "All {} photo(s) on this source were already handled — click \"Show handled\" to reveal them",
+                        ing.handled_count()
+                    )
+                } else {
+                    "No photos in current view".to_string()
+                };
                 let rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(rect, 0.0, CANVAS_BG);
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    "No photos in current view",
+                    empty_msg,
                     egui::FontId::proportional(15.0),
                     TEXT_PLACEHOLDER,
                 );
