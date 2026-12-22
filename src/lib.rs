@@ -5,6 +5,7 @@ pub mod export;
 pub(crate) mod fs_atomic;
 pub mod gpu;
 pub mod histogram;
+pub mod ingest;
 pub mod model;
 pub mod shoot;
 #[cfg(test)]

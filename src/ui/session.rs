@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 use crate::config::Config;
 use crate::decode::ExifHeader;
 use crate::histogram::HistogramMode;
+use crate::ingest::IngestScan;
+use crate::ingest::execute::{IngestProgress, IngestSummary};
+use crate::ingest::plan::{IngestPlan, IngestTargetRoot, default_ingest_root_index};
 use crate::model::{
     EditParams, Mark, apply_aspect_preset, apply_rotate_90_step, clamp_crop_to_rotated_bounds,
     rotated_aspect,
@@ -105,10 +108,21 @@ impl CacheSync {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionCommand {
     FlushManifest,
-    OpenTarget { path: PathBuf, hide_sidebar: bool },
+    OpenTarget {
+        path: PathBuf,
+        hide_sidebar: bool,
+    },
+    OpenIngest {
+        path: Option<PathBuf>,
+    },
+    ReplanIngest {
+        target_root_name: String,
+        target_root_path: PathBuf,
+    },
     ReloadCurrent,
     StartLibraryScan,
     StartExecute,
+    StartIngestExecute,
     ComputeAutoLevels,
     CloseWindow,
 }
@@ -140,6 +154,12 @@ pub enum WidgetEvent {
     RequestAutoLevels,
     CloseHistogram,
     SetEdit(EditParams),
+    IngestSelectRoot(usize),
+    IngestOpenPlanModal,
+    IngestConfirmExecute,
+    IngestCancelPlanModal,
+    IngestClose,
+    IngestOpenResultShoot(PathBuf),
 }
 
 /// Coalesced side-effect bundle returned by every [`UiSession`] transition.
@@ -293,6 +313,57 @@ struct ExecuteUiState {
     pending_count: usize,
 }
 
+/// Pure session state for the active **Ingest** view.
+#[derive(Debug, Clone)]
+pub struct IngestSessionState {
+    pub source_path: Option<PathBuf>,
+    pub source_label: String,
+    pub scanning: bool,
+    pub scan: Option<IngestScan>,
+    pub scan_error: Option<String>,
+    pub online_roots: Vec<IngestTargetRoot>,
+    pub selected_root_idx: Option<usize>,
+    pub plan: Option<IngestPlan>,
+    pub plan_modal_open: bool,
+    pub executing: bool,
+    pub progress: Option<IngestProgress>,
+    pub last_summary: Option<IngestSummary>,
+    pub last_error: Option<String>,
+}
+
+impl IngestSessionState {
+    fn new(source_path: Option<PathBuf>) -> Self {
+        let source_label = source_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string_lossy().into_owned())
+            .or_else(|| source_path.as_ref().map(|p| p.display().to_string()))
+            .unwrap_or_default();
+        let scanning = source_path.is_some();
+        Self {
+            source_path,
+            source_label,
+            scanning,
+            scan: None,
+            scan_error: None,
+            online_roots: Vec::new(),
+            selected_root_idx: None,
+            plan: None,
+            plan_modal_open: false,
+            executing: false,
+            progress: None,
+            last_summary: None,
+            last_error: None,
+        }
+    }
+
+    pub fn selected_root(&self) -> Option<&IngestTargetRoot> {
+        self.selected_root_idx
+            .and_then(|idx| self.online_roots.get(idx))
+    }
+}
+
 /// Pure, in-process UI session owning the active `Shoot`, `Mode`, `Filter`, focus arbitration,
 /// sidebar/grid/help/histogram toggle state, and stateless-mode `KeyRouter`.
 pub struct UiSession {
@@ -315,6 +386,7 @@ pub struct UiSession {
     last_edit_at: Option<Instant>,
     status_message: Option<(String, Instant)>,
     execute: ExecuteUiState,
+    ingest: Option<IngestSessionState>,
     library_scanning: bool,
     lazy_exif_checked: HashSet<String>,
 }
@@ -355,6 +427,7 @@ impl UiSession {
             last_edit_at: None,
             status_message: None,
             execute: ExecuteUiState::default(),
+            ingest: None,
             library_scanning: false,
             lazy_exif_checked: HashSet::new(),
         };
@@ -416,6 +489,18 @@ impl UiSession {
 
     pub fn library_scanning(&self) -> bool {
         self.library_scanning
+    }
+
+    pub fn ingest(&self) -> Option<&IngestSessionState> {
+        self.ingest.as_ref()
+    }
+
+    pub fn ingest_open(&self) -> bool {
+        self.ingest.is_some()
+    }
+
+    pub fn ingest_executing(&self) -> bool {
+        self.ingest.as_ref().is_some_and(|s| s.executing)
     }
 
     pub fn is_exif_checked(&self, key: &str) -> bool {
@@ -860,6 +945,11 @@ impl UiSession {
                     self.mode = Mode::Normal;
                     self.key_router.clear_pending_input();
                 }
+                _ if self.ingest.as_ref().is_some_and(|s| s.plan_modal_open) => {
+                    if let Some(ing) = &mut self.ingest {
+                        ing.plan_modal_open = false;
+                    }
+                }
                 FocusOwner::Crop => {
                     if self.sidebar.focused {
                         self.sidebar.focused = false;
@@ -914,9 +1004,14 @@ impl UiSession {
             Action::OpenPath(path) => {
                 self.request_open_target(path, false, ctx.now, &mut effects);
             }
+            Action::OpenIngest(path) => {
+                self.request_open_ingest(path, ctx.now, &mut effects);
+            }
             Action::Quit => {
                 if self.execute.in_flight {
                     self.set_status("Execute in progress; please wait…", ctx.now);
+                } else if self.ingest_executing() {
+                    self.set_status("Ingest in progress; please wait…", ctx.now);
                 } else {
                     effects.push_command(SessionCommand::FlushManifest);
                     effects.push_command(SessionCommand::CloseWindow);
@@ -1153,6 +1248,62 @@ impl UiSession {
             }
             WidgetEvent::SetEdit(edit) => {
                 self.set_active_edit_direct(edit, now);
+            }
+            WidgetEvent::IngestSelectRoot(idx) => {
+                if let Some(ing) = &mut self.ingest
+                    && !ing.executing
+                    && idx < ing.online_roots.len()
+                {
+                    ing.selected_root_idx = Some(idx);
+                    let root = &ing.online_roots[idx];
+                    if ing.scan.is_some() {
+                        effects.push_command(SessionCommand::ReplanIngest {
+                            target_root_name: root.name.clone(),
+                            target_root_path: root.path.clone(),
+                        });
+                    }
+                }
+            }
+            WidgetEvent::IngestOpenPlanModal => {
+                self.open_ingest_plan_modal(now);
+            }
+            WidgetEvent::IngestConfirmExecute => {
+                if let Some(ing) = &mut self.ingest {
+                    if ing.executing {
+                        self.set_status("Ingest already in progress", now);
+                    } else if ing.plan.as_ref().is_some_and(IngestPlan::is_executable) {
+                        ing.plan_modal_open = false;
+                        ing.executing = true;
+                        ing.last_summary = None;
+                        ing.last_error = None;
+                        ing.progress = Some(IngestProgress {
+                            stage: "Starting copy…".to_string(),
+                            completed: 0,
+                            total: ing.plan.as_ref().map_or(0, |p| p.total_files_to_copy),
+                        });
+                        effects.push_command(SessionCommand::StartIngestExecute);
+                    }
+                }
+            }
+            WidgetEvent::IngestCancelPlanModal => {
+                if let Some(ing) = &mut self.ingest {
+                    ing.plan_modal_open = false;
+                }
+            }
+            WidgetEvent::IngestClose => {
+                if self.ingest_executing() {
+                    self.set_status("Ingest in progress; please wait…", now);
+                } else {
+                    self.ingest = None;
+                    effects.repaint = true;
+                }
+            }
+            WidgetEvent::IngestOpenResultShoot(path) => {
+                if self.ingest_executing() {
+                    self.set_status("Ingest in progress; please wait…", now);
+                } else {
+                    self.request_open_target(path, false, now, &mut effects);
+                }
             }
         }
 
@@ -1542,6 +1693,7 @@ impl UiSession {
 
         self.shoot = Some(shoot);
         self.active_idx = selected_idx;
+        self.ingest = None;
         self.sidebar.focused = false;
         if hide_sidebar {
             self.sidebar.open = false;
@@ -1823,11 +1975,204 @@ impl UiSession {
             self.report_open_blocked(now);
             return;
         }
+        if self.ingest_executing() {
+            self.set_status(
+                "Ingest in progress; wait for completion before switching shoots",
+                now,
+            );
+            return;
+        }
         effects.push_command(SessionCommand::FlushManifest);
         effects.push_command(SessionCommand::OpenTarget { path, hide_sidebar });
     }
 
+    fn request_open_ingest(
+        &mut self,
+        path: Option<PathBuf>,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        if self.execute.in_flight {
+            self.set_status(
+                "Execute in progress; wait for completion before opening Ingest",
+                now,
+            );
+            return;
+        }
+        if self.ingest_executing() {
+            self.set_status("Ingest in progress; please wait…", now);
+            return;
+        }
+        effects.push_command(SessionCommand::FlushManifest);
+        self.help_open = false;
+        self.exit_crop_mode();
+        self.sidebar.focused = false;
+        if path.is_some() {
+            self.sidebar.open = false;
+        }
+        self.ingest = Some(IngestSessionState::new(path.clone()));
+        effects.push_command(SessionCommand::OpenIngest { path });
+        effects.repaint = true;
+    }
+
+    fn open_ingest_plan_modal(&mut self, now: Instant) {
+        let state = match self.ingest.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        if state.executing {
+            self.set_status("Ingest already in progress", now);
+            return;
+        }
+        if state.scanning {
+            self.set_status("Still scanning ingest source…", now);
+            return;
+        }
+        if state.scan.is_none() {
+            self.set_status("No ingest source scanned yet", now);
+            return;
+        }
+        if state.plan.is_none() {
+            self.set_status("Select an online Library Root to build an Ingest Plan", now);
+            return;
+        }
+        state.plan_modal_open = true;
+    }
+
+    /// Updates online target **Library Roots** when opening **Ingest** without a source path yet.
+    pub fn set_ingest_online_roots(&mut self, online_roots: Vec<IngestTargetRoot>) {
+        if let Some(ing) = &mut self.ingest {
+            let selected = default_ingest_root_index(&online_roots);
+            ing.online_roots = online_roots;
+            ing.selected_root_idx = selected;
+        }
+    }
+
+    /// Adopts the result of scanning an **Ingest Source** and schedules planning when a target root is online.
+    pub fn adopt_ingest_scan(
+        &mut self,
+        source_path: &Path,
+        result: Result<IngestScan, String>,
+        online_roots: Vec<IngestTargetRoot>,
+        now: Instant,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let Some(ing) = &mut self.ingest else {
+            return effects;
+        };
+        if ing.source_path.as_deref() != Some(source_path) {
+            return effects;
+        }
+        ing.scanning = false;
+        ing.online_roots = online_roots;
+        ing.selected_root_idx = default_ingest_root_index(&ing.online_roots);
+        ing.plan = None;
+        ing.plan_modal_open = false;
+        ing.last_summary = None;
+        ing.last_error = None;
+
+        match result {
+            Ok(scan) => {
+                ing.source_label = scan.source_label.clone();
+                ing.scan_error = None;
+                let selected_root = ing
+                    .selected_root_idx
+                    .and_then(|idx| ing.online_roots.get(idx))
+                    .map(|r| (r.name.clone(), r.path.clone()));
+                ing.scan = Some(scan);
+                if let Some((target_root_name, target_root_path)) = selected_root {
+                    effects.push_command(SessionCommand::ReplanIngest {
+                        target_root_name,
+                        target_root_path,
+                    });
+                } else {
+                    self.set_status("No online Library Root configured for Ingest", now);
+                }
+            }
+            Err(err) => {
+                ing.scan = None;
+                ing.scan_error = Some(err.clone());
+                self.set_status(format!("Ingest scan failed: {err}"), now);
+            }
+        }
+        effects.repaint = true;
+        effects
+    }
+
+    /// Adopts a newly computed dry-run [`IngestPlan`].
+    pub fn adopt_ingest_plan(&mut self, plan: IngestPlan) {
+        if let Some(ing) = &mut self.ingest {
+            ing.plan = Some(plan);
+        }
+    }
+
+    /// Updates live copy progress for the active **Ingest** execution.
+    pub fn update_ingest_progress(&mut self, progress: IngestProgress) -> SessionEffects {
+        if let Some(ing) = &mut self.ingest {
+            ing.progress = Some(progress);
+        }
+        SessionEffects {
+            repaint: true,
+            ..Default::default()
+        }
+    }
+
+    /// Adopts completion of an **Ingest** copy run, refreshing the library sidebar and replanning.
+    pub fn adopt_ingest_completion(
+        &mut self,
+        result: Result<IngestSummary, String>,
+        now: Instant,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let Some(ing) = &mut self.ingest else {
+            return effects;
+        };
+        ing.executing = false;
+        ing.progress = None;
+
+        match result {
+            Ok(summary) => {
+                let copied = summary.files_copied;
+                let errors = summary.errors.len();
+                let selected_root = ing
+                    .selected_root()
+                    .map(|r| (r.name.clone(), r.path.clone()));
+                ing.last_summary = Some(summary);
+                ing.last_error = None;
+                if errors == 0 {
+                    self.set_status(format!("Ingest complete: copied {copied} file(s)"), now);
+                } else {
+                    self.set_status(
+                        format!("Ingest finished with {errors} error(s) ({copied} copied)"),
+                        now,
+                    );
+                }
+                if copied > 0 {
+                    if !self.config.library_roots.is_empty() {
+                        effects.push_command(SessionCommand::StartLibraryScan);
+                    }
+                    if let Some((target_root_name, target_root_path)) = selected_root {
+                        effects.push_command(SessionCommand::ReplanIngest {
+                            target_root_name,
+                            target_root_path,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                ing.last_error = Some(err.clone());
+                self.set_status(format!("Ingest failed: {err}"), now);
+            }
+        }
+        effects.repaint = true;
+        effects
+    }
+
     fn request_execute(&mut self, now: Instant, effects: &mut SessionEffects) {
+        if self.ingest.is_some() {
+            self.open_ingest_plan_modal(now);
+            return;
+        }
         if self.execute.in_flight {
             self.set_status("Execute already in progress", now);
             return;
@@ -1843,6 +2188,10 @@ impl UiSession {
     fn request_reload(&mut self, now: Instant, effects: &mut SessionEffects) {
         if self.execute.in_flight {
             self.set_status("Execute in progress", now);
+            return;
+        }
+        if self.ingest_executing() {
+            self.set_status("Ingest in progress", now);
             return;
         }
         effects.push_command(SessionCommand::ReloadCurrent);
@@ -2946,6 +3295,7 @@ mod tests {
         lib_cfg.library_roots.push(crate::config::LibraryRoot {
             name: "Lib".into(),
             path: PathBuf::from("/lib"),
+            ingest_default: false,
         });
         let fx_lib = s.apply_reload_result(Some((lib_cfg, None)), None, now);
         assert!(fx_lib.commands.contains(&SessionCommand::StartLibraryScan));
@@ -3468,5 +3818,120 @@ mod tests {
         s.handle_key_event(key("Escape"), ctx);
         assert_eq!(s.mode(), Mode::Normal);
         assert!(s.sidebar_focused());
+    }
+
+    #[test]
+    fn ingest_session_handles_open_replan_modal_escape_and_execute_guards() {
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let mut cfg = Config::default();
+        cfg.library_roots.push(crate::config::LibraryRoot {
+            name: "Current".into(),
+            path: PathBuf::from("/mnt/current"),
+            ingest_default: true,
+        });
+        let mut s = UiSession::new(cfg, None, Vec::new(), true);
+
+        let card = PathBuf::from("/mnt/sd");
+        let fx_open = s.apply_action(Action::OpenIngest(Some(card.clone())), ctx);
+        assert!(s.ingest_open());
+        assert!(!s.sidebar_open());
+        assert!(fx_open.commands.contains(&SessionCommand::OpenIngest {
+            path: Some(card.clone()),
+        }));
+
+        let roots = vec![
+            IngestTargetRoot {
+                config_index: 0,
+                name: "Archive".into(),
+                path: PathBuf::from("/mnt/archive"),
+                ingest_default: false,
+            },
+            IngestTargetRoot {
+                config_index: 1,
+                name: "Current".into(),
+                path: PathBuf::from("/mnt/current"),
+                ingest_default: true,
+            },
+        ];
+        let scan = IngestScan {
+            source_label: "sd".into(),
+            source_root: Some(card.clone()),
+            items: Vec::new(),
+            video_count: 1,
+            video_examples: vec!["CLIP.MOV".into()],
+        };
+        let fx_scan = s.adopt_ingest_scan(&card, Ok(scan), roots, now);
+        assert_eq!(s.ingest().unwrap().selected_root_idx, Some(1));
+        assert!(fx_scan.commands.contains(&SessionCommand::ReplanIngest {
+            target_root_name: "Current".into(),
+            target_root_path: PathBuf::from("/mnt/current"),
+        }));
+
+        // Switching target root emits ReplanIngest.
+        let fx_switch = s.apply_widget(WidgetEvent::IngestSelectRoot(0), now);
+        assert_eq!(s.ingest().unwrap().selected_root_idx, Some(0));
+        assert!(fx_switch.commands.contains(&SessionCommand::ReplanIngest {
+            target_root_name: "Archive".into(),
+            target_root_path: PathBuf::from("/mnt/archive"),
+        }));
+
+        // Adopt an executable plan, open modal via :execute, close via Escape.
+        s.adopt_ingest_plan(IngestPlan {
+            target_root_name: "Archive".into(),
+            target_root_path: PathBuf::from("/mnt/archive"),
+            shoots: Vec::new(),
+            total_items_to_copy: 1,
+            total_files_to_copy: 1,
+            total_bytes_to_copy: 100,
+            available_bytes: Some(10_000),
+            already_present_count: 0,
+            mtime_fallback_count: 0,
+            renames: Vec::new(),
+            video_count: 1,
+            video_examples: vec!["CLIP.MOV".into()],
+            refusals: Vec::new(),
+        });
+        let _ = s.apply_action(Action::Execute, ctx);
+        assert!(s.ingest().unwrap().plan_modal_open);
+        let _ = s.apply_action(Action::ExitToNormal, ctx);
+        assert!(!s.ingest().unwrap().plan_modal_open);
+
+        // Confirm starts ingest execution and blocks Quit / Reload / OpenPath / IngestClose.
+        let _ = s.apply_widget(WidgetEvent::IngestOpenPlanModal, now);
+        let fx_exec = s.apply_widget(WidgetEvent::IngestConfirmExecute, now);
+        assert!(s.ingest_executing());
+        assert!(
+            fx_exec
+                .commands
+                .contains(&SessionCommand::StartIngestExecute)
+        );
+
+        let fx_quit = s.apply_action(Action::Quit, ctx);
+        assert!(fx_quit.commands.is_empty());
+        let fx_reload = s.apply_action(Action::Reload, ctx);
+        assert!(fx_reload.commands.is_empty());
+        let _ = s.apply_widget(WidgetEvent::IngestClose, now);
+        assert!(s.ingest_open());
+
+        // Completion clears executing flag and triggers library scan + replan.
+        let fx_done = s.adopt_ingest_completion(
+            Ok(IngestSummary {
+                shoots_touched: vec![PathBuf::from("/mnt/archive/2026/2026-12-22")],
+                items_copied: 1,
+                files_copied: 1,
+                bytes_copied: 100,
+                skipped_existing: 0,
+                renamed: 0,
+                errors: Vec::new(),
+            }),
+            now,
+        );
+        assert!(!s.ingest_executing());
+        assert!(fx_done.commands.contains(&SessionCommand::StartLibraryScan));
+
+        // Closing Ingest succeeds now.
+        let _ = s.apply_widget(WidgetEvent::IngestClose, now);
+        assert!(!s.ingest_open());
     }
 }

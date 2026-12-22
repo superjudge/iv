@@ -463,6 +463,7 @@ fn toggling_sidebar_in_direct_mode_triggers_library_scan() {
         library_roots: vec![LibraryRoot {
             name: "2026".to_string(),
             path: root,
+            ingest_default: false,
         }],
         ..Default::default()
     };
@@ -854,6 +855,7 @@ fn grid_view_survives_external_deletion_rescan_and_smaller_shoot_switch() {
         library_roots: vec![crate::config::LibraryRoot {
             name: "Lib".to_string(),
             path: root,
+            ingest_default: false,
         }],
         ..Default::default()
     };

@@ -269,6 +269,7 @@ mod tests {
         let roots = vec![LibraryRoot {
             name: "2026".to_string(),
             path: root_path.clone(),
+            ingest_default: false,
         }];
 
         let states = scan_library(&roots, &cache_path);
@@ -332,6 +333,7 @@ mod tests {
         let roots = vec![LibraryRoot {
             name: "2025".to_string(),
             path: usb_root.clone(),
+            ingest_default: false,
         }];
 
         let online_states = scan_library(&roots, &cache_path);

@@ -24,11 +24,17 @@ impl Default for Config {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Named root directory (e.g. a year drive or USB mount) scanned in library mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryRoot {
     pub name: String,
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ingest_default: bool,
 }
 
 /// Supported image output formats for export presets.
@@ -273,6 +279,7 @@ pub fn starter_config_toml() -> String {
 # [[library_roots]]
 # name = "2026"
 # path = "/mnt/photos-2026"
+# ingest_default = true
 
 [ux]
 auto_advance_on_mark = true
@@ -596,5 +603,28 @@ quality = 85
         assert!(msg.contains("../selected"));
         assert_eq!(cfg.presets.len(), 2);
         assert_eq!(cfg.presets[0].name, "social");
+    }
+
+    #[test]
+    fn library_root_ingest_default_defaults_false_parses_true_and_omits_when_false() {
+        let toml_src = r#"
+[[library_roots]]
+name = "2025"
+path = "/mnt/photos-2025"
+
+[[library_roots]]
+name = "2026"
+path = "/mnt/photos-2026"
+ingest_default = true
+"#;
+        let cfg: Config = toml::from_str(toml_src).unwrap();
+        assert_eq!(cfg.library_roots.len(), 2);
+        assert!(!cfg.library_roots[0].ingest_default);
+        assert!(cfg.library_roots[1].ingest_default);
+
+        let json_false = serde_json::to_string(&cfg.library_roots[0]).unwrap();
+        assert!(!json_false.contains("ingest_default"));
+        let json_true = serde_json::to_string(&cfg.library_roots[1]).unwrap();
+        assert!(json_true.contains("\"ingest_default\":true"));
     }
 }

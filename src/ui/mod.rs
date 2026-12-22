@@ -1,5 +1,6 @@
 pub mod command;
 pub mod grid;
+pub mod ingest_view;
 mod input;
 pub mod keymap;
 pub mod overlays;
@@ -25,6 +26,9 @@ use crate::config::{Config, load_or_init_config};
 use crate::decode::cache::DecodeCache;
 use crate::decode::{DecodedImage, ExifHeader, read_exif_header};
 use crate::histogram::{HistogramData, HistogramMode, compute_auto_levels, compute_histogram};
+use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest};
+use crate::ingest::plan::{online_ingest_roots, plan_ingest};
+use crate::ingest::{IngestScan, IngestSource, MountedIngestSource};
 use crate::model::EditParams;
 use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
 use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
@@ -32,6 +36,7 @@ use crate::shoot::manifest::save_manifest_atomic;
 use crate::shoot::{PhotoItem, Shoot, open_shoot_fast, reconcile_shoot_in_place};
 
 use self::grid::{GridState, show_grid_view};
+use self::ingest_view::{IngestViewAction, show_ingest_view};
 use self::input::egui_key_to_ascii_char;
 use self::keymap::{Action, Filter, KeyEvent, Mode};
 use self::overlays::{
@@ -93,6 +98,14 @@ struct ExecuteWorker {
     done_rx: Option<crossbeam_channel::Receiver<(Shoot, Result<ExecuteSummary, String>)>>,
 }
 
+#[derive(Default)]
+struct IngestWorker {
+    scan_rx: Option<crossbeam_channel::Receiver<(PathBuf, Result<IngestScan, String>)>>,
+    exec_handle: Option<std::thread::JoinHandle<()>>,
+    progress_rx: Option<crossbeam_channel::Receiver<IngestProgress>>,
+    done_rx: Option<crossbeam_channel::Receiver<Result<IngestSummary, String>>>,
+}
+
 struct AppLaunchConfig<'a> {
     launch_target: Option<&'a Path>,
     config: Config,
@@ -117,6 +130,7 @@ pub struct IvApp {
     grid: GridState,
     histogram_cached: Option<(HistogramCacheKey, HistogramData)>,
     execute: ExecuteWorker,
+    ingest_worker: IngestWorker,
     exif_scan_generation: Arc<AtomicU64>,
     exif_scan_rx: Option<crossbeam_channel::Receiver<ExifScanBatch>>,
     last_window_title: String,
@@ -241,6 +255,7 @@ impl IvApp {
             grid: GridState::default(),
             histogram_cached: None,
             execute: ExecuteWorker::default(),
+            ingest_worker: IngestWorker::default(),
             exif_scan_generation: Arc::new(AtomicU64::new(1)),
             exif_scan_rx: None,
             last_window_title: "iv".to_string(),
@@ -308,6 +323,19 @@ impl IvApp {
 
     pub fn last_execute_summary(&self) -> Option<&ExecuteSummary> {
         self.session.execute_last_summary()
+    }
+
+    pub fn ingest_open(&self) -> bool {
+        self.session.ingest_open()
+    }
+
+    pub fn ingest_state(&self) -> Option<&self::session::IngestSessionState> {
+        self.session.ingest()
+    }
+
+    /// Opens the **Ingest** view for an optional mounted **Ingest Source** path.
+    pub fn open_ingest(&mut self, path: Option<PathBuf>) {
+        self.apply_action(Action::OpenIngest(path));
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -427,9 +455,19 @@ impl IvApp {
                 SessionCommand::OpenTarget { path, hide_sidebar } => {
                     self.open_target_with_sidebar(&path, hide_sidebar);
                 }
+                SessionCommand::OpenIngest { path } => {
+                    self.start_ingest_open(path);
+                }
+                SessionCommand::ReplanIngest {
+                    target_root_name,
+                    target_root_path,
+                } => {
+                    self.replan_ingest(&target_root_name, &target_root_path);
+                }
                 SessionCommand::ReloadCurrent => self.reload_current(),
                 SessionCommand::StartLibraryScan => self.start_library_scan(),
                 SessionCommand::StartExecute => self.start_execute(),
+                SessionCommand::StartIngestExecute => self.start_ingest_execute(),
                 SessionCommand::ComputeAutoLevels => self.compute_and_apply_auto_levels(),
                 SessionCommand::CloseWindow => {
                     if let Some(ctx) = &self.egui_ctx {
@@ -561,6 +599,54 @@ impl IvApp {
                 self.session
                     .adopt_execute_completion(outcome, Instant::now()),
             );
+            updated = true;
+        }
+
+        if let Some(rx) = &self.ingest_worker.scan_rx {
+            match rx.try_recv() {
+                Ok((src_path, res)) => {
+                    self.ingest_worker.scan_rx = None;
+                    let online = online_ingest_roots(&self.session.config().library_roots);
+                    effects.merge(self.session.adopt_ingest_scan(
+                        &src_path,
+                        res,
+                        online,
+                        Instant::now(),
+                    ));
+                    updated = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.ingest_worker.scan_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.ingest_worker.progress_rx {
+            while let Ok(progress) = rx.try_recv() {
+                effects.merge(self.session.update_ingest_progress(progress));
+                updated = true;
+            }
+        }
+
+        let ingest_done = self
+            .ingest_worker
+            .done_rx
+            .as_ref()
+            .and_then(|rx| match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("ingest worker disconnected".to_string()))
+                }
+                Err(TryRecvError::Empty) => None,
+            });
+        if let Some(res) = ingest_done {
+            if let Some(handle) = self.ingest_worker.exec_handle.take() {
+                let _ = handle.join();
+            }
+            self.ingest_worker.progress_rx = None;
+            self.ingest_worker.done_rx = None;
+            effects.merge(self.session.adopt_ingest_completion(res, Instant::now()));
             updated = true;
         }
 
@@ -769,6 +855,96 @@ impl IvApp {
         self.execute.handle = Some(handle);
     }
 
+    fn start_ingest_open(&mut self, path: Option<PathBuf>) {
+        let online_roots = online_ingest_roots(&self.session.config().library_roots);
+        let Some(src_path) = path else {
+            self.ingest_worker.scan_rx = None;
+            self.session.set_ingest_online_roots(online_roots);
+            return;
+        };
+
+        // Run scan synchronously in headless mode for deterministic tests; background thread in GUI.
+        if self.egui_ctx.is_none() {
+            let res = MountedIngestSource::new(src_path.clone())
+                .scan()
+                .map_err(|e| e.to_string());
+            let fx = self
+                .session
+                .adopt_ingest_scan(&src_path, res, online_roots, Instant::now());
+            self.run_effects(fx);
+            return;
+        }
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.ingest_worker.scan_rx = Some(rx);
+        let ctx = self.egui_ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("iv-ingest-scan".to_string())
+            .spawn(move || {
+                let res = MountedIngestSource::new(src_path.clone())
+                    .scan()
+                    .map_err(|e| e.to_string());
+                let _ = tx.send((src_path, res));
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            });
+    }
+
+    fn replan_ingest(&mut self, target_root_name: &str, target_root_path: &Path) {
+        let Some(scan) = self.session.ingest().and_then(|s| s.scan.as_ref()) else {
+            return;
+        };
+        let plan = plan_ingest(scan, target_root_name, target_root_path);
+        self.session.adopt_ingest_plan(plan);
+    }
+
+    fn start_ingest_execute(&mut self) {
+        let (Some(src_path), Some(plan)) = (
+            self.session.ingest().and_then(|s| s.source_path.clone()),
+            self.session.ingest().and_then(|s| s.plan.clone()),
+        ) else {
+            let fx = self.session.adopt_ingest_completion(
+                Err("missing ingest source or plan".to_string()),
+                Instant::now(),
+            );
+            self.run_effects(fx);
+            return;
+        };
+
+        let ctx = self.egui_ctx.clone();
+        let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        self.ingest_worker.progress_rx = Some(prog_rx);
+        self.ingest_worker.done_rx = Some(done_rx);
+
+        let handle = std::thread::Builder::new()
+            .name("iv-ingest-exec".to_string())
+            .spawn(move || {
+                let prog_ctx = ctx.clone();
+                let (fwd_tx, fwd_rx) = crossbeam_channel::unbounded::<IngestProgress>();
+                let source = MountedIngestSource::new(src_path);
+                let worker = std::thread::spawn(move || {
+                    execute_ingest(&source, &plan, Some(fwd_tx)).map_err(|e| e.to_string())
+                });
+                while let Ok(p) = fwd_rx.recv() {
+                    let _ = prog_tx.send(p);
+                    if let Some(c) = &prog_ctx {
+                        c.request_repaint();
+                    }
+                }
+                let res = worker
+                    .join()
+                    .unwrap_or_else(|_| Err("ingest worker panicked".to_string()));
+                let _ = done_tx.send(res);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            })
+            .expect("failed to spawn ingest execute thread");
+        self.ingest_worker.exec_handle = Some(handle);
+    }
+
     fn request_decode_window(&self) {
         let Some(shoot) = self.session.shoot() else {
             return;
@@ -829,13 +1005,20 @@ impl IvApp {
         if self.session.execute_in_flight() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.set_status("Execute in progress; please wait…");
+        } else if self.session.ingest_executing() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.set_status("Ingest in progress; please wait…");
         }
 
         // Handle dropped files/folders
         let dropped_path =
             ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
         if let Some(path) = dropped_path {
-            self.open_target(&path);
+            if self.session.ingest_open() {
+                self.open_ingest(Some(path));
+            } else {
+                self.open_target(&path);
+            }
         }
 
         // Route keyboard input cleanly before rendering panels so Mode::Command / Vi chords
@@ -1050,6 +1233,31 @@ impl IvApp {
             {
                 self.apply_widget(WidgetEvent::UnfocusSidebar);
             }
+            if let Some(ingest_state) = self.session.ingest() {
+                let ingest_action = show_ingest_view(ui, &ctx, ingest_state);
+                match ingest_action {
+                    IngestViewAction::None => {}
+                    IngestViewAction::SelectRoot(idx) => {
+                        self.apply_widget(WidgetEvent::IngestSelectRoot(idx));
+                    }
+                    IngestViewAction::OpenPlanModal => {
+                        self.apply_widget(WidgetEvent::IngestOpenPlanModal);
+                    }
+                    IngestViewAction::ConfirmExecute => {
+                        self.apply_widget(WidgetEvent::IngestConfirmExecute);
+                    }
+                    IngestViewAction::CancelPlanModal => {
+                        self.apply_widget(WidgetEvent::IngestCancelPlanModal);
+                    }
+                    IngestViewAction::Close => {
+                        self.apply_widget(WidgetEvent::IngestClose);
+                    }
+                    IngestViewAction::OpenResultShoot(path) => {
+                        self.apply_widget(WidgetEvent::IngestOpenResultShoot(path));
+                    }
+                }
+                return;
+            }
             if self.session.shoot().is_none() {
                 let rect = ui.available_rect_before_wrap();
                 ui.painter().rect_filled(rect, 0.0, CANVAS_BG);
@@ -1217,6 +1425,8 @@ impl IvApp {
             || grid_pending_thumbs > 0
             || self.session.library_scanning()
             || self.session.execute_in_flight()
+            || self.session.ingest_executing()
+            || self.session.ingest().is_some_and(|s| s.scanning)
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1230,6 +1440,9 @@ impl eframe::App for IvApp {
 
     fn on_exit(&mut self) {
         if let Some(handle) = self.execute.handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.ingest_worker.exec_handle.take() {
             let _ = handle.join();
         }
         self.poll_background();

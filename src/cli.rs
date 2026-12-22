@@ -2,7 +2,25 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+
+/// Explicit CLI subcommands for `iv`.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum CliCommand {
+    /// Open the Ingest view for a mounted camera card or local folder
+    Ingest {
+        /// Optional path to a mounted camera card or folder
+        path: Option<PathBuf>,
+    },
+}
+
+/// Resolved launch mode for `iv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchMode {
+    Library,
+    Shoot(PathBuf),
+    Ingest(Option<PathBuf>),
+}
 
 /// Command-line arguments for `iv`.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -12,16 +30,32 @@ use clap::Parser;
     about = "Fast Wayland-first image culling and finishing desktop app"
 )]
 pub struct CliArgs {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
     /// Optional shoot folder to open directly in culling mode
     pub folder: Option<PathBuf>,
 
     /// Stay attached to the controlling terminal instead of detaching
-    #[arg(short = 'f', long = "foreground")]
+    #[arg(short = 'f', long = "foreground", global = true)]
     pub foreground: bool,
 
     /// Internal flag passed when re-execed in detached mode
-    #[arg(long = "detached", hide = true)]
+    #[arg(long = "detached", hide = true, global = true)]
     pub detached: bool,
+}
+
+impl CliArgs {
+    /// Returns the high-level launch mode selected by CLI arguments.
+    pub fn launch_mode(&self) -> LaunchMode {
+        match &self.command {
+            Some(CliCommand::Ingest { path }) => LaunchMode::Ingest(path.clone()),
+            None => match &self.folder {
+                Some(folder) => LaunchMode::Shoot(folder.clone()),
+                None => LaunchMode::Library,
+            },
+        }
+    }
 }
 
 /// Parses CLI arguments from an iterator of OS-string-convertible items.
@@ -35,20 +69,33 @@ where
 
 /// Returns `true` when `iv` should re-exec itself detached from the terminal.
 ///
-/// Direct folder invocations detach by default unless `-f`/`--foreground` or
-/// the internal `--detached` flag is set. Bare `iv` (library mode, with no
-/// folder) always stays attached.
+/// Direct folder invocations (and `iv ingest <path>`) detach by default unless
+/// `-f`/`--foreground` or the internal `--detached` flag is set. Bare `iv`
+/// (library mode) and bare `iv ingest` always stay attached.
 pub fn should_detach(args: &CliArgs) -> bool {
-    args.folder.is_some() && !args.foreground && !args.detached
+    let has_target =
+        args.folder.is_some() || matches!(args.command, Some(CliCommand::Ingest { path: Some(_) }));
+    has_target && !args.foreground && !args.detached
 }
 
 /// Builds the detached child-process `Command` for re-executing `exe`.
 pub fn build_detached_command(exe: &Path, args: &CliArgs) -> Command {
     let mut cmd = Command::new(exe);
     cmd.arg("--detached");
-    if let Some(folder) = &args.folder {
-        cmd.arg("--");
-        cmd.arg(folder);
+    match &args.command {
+        Some(CliCommand::Ingest { path }) => {
+            cmd.arg("ingest");
+            if let Some(p) = path {
+                cmd.arg("--");
+                cmd.arg(p);
+            }
+        }
+        None => {
+            if let Some(folder) = &args.folder {
+                cmd.arg("--");
+                cmd.arg(folder);
+            }
+        }
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -153,9 +200,59 @@ mod tests {
             vec!["iv"],
             vec!["iv", "-f", "/tmp/shoot"],
             vec!["iv", "--detached", "/tmp/shoot"],
+            vec!["iv", "ingest"],
+            vec!["iv", "-f", "ingest", "/tmp/card"],
+            vec!["iv", "ingest", "-f", "/tmp/card"],
         ] {
             let args = parse_args_from(argv).unwrap();
             assert!(!spawn_detached_if_needed(&args).unwrap());
         }
+    }
+
+    #[test]
+    fn parses_ingest_subcommand_and_roundtrips_detached_command() {
+        let bare_ingest = parse_args_from(["iv", "ingest"]).unwrap();
+        assert_eq!(bare_ingest.launch_mode(), LaunchMode::Ingest(None));
+        assert!(!should_detach(&bare_ingest));
+
+        let with_path = parse_args_from(["iv", "ingest", "/mnt/card"]).unwrap();
+        assert_eq!(
+            with_path.launch_mode(),
+            LaunchMode::Ingest(Some(PathBuf::from("/mnt/card")))
+        );
+        assert!(should_detach(&with_path));
+
+        let fg_before = parse_args_from(["iv", "-f", "ingest", "/mnt/card"]).unwrap();
+        assert_eq!(
+            fg_before.launch_mode(),
+            LaunchMode::Ingest(Some(PathBuf::from("/mnt/card")))
+        );
+        assert!(!should_detach(&fg_before));
+
+        let fg_after = parse_args_from(["iv", "ingest", "-f", "/mnt/card"]).unwrap();
+        assert_eq!(
+            fg_after.launch_mode(),
+            LaunchMode::Ingest(Some(PathBuf::from("/mnt/card")))
+        );
+        assert!(!should_detach(&fg_after));
+
+        // `-- ingest` opens a folder literally named "ingest".
+        let folder_named_ingest = parse_args_from(["iv", "--", "ingest"]).unwrap();
+        assert_eq!(
+            folder_named_ingest.launch_mode(),
+            LaunchMode::Shoot(PathBuf::from("ingest"))
+        );
+
+        // Dash-prefixed card path survives detached re-exec roundtrip.
+        let dash_card = parse_args_from(["iv", "ingest", "--", "-card"]).unwrap();
+        let cmd = build_detached_command(Path::new("/usr/bin/iv"), &dash_card);
+        let mut child_argv = vec!["iv".to_string()];
+        child_argv.extend(cmd.get_args().map(|s| s.to_string_lossy().into_owned()));
+        let reparsed = parse_args_from(child_argv).unwrap();
+        assert!(reparsed.detached);
+        assert_eq!(
+            reparsed.launch_mode(),
+            LaunchMode::Ingest(Some(PathBuf::from("-card")))
+        );
     }
 }

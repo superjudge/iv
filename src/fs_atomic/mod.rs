@@ -11,9 +11,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(test)]
-pub(crate) use file_move::sha256_file;
-pub(crate) use file_move::{MoveOutcome, move_file_no_overwrite};
+pub(crate) use file_move::{
+    CopyOutcome, MoveOutcome, copy_file_atomic_no_overwrite, move_file_no_overwrite, sha256_file,
+};
 pub(crate) use lock::{LockError, PathLock, acquire_path_lock_with_fallback};
 pub use path_safety::is_safe_path_component;
 pub(crate) use path_safety::{

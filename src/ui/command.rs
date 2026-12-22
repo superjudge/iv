@@ -75,6 +75,7 @@ pub enum Action {
     Execute,
     Reload,
     OpenPath(PathBuf),
+    OpenIngest(Option<PathBuf>),
     Quit,
     Noop,
     StatusMessage(String),
@@ -140,6 +141,8 @@ impl Action {
             Action::Execute => ":execute".to_string(),
             Action::Reload => ":reload".to_string(),
             Action::OpenPath(p) => format!(":open {}", p.display()),
+            Action::OpenIngest(Some(p)) => format!(":ingest {}", p.display()),
+            Action::OpenIngest(None) => ":ingest".to_string(),
             Action::Quit => ":quit".to_string(),
             Action::Noop => ":nop".to_string(),
             Action::StatusMessage(_) => ":status".to_string(),
@@ -211,6 +214,7 @@ impl Action {
             Action::Execute => "Execute file moves & exports",
             Action::Reload => "Reload current shoot & config",
             Action::OpenPath(_) => "Open shoot or image path",
+            Action::OpenIngest(_) => "Open Ingest view for a mounted card or folder",
             Action::Quit => "Quit iv",
             Action::Noop => "No operation (unbind key)",
             Action::StatusMessage(_) => "Display status message",
@@ -450,6 +454,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         usage: ":open <path>",
         description: "Open a shoot directory or image file",
+    },
+    CommandSpec {
+        name: "ingest",
+        aliases: &[],
+        usage: ":ingest [path]",
+        description: "Open Ingest view for a mounted camera card or folder",
     },
     CommandSpec {
         name: "quit",
@@ -757,6 +767,13 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
             }
             Ok(Action::OpenPath(PathBuf::from(rest)))
         }
+        "ingest" => {
+            if rest.is_empty() {
+                Ok(Action::OpenIngest(None))
+            } else {
+                Ok(Action::OpenIngest(Some(PathBuf::from(rest))))
+            }
+        }
         "q" | "quit" => {
             reject_extra_args(raw_verb, rest)?;
             Ok(Action::Quit)
@@ -941,6 +958,11 @@ mod tests {
             parse_command("open /tmp/MyShoot"),
             Ok(Action::OpenPath(PathBuf::from("/tmp/MyShoot")))
         );
+        assert_eq!(parse_command("ingest"), Ok(Action::OpenIngest(None)));
+        assert_eq!(
+            parse_command(":ingest /mnt/card"),
+            Ok(Action::OpenIngest(Some(PathBuf::from("/mnt/card"))))
+        );
         assert_eq!(parse_command("q"), Ok(Action::Quit));
         assert_eq!(parse_command("nop"), Ok(Action::Noop));
     }
@@ -970,6 +992,7 @@ mod tests {
     #[test]
     fn complete_command_supports_verb_prefixes_and_arguments() {
         assert_eq!(complete_command("fil"), vec!["filter"]);
+        assert_eq!(complete_command("in"), vec!["ingest"]);
         assert_eq!(
             complete_command("filter "),
             vec![
@@ -1071,6 +1094,8 @@ mod tests {
             Action::Execute,
             Action::Reload,
             Action::OpenPath(PathBuf::from("/tmp/shoot")),
+            Action::OpenIngest(None),
+            Action::OpenIngest(Some(PathBuf::from("/mnt/card"))),
             Action::Quit,
             Action::Noop,
         ];

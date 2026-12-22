@@ -4,13 +4,13 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `iv ingest [path]` and `:ingest <path>` open the **Ingest** view for any mounted camera card or local folder without modifying, renaming, deleting, or writing `.iv.json` on the **Ingest Source**.
-- [ ] Scanning follows standard DCF subfolders (`DCIM/100xxxxx/`) and pairs RAW+JPEG strictly within the same source subfolder so counter rollovers across subfolders never mis-pair.
-- [ ] Target **Library Root** defaults to the configured `ingest_default` root (if online) and can be switched among online **Library Roots** before execution.
-- [ ] Photos group into `<root>/<YYYY>/<YYYY-MM-DD>/` using EXIF camera wall-clock timestamps (`NaiveDateTime`), falling back to file modification time (`mtime`) when EXIF capture time is missing and flagging the fallback in the **Ingest Plan**.
-- [ ] Original camera filenames are preserved by default; rare content-different filename collisions inside a target **Shoot** auto-suffix both files of a pair (`_2`, etc.) and appear explicitly in the **Ingest Plan**.
-- [ ] Only supported photo formats (JPEG + RAW) are copied; when un-copied video files (e.g., `.MP4`, `.MOV`) are detected on the **Ingest Source**, a prominent warning banner with the video count is shown.
-- [ ] Executing shows a dry-run **Ingest Plan** (target **Shoots**, **Slot** destinations, counts, free-space check, `mtime` fallbacks, filename disambiguations, and video warnings) before copying atomically via temp files with post-copy size verification.
-- [ ] Unit and integration tests cover source scanning, per-subfolder pairing, planning, collision disambiguation, video detection, and atomic execution, and `just verify` passes.
+- [x] `iv ingest [path]` and `:ingest <path>` open the **Ingest** view for any mounted camera card or local folder without modifying, renaming, deleting, or writing `.iv.json` on the **Ingest Source**.
+- [x] Scanning follows standard DCF subfolders (`DCIM/100xxxxx/`) and pairs RAW+JPEG strictly within the same source subfolder so counter rollovers across subfolders never mis-pair.
+- [x] Target **Library Root** defaults to the configured `ingest_default` root (if online) and can be switched among online **Library Roots** before execution.
+- [x] Photos group into `<root>/<YYYY>/<YYYY-MM-DD>/` using EXIF camera wall-clock timestamps (`NaiveDateTime`), falling back to file modification time (`mtime`) when EXIF capture time is missing and flagging the fallback in the **Ingest Plan**.
+- [x] Original camera filenames are preserved by default; rare content-different filename collisions inside a target **Shoot** auto-suffix both files of a pair (`_2`, etc.) and appear explicitly in the **Ingest Plan**.
+- [x] Only supported photo formats (JPEG + RAW) are copied; when un-copied video files (e.g., `.MP4`, `.MOV`) are detected on the **Ingest Source**, a prominent warning banner with the video count is shown.
+- [x] Executing shows a dry-run **Ingest Plan** (target **Shoots**, **Slot** destinations, counts, free-space check, `mtime` fallbacks, filename disambiguations, and video warnings) before copying atomically via temp files with post-copy size verification.
+- [x] Unit and integration tests cover source scanning, per-subfolder pairing, planning, collision disambiguation, video detection, and atomic execution, and `just verify` passes.

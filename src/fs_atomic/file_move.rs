@@ -17,6 +17,12 @@ pub(crate) enum MoveOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyOutcome {
+    Copied(u64),
+    Collision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RenameNoReplace {
     Moved,
     Collision,
@@ -300,6 +306,100 @@ where
 
 fn copy_atomic_then_remove(src: &Path, dst: &Path) -> std::io::Result<MoveOutcome> {
     copy_atomic_then_remove_with(src, dst, |_| Ok(()), |p| std::fs::remove_file(p), &sync_dir)
+}
+
+fn copy_file_atomic_no_overwrite_with<B, S>(
+    src: &Path,
+    dst: &Path,
+    before_verify: B,
+    sync_fn: &S,
+) -> std::io::Result<CopyOutcome>
+where
+    B: FnOnce(&Path) -> std::io::Result<()>,
+    S: Fn(&Path) -> std::io::Result<()>,
+{
+    if path_exists_no_follow(dst) {
+        return Ok(CopyOutcome::Collision);
+    }
+    let Some(dst_dir) = normalized_parent(dst) else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "destination has no parent directory",
+        ));
+    };
+    std::fs::create_dir_all(dst_dir)?;
+
+    let src_meta = std::fs::metadata(src)?;
+    let src_len = src_meta.len();
+    let src_mtime = src_meta.modified().ok();
+    let src_perms = src_meta.permissions();
+    let file_name = dst.file_name().unwrap_or_else(|| OsStr::new("photo"));
+
+    let (mut tmp_guard, mut dst_file) = create_unique_temp_file(dst_dir, file_name, "ingtmp")?;
+    let written = (|| -> std::io::Result<u64> {
+        let mut src_file = std::fs::File::open(src)?;
+        let mut buf = [0u8; COPY_BUF_BYTES];
+        let mut total = 0u64;
+        loop {
+            let n = src_file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst_file.write_all(&buf[..n])?;
+            total += n as u64;
+        }
+        if total != src_len {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "source file size changed during copy (expected {src_len} bytes, copied {total})"
+                ),
+            ));
+        }
+        if let Some(mtime) = src_mtime {
+            let _ = dst_file.set_times(std::fs::FileTimes::new().set_modified(mtime));
+        }
+        dst_file.sync_all()?;
+        Ok(total)
+    })()?;
+    drop(dst_file);
+
+    before_verify(tmp_guard.path())?;
+
+    let verify_len = std::fs::metadata(tmp_guard.path())?.len();
+    if verify_len != src_len || verify_len != written {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "copied temp file failed size verification for {} (expected {src_len} bytes, got {verify_len})",
+                src.display()
+            ),
+        ));
+    }
+
+    match place_file_no_overwrite_same_fs_with(
+        tmp_guard.path(),
+        dst,
+        true,
+        |p| std::fs::remove_file(p),
+        sync_fn,
+    )? {
+        MoveOutcome::Moved => tmp_guard.disarm(),
+        MoveOutcome::Collision => return Ok(CopyOutcome::Collision),
+    }
+
+    let _ = std::fs::set_permissions(dst, src_perms);
+    Ok(CopyOutcome::Copied(src_len))
+}
+
+/// Atomically copies `src` (opened strictly read-only) to `dst` without overwriting any existing
+/// destination entry. Verifies post-copy temp file size before atomic placement and leaves `src`
+/// untouched.
+pub(crate) fn copy_file_atomic_no_overwrite(
+    src: &Path,
+    dst: &Path,
+) -> std::io::Result<CopyOutcome> {
+    copy_file_atomic_no_overwrite_with(src, dst, |_| Ok(()), &sync_dir)
 }
 
 /// Moves `src` to `dst` without ever overwriting an existing destination entry (including dangling symlinks).
@@ -609,5 +709,86 @@ mod tests {
         let hl_src_sync = hl_log.iter().position(|e| e == "sync_src_dir").unwrap();
         assert!(hl_dst_sync < hl_unlink);
         assert!(hl_unlink < hl_src_sync);
+    }
+
+    #[test]
+    fn copy_file_atomic_no_overwrite_preserves_source_blocks_collisions_and_verifies_size() {
+        let dir = TempDir::new().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst/nested");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let src = src_dir.join("INGEST.JPG");
+        let payload = vec![0x42u8; 80_000];
+        std::fs::write(&src, &payload).unwrap();
+        let fixed_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_710_000_000);
+        {
+            let f = std::fs::File::options().write(true).open(&src).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(fixed_mtime))
+                .unwrap();
+        }
+
+        // Size verification failure aborts, cleans `.ingtmp`, and leaves `src` intact.
+        let dst_bad = dst_dir.join("BAD.JPG");
+        let err = copy_file_atomic_no_overwrite_with(
+            &src,
+            &dst_bad,
+            |tmp| {
+                let mut f = std::fs::File::options().append(true).open(tmp)?;
+                f.write_all(b"EXTRA")?;
+                Ok(())
+            },
+            &sync_dir,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(!dst_bad.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), payload);
+
+        // Normal copy creates parent dir, preserves bytes and mtime, and leaves `src` untouched.
+        let dst = dst_dir.join("INGEST.JPG");
+        assert_eq!(
+            copy_file_atomic_no_overwrite(&src, &dst).unwrap(),
+            CopyOutcome::Copied(payload.len() as u64)
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), payload);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().modified().unwrap(),
+            fixed_mtime
+        );
+
+        // Existing destination file triggers Collision without overwriting.
+        let dst_existing = dst_dir.join("EXISTING.JPG");
+        std::fs::write(&dst_existing, b"KEEP-ME").unwrap();
+        assert_eq!(
+            copy_file_atomic_no_overwrite(&src, &dst_existing).unwrap(),
+            CopyOutcome::Collision
+        );
+        assert_eq!(std::fs::read(&dst_existing).unwrap(), b"KEEP-ME");
+
+        // Dangling symlink triggers Collision without overwriting.
+        #[cfg(unix)]
+        {
+            let dangling = dst_dir.join("DANGLING.JPG");
+            std::os::unix::fs::symlink(dir.path().join("missing-target"), &dangling).unwrap();
+            assert_eq!(
+                copy_file_atomic_no_overwrite(&src, &dangling).unwrap(),
+                CopyOutcome::Collision
+            );
+            assert!(
+                std::fs::symlink_metadata(&dangling)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        let leftover_ingtmps: Vec<_> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".ingtmp"))
+            .collect();
+        assert!(leftover_ingtmps.is_empty());
     }
 }

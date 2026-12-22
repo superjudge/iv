@@ -276,6 +276,7 @@ fn end_to_end_shoot_workflow_presets_idempotency_and_offline_usb() {
     let roots = vec![LibraryRoot {
         name: "USB-2026".to_string(),
         path: usb_root.clone(),
+        ingest_default: false,
     }];
 
     // Scan via scan_library: verify online counts (unhandled == 4) and no .iv.json created
@@ -488,6 +489,7 @@ fn headless_iv_app_drives_vi_culling_edits_execute_and_flush() {
         library_roots: vec![LibraryRoot {
             name: "2026".to_string(),
             path: root.clone(),
+            ingest_default: false,
         }],
         presets: test_presets(),
         ..Default::default()
