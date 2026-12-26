@@ -25,7 +25,7 @@ use crate::shoot::offline_cache::{
 };
 use crate::shoot::{PhotoItem, Shoot, ShootCounts, apply_hydrated_exif};
 
-use super::jobs::{IngestItemQueueState, JobId};
+use super::jobs::{IngestItemQueueState, JobId, ShootCacheSummary};
 use super::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
 pub use super::sidebar_tree::{FuzzyShootMatch, SidebarRowKind, SidebarTarget, SidebarTreeRow};
 use super::sidebar_tree::{build_visible_sidebar_rows, fuzzy_match_shoots, shoot_ancestor_targets};
@@ -34,6 +34,39 @@ const ZOOM_PAN_STEP: f32 = 0.08;
 pub const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 pub const STATUS_MSG_TTL: Duration = Duration::from_secs(5);
 pub const EXECUTE_TOAST_TTL: Duration = Duration::from_secs(3);
+pub const CACHE_SUMMARY_TTL: Duration = Duration::from_secs(4);
+
+/// Identifier for a completion summary card rendered in the top-right background HUD.
+pub type HudSummaryId = u64;
+
+/// Payload rendered inside a [`JobSummaryCard`] in the unified top-right floating HUD.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobSummaryPayload {
+    Ingest {
+        label: String,
+        result: Result<IngestSummary, String>,
+    },
+    Execute {
+        label: String,
+        result: Result<ExecuteSummary, String>,
+    },
+    OfflineCacheShoots {
+        label: String,
+        summary: ShootCacheSummary,
+    },
+    DriveCache {
+        label: String,
+        result: Result<DriveCacheSummary, String>,
+    },
+}
+
+/// Completed job notification displayed in the top-right background HUD.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobSummaryCard {
+    pub id: HudSummaryId,
+    pub payload: JobSummaryPayload,
+    pub auto_fade_at: Option<Instant>,
+}
 
 /// Outcome delivered by the host execute worker to [`UiSession::adopt_execute_completion`].
 #[derive(Debug, Clone, PartialEq)]
@@ -162,6 +195,7 @@ pub enum SessionCommand {
         target_root_path: PathBuf,
         shoot_roots: Vec<PathBuf>,
     },
+    CancelBackgroundJob(JobId),
     ComputeAutoLevels,
     CloseWindow,
 }
@@ -173,6 +207,10 @@ pub enum WidgetEvent {
     SetGridCols(usize),
     DismissConfigError,
     DismissExecuteToast,
+    CancelBackgroundJob(JobId),
+    DismissJobSummary(HudSummaryId),
+    DismissAllJobSummaries,
+    IngestContinueBrowsing(HudSummaryId),
     CloseHelp,
     ToggleSidebar,
     ToggleHistogram,
@@ -647,6 +685,8 @@ pub struct UiSession {
     drive_cache_in_flight: Option<PathBuf>,
     pending_ingest_batches: BTreeMap<JobId, PendingIngestBatch>,
     pending_execute_jobs: BTreeMap<JobId, PathBuf>,
+    job_summaries: Vec<JobSummaryCard>,
+    next_hud_summary_id: HudSummaryId,
     lazy_exif_checked: HashSet<String>,
 }
 
@@ -699,6 +739,8 @@ impl UiSession {
             drive_cache_in_flight: None,
             pending_ingest_batches: BTreeMap::new(),
             pending_execute_jobs: BTreeMap::new(),
+            job_summaries: Vec::new(),
+            next_hud_summary_id: 1,
             lazy_exif_checked: HashSet::new(),
         };
         session.init_sidebar_tree_defaults();
@@ -813,6 +855,61 @@ impl UiSession {
         self.execute.in_flight
             || self.execute.last_summary.is_some()
             || self.execute.last_error.is_some()
+    }
+
+    pub fn job_summaries(&self) -> &[JobSummaryCard] {
+        &self.job_summaries
+    }
+
+    pub fn has_hud_overlay(&self, has_active_jobs: bool) -> bool {
+        has_active_jobs || !self.job_summaries.is_empty() || self.has_execute_toast()
+    }
+
+    /// Number of photos on the open **Ingest Source** that are neither handled nor in-flight.
+    pub fn ingest_remaining_unhandled_count(&self) -> usize {
+        let Some(ing) = &self.ingest else {
+            return 0;
+        };
+        ing.photos
+            .iter()
+            .filter(|p| {
+                !ing.handled_dispositions.contains_key(&p.key)
+                    && !ing.in_flight_items.contains_key(&p.key)
+            })
+            .count()
+    }
+
+    fn push_job_summary(
+        &mut self,
+        payload: JobSummaryPayload,
+        auto_fade_at: Option<Instant>,
+    ) -> HudSummaryId {
+        let id = self.next_hud_summary_id;
+        self.next_hud_summary_id += 1;
+        self.job_summaries.push(JobSummaryCard {
+            id,
+            payload,
+            auto_fade_at,
+        });
+        id
+    }
+
+    fn dismiss_ingest_summaries(&mut self) {
+        self.job_summaries
+            .retain(|c| !matches!(c.payload, JobSummaryPayload::Ingest { .. }));
+        if let Some(ing) = &mut self.ingest {
+            ing.last_summary = None;
+            ing.last_error = None;
+        }
+    }
+
+    fn dismiss_all_job_summaries(&mut self) {
+        self.job_summaries.clear();
+        self.clear_execute_feedback();
+        if let Some(ing) = &mut self.ingest {
+            ing.last_summary = None;
+            ing.last_error = None;
+        }
     }
 
     pub fn library_scanning(&self) -> bool {
@@ -1457,13 +1554,18 @@ impl UiSession {
                         self.sidebar.focused = false;
                     } else if ctx.is_zoomed {
                         effects.set_viewport(ViewportEffect::Reset);
-                    } else if let Some(ing) = &mut self.ingest {
-                        if ing.selection_anchor.is_some() {
-                            ing.selection_anchor = None;
-                            ing.selection_base.clear();
-                        } else if !ing.selected_keys.is_empty() {
-                            ing.clear_selection();
-                        }
+                    } else if let Some(ing) = &mut self.ingest
+                        && ing.selection_anchor.is_some()
+                    {
+                        ing.selection_anchor = None;
+                        ing.selection_base.clear();
+                    } else if !self.job_summaries.is_empty() {
+                        self.dismiss_all_job_summaries();
+                        effects.repaint = true;
+                    } else if let Some(ing) = &mut self.ingest
+                        && !ing.selected_keys.is_empty()
+                    {
+                        ing.clear_selection();
                     }
                 }
             },
@@ -1513,6 +1615,7 @@ impl UiSession {
                     && let Some(idx) = self.active_idx()
                 {
                     let mut locked_notice = false;
+                    let mut interacted = false;
                     if let Some(ing) = &mut self.ingest
                         && let Some(photo) = ing.photos.get(idx)
                     {
@@ -1526,7 +1629,11 @@ impl UiSession {
                             ing.selection_anchor = None;
                             ing.selection_base.clear();
                             ing.plan_stale = true;
+                            interacted = true;
                         }
+                    }
+                    if interacted {
+                        self.dismiss_ingest_summaries();
                     }
                     if locked_notice {
                         self.set_status(
@@ -1541,6 +1648,7 @@ impl UiSession {
                     && let Some(idx) = self.active_idx()
                 {
                     let mut locked_notice = false;
+                    let mut interacted = false;
                     if let Some(ing) = &mut self.ingest {
                         if ing.selection_anchor.is_some() {
                             ing.selection_anchor = None;
@@ -1553,8 +1661,12 @@ impl UiSession {
                                 ing.selection_anchor = Some(idx);
                                 ing.selected_keys.insert(photo.key.clone());
                                 ing.plan_stale = true;
+                                interacted = true;
                             }
                         }
+                    }
+                    if interacted {
+                        self.dismiss_ingest_summaries();
                     }
                     if locked_notice {
                         self.set_status(
@@ -1746,6 +1858,51 @@ impl UiSession {
             }
             WidgetEvent::DismissExecuteToast => {
                 self.clear_execute_feedback();
+                self.job_summaries
+                    .retain(|c| !matches!(c.payload, JobSummaryPayload::Execute { .. }));
+            }
+            WidgetEvent::CancelBackgroundJob(id) => {
+                effects.push_command(SessionCommand::CancelBackgroundJob(id));
+                effects.repaint = true;
+            }
+            WidgetEvent::DismissJobSummary(id) => {
+                self.job_summaries.retain(|c| c.id != id);
+                if !self
+                    .job_summaries
+                    .iter()
+                    .any(|c| matches!(c.payload, JobSummaryPayload::Execute { .. }))
+                {
+                    self.clear_execute_feedback();
+                }
+                if !self
+                    .job_summaries
+                    .iter()
+                    .any(|c| matches!(c.payload, JobSummaryPayload::Ingest { .. }))
+                    && let Some(ing) = &mut self.ingest
+                {
+                    ing.last_summary = None;
+                    ing.last_error = None;
+                }
+                effects.repaint = true;
+            }
+            WidgetEvent::DismissAllJobSummaries => {
+                self.dismiss_all_job_summaries();
+                effects.repaint = true;
+            }
+            WidgetEvent::IngestContinueBrowsing(id) => {
+                self.job_summaries.retain(|c| c.id != id);
+                if !self
+                    .job_summaries
+                    .iter()
+                    .any(|c| matches!(c.payload, JobSummaryPayload::Ingest { .. }))
+                    && let Some(ing) = &mut self.ingest
+                {
+                    ing.last_summary = None;
+                    ing.last_error = None;
+                }
+                self.sidebar.focused = false;
+                self.ensure_active_in_filter();
+                effects.repaint = true;
             }
             WidgetEvent::CloseHelp => {
                 self.help_open = false;
@@ -1924,6 +2081,7 @@ impl UiSession {
                     enqueued = true;
                 }
                 if enqueued {
+                    self.dismiss_ingest_summaries();
                     self.ensure_active_in_filter();
                     effects.set_viewport(ViewportEffect::Reset);
                     self.scroll_grid_to_active = true;
@@ -2125,6 +2283,7 @@ impl UiSession {
                 photo.mark = mark;
                 ing.refresh_dirty_flag();
             }
+            self.dismiss_ingest_summaries();
         } else {
             let Some(shoot) = &mut self.shoot else {
                 return;
@@ -2226,6 +2385,7 @@ impl UiSession {
                     item.edit = next;
                     ing.refresh_dirty_flag();
                 }
+                self.dismiss_ingest_summaries();
             } else {
                 if let Some(shoot) = &mut self.shoot {
                     shoot.set_edit(idx, next);
@@ -2277,6 +2437,7 @@ impl UiSession {
                     item.edit = next;
                     ing.refresh_dirty_flag();
                 }
+                self.dismiss_ingest_summaries();
             } else {
                 if let Some(shoot) = &mut self.shoot {
                     shoot.set_edit(idx, next);
@@ -2682,6 +2843,28 @@ impl UiSession {
             }
         }
 
+        let prev_summary_len = self.job_summaries.len();
+        self.job_summaries.retain(|card| {
+            card.auto_fade_at
+                .is_none_or(|at| now.saturating_duration_since(at) < CACHE_SUMMARY_TTL)
+        });
+        if self.job_summaries.len() != prev_summary_len {
+            effects.repaint = true;
+        }
+        for card in &self.job_summaries {
+            if let Some(at) = card.auto_fade_at {
+                let elapsed = now.saturating_duration_since(at);
+                if elapsed < CACHE_SUMMARY_TTL {
+                    effects.merge(SessionEffects {
+                        repaint_after: Some(
+                            CACHE_SUMMARY_TTL - elapsed + Duration::from_millis(16),
+                        ),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
         if let Some((_, at)) = &self.status_message {
             let elapsed = now.saturating_duration_since(*at);
             if elapsed >= STATUS_MSG_TTL {
@@ -3074,7 +3257,11 @@ impl UiSession {
         now: Instant,
     ) -> SessionEffects {
         self.drive_cache_in_flight = None;
-        match result {
+        let mut effects = SessionEffects {
+            repaint: true,
+            ..Default::default()
+        };
+        let (label, auto_fade_at) = match &result {
             Ok(s) => {
                 let msg = if s.failed > 0 {
                     format!(
@@ -3088,15 +3275,57 @@ impl UiSession {
                     )
                 };
                 self.set_status(msg, now);
+                (
+                    format!("Cache {}", s.drive_name),
+                    (s.failed == 0).then_some(now),
+                )
             }
             Err(err) => {
                 self.set_status(format!("Drive cache failed: {err}"), now);
+                ("Drive cache".to_string(), None)
             }
+        };
+        if auto_fade_at.is_some() {
+            effects.merge(SessionEffects {
+                repaint_after: Some(CACHE_SUMMARY_TTL + Duration::from_millis(16)),
+                ..Default::default()
+            });
         }
-        SessionEffects {
+        self.push_job_summary(
+            JobSummaryPayload::DriveCache { label, result },
+            auto_fade_at,
+        );
+        effects
+    }
+
+    /// Adopts completion of a post-ingest **Offline Cache** preview job. Clean completions
+    /// auto-fade after [`CACHE_SUMMARY_TTL`]; failures stay visible until dismissed.
+    pub fn adopt_shoot_cache_completion(
+        &mut self,
+        label: String,
+        summary: ShootCacheSummary,
+        now: Instant,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects {
             repaint: true,
             ..Default::default()
+        };
+        if summary.cancelled {
+            self.set_status(format!("Cancelled {label}"), now);
+            return effects;
         }
+        let auto_fade_at = (summary.failed == 0).then_some(now);
+        if auto_fade_at.is_some() {
+            effects.merge(SessionEffects {
+                repaint_after: Some(CACHE_SUMMARY_TTL + Duration::from_millis(16)),
+                ..Default::default()
+            });
+        }
+        self.push_job_summary(
+            JobSummaryPayload::OfflineCacheShoots { label, summary },
+            auto_fade_at,
+        );
+        effects
     }
 
     pub fn adopt_cache_prune_result(
@@ -3257,6 +3486,12 @@ impl UiSession {
 
         match outcome {
             ExecuteCompletion::Succeeded { shoot, summary } => {
+                let label = shoot
+                    .root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| "Execute".to_string(), |n| format!("Execute {n}"));
                 let is_open = self
                     .shoot
                     .as_ref()
@@ -3276,6 +3511,13 @@ impl UiSession {
                 } else {
                     None
                 };
+                self.push_job_summary(
+                    JobSummaryPayload::Execute {
+                        label,
+                        result: Ok(summary.clone()),
+                    },
+                    None,
+                );
                 self.execute.last_summary = Some(summary);
                 self.execute.last_error = None;
             }
@@ -3284,6 +3526,12 @@ impl UiSession {
                 error,
                 root_accessible,
             } => {
+                let label = shoot
+                    .root
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| "Execute".to_string(), |n| format!("Execute {n}"));
                 let should_adopt = root_accessible
                     && self
                         .shoot
@@ -3292,12 +3540,27 @@ impl UiSession {
                 if should_adopt {
                     self.apply_executed_shoot(shoot, &mut effects);
                 }
+                self.push_job_summary(
+                    JobSummaryPayload::Execute {
+                        label,
+                        result: Err(error.clone()),
+                    },
+                    None,
+                );
                 self.execute.last_finished_at = None;
                 self.execute.last_error = Some(error);
             }
             ExecuteCompletion::Disconnected => {
+                let err = "Execute worker disconnected unexpectedly".to_string();
+                self.push_job_summary(
+                    JobSummaryPayload::Execute {
+                        label: "Execute".to_string(),
+                        result: Err(err.clone()),
+                    },
+                    None,
+                );
                 self.execute.last_finished_at = None;
-                self.execute.last_error = Some("Execute worker disconnected unexpectedly".into());
+                self.execute.last_error = Some(err);
             }
         }
 
@@ -3318,6 +3581,7 @@ impl UiSession {
 
     fn select_all_visible_ingest(&mut self) {
         let visible = self.filtered_indices();
+        let mut selected_any = false;
         if let Some(ing) = &mut self.ingest {
             ing.selected_keys.clear();
             for idx in visible {
@@ -3325,11 +3589,15 @@ impl UiSession {
                     && !ing.in_flight_items.contains_key(&photo.key)
                 {
                     ing.selected_keys.insert(photo.key.clone());
+                    selected_any = true;
                 }
             }
             ing.selection_anchor = None;
             ing.selection_base.clear();
             ing.plan_stale = true;
+        }
+        if selected_any {
+            self.dismiss_ingest_summaries();
         }
     }
 
@@ -3854,6 +4122,21 @@ impl UiSession {
                 let trash_skipped = summary.trash_skipped;
                 let errors = summary.errors.len();
                 let shoots_touched = summary.shoots_touched.clone();
+                let label = self
+                    .ingest
+                    .as_ref()
+                    .filter(|_| matches_open_source)
+                    .map(|i| i.source_label.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| "Ingest".to_string(), |s| format!("Ingest {s}"));
+
+                self.push_job_summary(
+                    JobSummaryPayload::Ingest {
+                        label,
+                        result: Ok(summary.clone()),
+                    },
+                    None,
+                );
 
                 if matches_open_source && let Some(ing) = &mut self.ingest {
                     ing.executing = still_pending;
@@ -3910,6 +4193,20 @@ impl UiSession {
                 }
             }
             Err(err) => {
+                let label = self
+                    .ingest
+                    .as_ref()
+                    .filter(|_| matches_open_source)
+                    .map(|i| i.source_label.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(|| "Ingest".to_string(), |s| format!("Ingest {s}"));
+                self.push_job_summary(
+                    JobSummaryPayload::Ingest {
+                        label,
+                        result: Err(err.clone()),
+                    },
+                    None,
+                );
                 if matches_open_source && let Some(ing) = &mut self.ingest {
                     ing.executing = still_pending;
                     if !still_pending {
@@ -6992,5 +7289,75 @@ mod tests {
                 .commands
                 .contains(&SessionCommand::CloseWindow)
         );
+    }
+
+    #[test]
+    fn hud_summaries_auto_fade_clean_cache_stack_writes_and_dismiss_via_escape_or_continue() {
+        let t0 = Instant::now();
+        let ctx = SessionCtx::at(t0);
+        let mut s = UiSession::new(Config::default(), None, Vec::new(), false);
+
+        // Clean cache summaries auto-fade after CACHE_SUMMARY_TTL; failed cache stays.
+        let _ = s.adopt_shoot_cache_completion(
+            "Caching s1".into(),
+            ShootCacheSummary {
+                shoots_cached: 1,
+                generated: 2,
+                reused: 0,
+                failed: 0,
+                cancelled: false,
+            },
+            t0,
+        );
+        let _ = s.adopt_drive_cache_completion(
+            Ok(DriveCacheSummary {
+                drive_name: "Main".into(),
+                root_path: PathBuf::from("/lib"),
+                shoots_indexed: 1,
+                generated: 1,
+                reused: 0,
+                failed: 1,
+            }),
+            t0,
+        );
+        assert_eq!(s.job_summaries().len(), 2);
+        let fx_tick = s.tick(t0 + CACHE_SUMMARY_TTL);
+        assert!(fx_tick.repaint);
+        assert_eq!(s.job_summaries().len(), 1); // failed drive cache persists
+
+        // Write summaries (Ingest & Execute) stack without auto-fading.
+        let _ = s.adopt_ingest_job_completion(
+            None,
+            PathBuf::from("/lib"),
+            &[],
+            Ok(IngestSummary::default()),
+            t0,
+        );
+        let _ = s.adopt_execute_job_completion(
+            None,
+            ExecuteCompletion::Succeeded {
+                shoot: make_shoot(Vec::new()),
+                summary: ExecuteSummary::default(),
+            },
+            t0,
+        );
+        assert_eq!(s.job_summaries().len(), 3);
+        let _ = s.tick(t0 + CACHE_SUMMARY_TTL + Duration::from_secs(60));
+        assert_eq!(s.job_summaries().len(), 3);
+
+        // Continue browsing dismisses only the targeted ingest summary card.
+        let ing_id = s
+            .job_summaries()
+            .iter()
+            .find(|c| matches!(c.payload, JobSummaryPayload::Ingest { .. }))
+            .unwrap()
+            .id;
+        let _ = s.apply_widget(WidgetEvent::IngestContinueBrowsing(ing_id), t0);
+        assert_eq!(s.job_summaries().len(), 2);
+
+        // Esc in normal viewport dismisses remaining stacked summaries.
+        let fx_esc = s.apply_action(Action::ExitToNormal, ctx);
+        assert!(fx_esc.repaint);
+        assert!(s.job_summaries().is_empty());
     }
 }

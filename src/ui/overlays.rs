@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
 use egui::{
@@ -7,6 +7,8 @@ use egui::{
     pos2, vec2,
 };
 
+use super::jobs::{JobId, JobSnapshot};
+use super::session::{HudSummaryId, JobSummaryCard, JobSummaryPayload};
 use super::theme::{
     AMBER_ACCENT, AMBER_DEEP, BANNER_WARN_BG, BANNER_WARN_TEXT, BANNER_WARN_TITLE, BAR_BG,
     BAR_BORDER, COMMAND_GREEN, EDITED_CHIP_FG, ERROR_RED, ERROR_SOFT, EXECUTE_GREEN,
@@ -21,7 +23,6 @@ use crate::model::{
     rotated_aspect,
 };
 use crate::shoot::PhotoItem;
-use crate::shoot::execute::{ExecuteProgress, ExecuteSummary};
 use crate::ui::keymap::{Filter, KeyRouter, Mode};
 
 /// Crate version prefixed with `v`, sourced directly from `Cargo.toml`.
@@ -572,21 +573,55 @@ pub fn show_offline_shoot_banner(ui: &mut egui::Ui, drive_name: &str, root_path:
 }
 
 /// Renders live `execute` progress or completion summary toast in the top-right corner.
-///
-/// Returns `true` if the user dismissed the completion toast.
-pub fn show_execute_toast(
+/// Action emitted by interactive controls in the unified top-right background HUD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundHudAction {
+    None,
+    CancelJob(JobId),
+    DismissSummary(HudSummaryId),
+    DismissAllSummaries,
+    OpenShoot(PathBuf),
+    ContinueIngestBrowsing(HudSummaryId),
+    ShowHandledIngest,
+    CloseIngest,
+}
+
+/// Borrowed state rendered by [`show_background_jobs_hud`].
+pub struct BackgroundHudInput<'a> {
+    pub jobs: &'a [JobSnapshot],
+    pub summaries: &'a [JobSummaryCard],
+    pub ingest_open: bool,
+    pub ingest_remaining_count: usize,
+}
+
+fn format_hud_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GiB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MiB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KiB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Renders the unified top-right floating HUD showing completion summary cards, the active job
+/// with live progress, and any queued background jobs with cancel controls.
+pub fn show_background_jobs_hud(
     ctx: &egui::Context,
-    in_flight: bool,
-    progress: Option<&ExecuteProgress>,
-    last_summary: Option<&ExecuteSummary>,
-    last_error: Option<&str>,
-) -> bool {
-    let mut dismiss = false;
-    if !in_flight && last_summary.is_none() && last_error.is_none() {
-        return false;
+    input: &BackgroundHudInput<'_>,
+) -> BackgroundHudAction {
+    let mut action = BackgroundHudAction::None;
+    if input.jobs.is_empty() && input.summaries.is_empty() {
+        return action;
     }
 
-    Area::new(egui::Id::new("execute_toast"))
+    Area::new(egui::Id::new("background_jobs_hud"))
         .anchor(Align2::RIGHT_TOP, vec2(-16.0, 16.0))
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -597,101 +632,380 @@ pub fn show_execute_toast(
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ui.set_max_width(420.0);
-                    if in_flight {
+
+                    if input.summaries.len() > 1 {
                         ui.horizontal(|ui| {
-                            ui.spinner();
-                            let stage = progress.map_or("preparing", |p| p.stage.as_str());
                             ui.label(
-                                RichText::new(format!("Executing ({stage})…"))
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new(format!("{} notifications", input.summaries.len()))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED_165),
                             );
-                        });
-                        if let Some(p) = progress
-                            && p.total > 0
-                        {
-                            let frac = (p.completed as f32 / p.total as f32).clamp(0.0, 1.0);
-                            ui.add(
-                                ProgressBar::new(frac)
-                                    .text(format!("{} / {}", p.completed, p.total)),
-                            );
-                        }
-                    } else if let Some(err) = last_error {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Execute failed").strong().color(ERROR_RED));
                             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
-                                    dismiss = true;
+                                if ui.small_button("Dismiss all").clicked() {
+                                    action = BackgroundHudAction::DismissAllSummaries;
                                 }
                             });
                         });
-                        ui.label(RichText::new(err).color(ERROR_SOFT));
-                    } else if let Some(summary) = last_summary {
+                        ui.add_space(4.0);
+                    }
+
+                    for (s_idx, card) in input.summaries.iter().enumerate() {
+                        if s_idx > 0 {
+                            ui.separator();
+                        }
+                        match &card.payload {
+                            JobSummaryPayload::Ingest { label, result } => match result {
+                                Ok(summary) => {
+                                    let has_errors = !summary.errors.is_empty();
+                                    let title_color = if has_errors {
+                                        AMBER_ACCENT
+                                    } else {
+                                        SUCCESS_GREEN
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(if has_errors {
+                                                format!("{label} finished with errors")
+                                            } else {
+                                                format!("{label} complete")
+                                            })
+                                            .strong()
+                                            .color(title_color),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    action =
+                                                        BackgroundHudAction::DismissSummary(card.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    let manifest_note = if summary.manifests_written > 0 {
+                                        format!(", {} manifest(s)", summary.manifests_written)
+                                    } else {
+                                        String::new()
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} copied ({}) · {} trash skipped · {} existing · {} renamed{manifest_note}",
+                                            summary.files_copied,
+                                            format_hud_bytes(summary.bytes_copied),
+                                            summary.trash_skipped,
+                                            summary.skipped_existing,
+                                            summary.renamed
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(Color32::from_gray(225)),
+                                    );
+                                    for err in summary.errors.iter().take(4) {
+                                        ui.label(RichText::new(err).size(11.0).color(ERROR_SOFT));
+                                    }
+                                    if summary.errors.len() > 4 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "…and {} more errors",
+                                                summary.errors.len() - 4
+                                            ))
+                                            .size(10.5),
+                                        );
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for shoot_path in &summary.shoots_touched {
+                                            let shoot_label = shoot_path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("shoot");
+                                            if ui
+                                                .small_button(format!("Open {shoot_label}"))
+                                                .on_hover_text(shoot_path.display().to_string())
+                                                .clicked()
+                                            {
+                                                action = BackgroundHudAction::OpenShoot(
+                                                    shoot_path.clone(),
+                                                );
+                                            }
+                                        }
+                                        if input.ingest_open {
+                                            if input.ingest_remaining_count > 0 {
+                                                if ui
+                                                    .small_button(format!(
+                                                        "Continue browsing ({} remaining)",
+                                                        input.ingest_remaining_count
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    action =
+                                                        BackgroundHudAction::ContinueIngestBrowsing(
+                                                            card.id,
+                                                        );
+                                                }
+                                            } else {
+                                                if ui.small_button("Show handled").clicked() {
+                                                    action = BackgroundHudAction::ShowHandledIngest;
+                                                }
+                                                if ui.small_button("Close Ingest").clicked() {
+                                                    action = BackgroundHudAction::CloseIngest;
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(err) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{label} failed"))
+                                                .strong()
+                                                .color(ERROR_RED),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    action =
+                                                        BackgroundHudAction::DismissSummary(card.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(RichText::new(err).size(11.0).color(ERROR_SOFT));
+                                }
+                            },
+                            JobSummaryPayload::Execute { label, result } => match result {
+                                Ok(summary) => {
+                                    let has_issues =
+                                        !summary.conflicts.is_empty() || !summary.errors.is_empty();
+                                    let title_color = if has_issues {
+                                        AMBER_ACCENT
+                                    } else {
+                                        SUCCESS_GREEN
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{label} finished"))
+                                                .strong()
+                                                .color(title_color),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    action =
+                                                        BackgroundHudAction::DismissSummary(card.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "moved {} · exported {} · skipped {} · cleaned {}",
+                                            summary.moved,
+                                            summary.exported,
+                                            summary.skipped,
+                                            summary.removed_exports
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(Color32::from_gray(225)),
+                                    );
+                                    for conflict in summary.conflicts.iter().take(4) {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Conflict ({}): {}",
+                                                conflict.stem, conflict.reason
+                                            ))
+                                            .size(11.5)
+                                            .color(AMBER_ACCENT),
+                                        );
+                                    }
+                                    if summary.conflicts.len() > 4 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "…and {} more conflicts",
+                                                summary.conflicts.len() - 4
+                                            ))
+                                            .size(11.0),
+                                        );
+                                    }
+                                    for err in summary.errors.iter().take(4) {
+                                        ui.label(RichText::new(err).size(11.5).color(ERROR_RED));
+                                    }
+                                    if summary.errors.len() > 4 {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "…and {} more errors",
+                                                summary.errors.len() - 4
+                                            ))
+                                            .size(11.0),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{label} failed"))
+                                                .strong()
+                                                .color(ERROR_RED),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    action =
+                                                        BackgroundHudAction::DismissSummary(card.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(RichText::new(err).size(11.0).color(ERROR_SOFT));
+                                }
+                            },
+                            JobSummaryPayload::OfflineCacheShoots { label, summary } => {
+                                let has_errors = summary.failed > 0;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if has_errors {
+                                            format!("{label} finished with errors")
+                                        } else {
+                                            format!("{label} complete")
+                                        })
+                                        .strong()
+                                        .color(if has_errors {
+                                            AMBER_ACCENT
+                                        } else {
+                                            SUCCESS_GREEN
+                                        }),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("×").clicked() {
+                                                action =
+                                                    BackgroundHudAction::DismissSummary(card.id);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} shoot(s) · {} new · {} reused · {} failed",
+                                        summary.shoots_cached,
+                                        summary.generated,
+                                        summary.reused,
+                                        summary.failed
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(Color32::from_gray(215)),
+                                );
+                            }
+                            JobSummaryPayload::DriveCache { label, result } => match result {
+                                Ok(summary) => {
+                                    let has_errors = summary.failed > 0;
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{label} complete"))
+                                                .strong()
+                                                .color(if has_errors {
+                                                    AMBER_ACCENT
+                                                } else {
+                                                    SUCCESS_GREEN
+                                                }),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    action =
+                                                        BackgroundHudAction::DismissSummary(card.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} shoot(s) · {} new · {} reused · {} failed",
+                                            summary.shoots_indexed,
+                                            summary.generated,
+                                            summary.reused,
+                                            summary.failed
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(Color32::from_gray(215)),
+                                    );
+                                }
+                                Err(err) => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{label} failed"))
+                                                .strong()
+                                                .color(ERROR_RED),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui.small_button("×").clicked() {
+                                                    action =
+                                                        BackgroundHudAction::DismissSummary(card.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(RichText::new(err).size(11.0).color(ERROR_SOFT));
+                                }
+                            },
+                        }
+                    }
+
+                    if !input.summaries.is_empty() && !input.jobs.is_empty() {
+                        ui.separator();
+                    }
+
+                    for (j_idx, job) in input.jobs.iter().enumerate() {
+                        if j_idx > 0 {
+                            ui.add_space(4.0);
+                        }
                         ui.horizontal(|ui| {
-                            let has_issues =
-                                !summary.conflicts.is_empty() || !summary.errors.is_empty();
-                            let title_color = if has_issues {
-                                AMBER_ACCENT
+                            if job.running {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(&job.label).strong().color(Color32::WHITE),
+                                );
                             } else {
-                                SUCCESS_GREEN
-                            };
-                            ui.label(
-                                RichText::new("Execute finished")
-                                    .strong()
-                                    .color(title_color),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
-                                    dismiss = true;
-                                }
-                            });
+                                ui.label(
+                                    RichText::new(format!("Queued · {}", job.label))
+                                        .size(11.5)
+                                        .color(TEXT_LIGHT_205),
+                                );
+                            }
+                            if job.cancellable {
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Cancel").clicked() {
+                                        action = BackgroundHudAction::CancelJob(job.id);
+                                    }
+                                });
+                            }
                         });
-                        ui.label(
-                            RichText::new(format!(
-                                "moved {} · exported {} · skipped {} · cleaned {}",
-                                summary.moved,
-                                summary.exported,
-                                summary.skipped,
-                                summary.removed_exports
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(Color32::from_gray(225)),
-                        );
-                        if !summary.conflicts.is_empty() {
-                            ui.add_space(4.0);
-                            for conflict in summary.conflicts.iter().take(4) {
+                        if job.running
+                            && let Some(p) = &job.progress
+                        {
+                            if !p.stage.is_empty() {
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Conflict ({}): {}",
-                                        conflict.stem, conflict.reason
-                                    ))
-                                    .size(11.5)
-                                    .color(AMBER_ACCENT),
+                                    RichText::new(&p.stage)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(TEXT_MUTED_165),
                                 );
                             }
-                            if summary.conflicts.len() > 4 {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "…and {} more conflicts",
-                                        summary.conflicts.len() - 4
-                                    ))
-                                    .size(11.0),
-                                );
-                            }
-                        }
-                        if !summary.errors.is_empty() {
-                            ui.add_space(4.0);
-                            for err in summary.errors.iter().take(4) {
-                                ui.label(RichText::new(err).size(11.5).color(ERROR_RED));
-                            }
-                            if summary.errors.len() > 4 {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "…and {} more errors",
-                                        summary.errors.len() - 4
-                                    ))
-                                    .size(11.0),
+                            if p.total > 0 {
+                                let frac = (p.completed as f32 / p.total as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    ProgressBar::new(frac)
+                                        .text(format!("{} / {}", p.completed, p.total)),
                                 );
                             }
                         }
@@ -699,7 +1013,7 @@ pub fn show_execute_toast(
                 });
         });
 
-    dismiss
+    action
 }
 
 /// Renders the floating top Crop & Straighten toolbar (`c`).
@@ -1431,10 +1745,18 @@ mod tests {
         );
 
         let ctx2 = egui::Context::default();
-        let summary = ExecuteSummary {
+        let summary = crate::shoot::execute::ExecuteSummary {
             errors: (1..=6).map(|i| format!("error {i}")).collect(),
             ..Default::default()
         };
+        let cards = vec![JobSummaryCard {
+            id: 1,
+            payload: JobSummaryPayload::Execute {
+                label: "Execute shoot".to_string(),
+                result: Ok(summary),
+            },
+            auto_fade_at: None,
+        }];
         let mut out2 = egui::FullOutput::default();
         for _ in 0..3 {
             let raw = egui::RawInput {
@@ -1445,7 +1767,15 @@ mod tests {
                 ..Default::default()
             };
             out2 = ctx2.run_ui(raw, |ui| {
-                let _ = show_execute_toast(ui.ctx(), false, None, Some(&summary), None);
+                let _ = show_background_jobs_hud(
+                    ui.ctx(),
+                    &BackgroundHudInput {
+                        jobs: &[],
+                        summaries: &cards,
+                        ingest_open: false,
+                        ingest_remaining_count: 0,
+                    },
+                );
             });
             out2.textures_delta.clear();
         }
@@ -1457,8 +1787,71 @@ mod tests {
         let has_more_errors_label = texts.iter().any(|t| t.contains("2 more errors"));
         assert!(
             has_more_errors_label,
-            "expected '…and 2 more errors' in execute toast, got: {texts:?}"
+            "expected '…and 2 more errors' in execute HUD card, got: {texts:?}"
         );
+
+        // Verify stacked summaries render "Dismiss all" and context-aware ingest actions.
+        let stacked = vec![
+            JobSummaryCard {
+                id: 10,
+                payload: JobSummaryPayload::Ingest {
+                    label: "Ingest CARD".to_string(),
+                    result: Ok(crate::ingest::execute::IngestSummary {
+                        shoots_touched: vec![PathBuf::from("/lib/2026/2026-12-22")],
+                        files_copied: 2,
+                        ..Default::default()
+                    }),
+                },
+                auto_fade_at: None,
+            },
+            JobSummaryCard {
+                id: 11,
+                payload: JobSummaryPayload::OfflineCacheShoots {
+                    label: "Caching 2026-12-22".to_string(),
+                    summary: crate::ui::jobs::ShootCacheSummary {
+                        shoots_cached: 1,
+                        generated: 2,
+                        ..Default::default()
+                    },
+                },
+                auto_fade_at: None,
+            },
+        ];
+        let mut out3 = egui::FullOutput::default();
+        for _ in 0..2 {
+            out3 = ctx2.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_background_jobs_hud(
+                        ui.ctx(),
+                        &BackgroundHudInput {
+                            jobs: &[],
+                            summaries: &stacked,
+                            ingest_open: true,
+                            ingest_remaining_count: 3,
+                        },
+                    );
+                },
+            );
+            out3.textures_delta.clear();
+        }
+        let mut texts3 = Vec::new();
+        for clipped in &out3.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts3);
+        }
+        assert!(texts3.iter().any(|t| t.contains("Dismiss all")));
+        assert!(
+            texts3
+                .iter()
+                .any(|t| t.contains("Continue browsing (3 remaining)"))
+        );
+        assert!(texts3.iter().any(|t| t.contains("Open 2026-12-22")));
     }
 
     #[test]

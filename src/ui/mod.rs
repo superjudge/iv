@@ -56,9 +56,9 @@ use self::input::egui_key_to_ascii_char;
 use self::jobs::{BackgroundJobs, JobEvent, JobKind, JobOutcome, JobSpec};
 use self::keymap::{Action, Filter, KeyEvent, Mode};
 use self::overlays::{
-    APP_VERSION, HistogramOverlayOutput, StatusBarAction, StatusBarState, show_config_error_banner,
-    show_crop_toolbar, show_execute_toast, show_help_modal, show_histogram_overlay,
-    show_offline_shoot_banner, show_status_bar,
+    APP_VERSION, BackgroundHudAction, BackgroundHudInput, HistogramOverlayOutput, StatusBarAction,
+    StatusBarState, show_background_jobs_hud, show_config_error_banner, show_crop_toolbar,
+    show_help_modal, show_histogram_overlay, show_offline_shoot_banner, show_status_bar,
 };
 use self::session::{
     KeyRetentionQuery, OfflineShootNotice, SessionCommand, SessionCtx, SessionEffects, UiSession,
@@ -382,6 +382,10 @@ impl IvApp {
         self.session.execute_last_summary()
     }
 
+    pub fn job_summaries(&self) -> &[self::session::JobSummaryCard] {
+        self.session.job_summaries()
+    }
+
     pub fn ingest_open(&self) -> bool {
         self.session.ingest_open()
     }
@@ -597,6 +601,9 @@ impl IvApp {
                         label: String::new(),
                     });
                 }
+                SessionCommand::CancelBackgroundJob(id) => {
+                    self.jobs.cancel(id);
+                }
                 SessionCommand::ComputeAutoLevels => self.compute_and_apply_auto_levels(),
                 SessionCommand::CloseWindow => {
                     self.jobs.cancel_all_cache_jobs();
@@ -773,7 +780,9 @@ impl IvApp {
                     }
                     updated = true;
                 }
-                JobEvent::Completed { id, outcome, .. } => {
+                JobEvent::Completed {
+                    id, label, outcome, ..
+                } => {
                     match outcome {
                         JobOutcome::Ingest {
                             target_root_path,
@@ -803,7 +812,13 @@ impl IvApp {
                                     .adopt_drive_cache_completion(result, Instant::now()),
                             );
                         }
-                        JobOutcome::OfflineCacheShoots { .. } => {}
+                        JobOutcome::OfflineCacheShoots { summary, .. } => {
+                            effects.merge(self.session.adopt_shoot_cache_completion(
+                                label,
+                                summary,
+                                Instant::now(),
+                            ));
+                        }
                     }
                     updated = true;
                 }
@@ -1497,7 +1512,8 @@ impl IvApp {
             }
         }
 
-        let toast_visible = self.session.has_execute_toast();
+        let job_snapshots = self.jobs.snapshots();
+        let toast_visible = self.session.has_hud_overlay(!job_snapshots.is_empty());
 
         // 4. Floating Crop & Straighten toolbar ('c') + Interactive Histogram ('H')
         if self.session.mode() == Mode::Crop
@@ -1611,9 +1627,6 @@ impl IvApp {
                         }
                         IngestViewAction::Close => {
                             self.apply_widget(WidgetEvent::IngestClose);
-                        }
-                        IngestViewAction::OpenResultShoot(path) => {
-                            self.apply_widget(WidgetEvent::IngestOpenResultShoot(path));
                         }
                         IngestViewAction::ConfirmDiscard => {
                             self.apply_widget(WidgetEvent::IngestConfirmDiscard);
@@ -1827,11 +1840,11 @@ impl IvApp {
                 let empty_msg = if let Some(ing) = self.session.ingest()
                     && !ing.photos.is_empty()
                     && !ing.show_handled
-                    && ing.handled_count() > 0
+                    && ing.hidden_count() > 0
                 {
                     format!(
-                        "All {} photo(s) on this source were already handled — click \"Show handled\" to reveal them",
-                        ing.handled_count()
+                        "All {} photo(s) on this source are handled or queued/ingesting — click \"Show handled\" to reveal them",
+                        ing.hidden_count()
                     )
                 } else {
                     "No photos in current view".to_string()
@@ -1848,15 +1861,39 @@ impl IvApp {
             }
         });
 
-        // 6. Execute progress / summary toast
-        if show_execute_toast(
+        // 6. Unified top-right background jobs & completion summaries HUD
+        let hud_action = show_background_jobs_hud(
             &ctx,
-            self.session.execute_in_flight(),
-            self.session.execute_progress(),
-            self.session.execute_last_summary(),
-            self.session.execute_last_error(),
-        ) {
-            self.apply_widget(WidgetEvent::DismissExecuteToast);
+            &BackgroundHudInput {
+                jobs: &job_snapshots,
+                summaries: self.session.job_summaries(),
+                ingest_open: self.session.ingest_open(),
+                ingest_remaining_count: self.session.ingest_remaining_unhandled_count(),
+            },
+        );
+        match hud_action {
+            BackgroundHudAction::None => {}
+            BackgroundHudAction::CancelJob(id) => {
+                self.apply_widget(WidgetEvent::CancelBackgroundJob(id));
+            }
+            BackgroundHudAction::DismissSummary(id) => {
+                self.apply_widget(WidgetEvent::DismissJobSummary(id));
+            }
+            BackgroundHudAction::DismissAllSummaries => {
+                self.apply_widget(WidgetEvent::DismissAllJobSummaries);
+            }
+            BackgroundHudAction::OpenShoot(path) => {
+                self.apply_widget(WidgetEvent::IngestOpenResultShoot(path));
+            }
+            BackgroundHudAction::ContinueIngestBrowsing(id) => {
+                self.apply_widget(WidgetEvent::IngestContinueBrowsing(id));
+            }
+            BackgroundHudAction::ShowHandledIngest => {
+                self.apply_widget(WidgetEvent::IngestToggleShowHandled);
+            }
+            BackgroundHudAction::CloseIngest => {
+                self.apply_widget(WidgetEvent::IngestClose);
+            }
         }
 
         // 7. '?' Modal Cheatsheet

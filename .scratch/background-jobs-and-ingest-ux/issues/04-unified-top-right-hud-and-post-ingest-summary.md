@@ -4,14 +4,14 @@
 
 **Blocked by:** 02: Unlimited FIFO Ingest queueing, dry-run reservations, and immediate batch hand-off, 03: Non-blocking navigation, harmonized Shoot :execute, greyed-out busy Shoots, and quit guards
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Unified top-right floating HUD renders active job progress (`stage`, `done/total` progress bar), queued jobs, cancel buttons (for running/queued cache jobs and queued write jobs), and stacked completion summary cards—replacing `show_execute_toast` and the inline **Ingest** progress/summary UI.
-- [ ] Immediately when **Ingest** copying reaches 100%, its completion summary card appears in the HUD while the auto-queued **Offline Cache** job appears underneath with live per-photo progress and a `Cancel` button.
-- [ ] Clean **Offline Cache** / `:cache-drive` completion cards auto-fade after ~4 seconds via deterministic `UiSession::tick(now)` (errors stay visible until dismissed).
-- [ ] **Ingest** and **Shoot** `:execute` completion cards remain stacked until dismissed (`×`, `Esc`, `"Continue browsing"`, or starting a new selection/mark in **Ingest**), with a `"Dismiss all"` button whenever more than one summary card is open.
-- [ ] **Ingest** completion cards show context-aware actions:
+- [x] Unified top-right floating HUD renders active job progress (`stage`, `done/total` progress bar), queued jobs, cancel buttons (for running/queued cache jobs and queued write jobs), and stacked completion summary cards—replacing `show_execute_toast` and the inline **Ingest** progress/summary UI.
+- [x] Immediately when **Ingest** copying reaches 100%, its completion summary card appears in the HUD while the auto-queued **Offline Cache** job appears underneath with live per-photo progress and a `Cancel` button.
+- [x] Clean **Offline Cache** / `:cache-drive` completion cards auto-fade after ~4 seconds via deterministic `UiSession::tick(now)` (errors stay visible until dismissed).
+- [x] **Ingest** and **Shoot** `:execute` completion cards remain stacked until dismissed (`×`, `Esc`, `"Continue browsing"`, or starting a new selection/mark in **Ingest**), with a `"Dismiss all"` button whenever more than one summary card is open.
+- [x] **Ingest** completion cards show context-aware actions:
   - In **Ingest** view with remaining un-ingested photos: counts/errors, `"Open <shoot>"`, `"Continue browsing (N remaining)"`, `×` / `Esc`.
   - In **Ingest** view with 0 remaining: counts/errors, `"Open <shoot>"`, `"Show handled"`, `"Close Ingest"`, `×` / `Esc`.
   - Outside **Ingest** view: counts/errors, `"Open <shoot>"`, `×` / `Esc`.
-- [ ] End-to-end headless tests in `tests/end_to_end_ingest.rs` and `tests/end_to_end_shoot.rs` cover multi-batch FIFO **Ingest** queueing, immediate post-copy summary + background **Offline Cache** hand-off, `"Continue browsing"`, non-blocking `:execute` switching, busy-**Shoot** refusal, and HUD dismissal; `docs/BACKLOG.md` retires the two completed backlog items; `just verify` passes.
+- [x] End-to-end headless tests in `tests/end_to_end_ingest.rs` and `tests/end_to_end_shoot.rs` cover multi-batch FIFO **Ingest** queueing, immediate post-copy summary + background **Offline Cache** hand-off, `"Continue browsing"`, non-blocking `:execute` switching, busy-**Shoot** refusal, and HUD dismissal; `docs/BACKLOG.md` retires the two completed backlog items; `just verify` passes.

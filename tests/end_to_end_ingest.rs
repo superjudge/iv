@@ -796,3 +796,114 @@ fn headless_iv_app_ingest_passively_caches_offline_previews_for_disconnected_roo
     assert!(raw.jpeg_path.is_none());
     assert!(raw.raw_path.is_some());
 }
+
+#[test]
+fn headless_iv_app_fifo_multi_batch_ingest_hud_continue_browsing_and_decoupled_cache() {
+    use iv::ui::keymap::Action;
+
+    let dir = TempDir::new().unwrap();
+    let card = dir.path().join("CARD");
+    let lib = dir.path().join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let jpg_a = make_exif_jpeg(16, 16, "2026:12:22 08:00:00");
+    let jpg_b = make_exif_jpeg(24, 16, "2026:12:22 09:00:00");
+    let jpg_c = make_exif_jpeg(16, 16, "2026:12:22 10:00:00");
+    let jpg_d = make_exif_jpeg(16, 16, "2026:12:22 11:00:00");
+    write_file(&card.join("DCIM/100_FUJI/DSCF0001.JPG"), &jpg_a);
+    write_file(&card.join("DCIM/101_FUJI/DSCF0001.JPG"), &jpg_b);
+    write_file(&card.join("DCIM/100_FUJI/DSCF0002.JPG"), &jpg_c);
+    write_file(&card.join("DCIM/100_FUJI/DSCF0003.JPG"), &jpg_d);
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".into(),
+            path: lib.clone(),
+            ingest_default: true,
+        }],
+        ..Default::default()
+    };
+    let mut app = IvApp::new_headless(None, cfg, None, cache_path);
+    app.open_ingest(Some(card));
+    assert_eq!(app.ingest_state().unwrap().photos.len(), 4);
+
+    // Queue batch 1 (DCIM/100_FUJI/DSCF0001.JPG) -> hides immediately, leaves 3 remaining.
+    let idx_1 = app
+        .ingest_state()
+        .unwrap()
+        .photos
+        .iter()
+        .position(|p| p.key == "dcim/100_fuji/dscf0001")
+        .unwrap();
+    app.apply_widget(WidgetEvent::GridClickPhoto(idx_1));
+    app.handle_key_event(key("m"));
+    app.apply_action(Action::Execute);
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+    assert_eq!(app.ingest_state().unwrap().selected_count(), 0);
+    assert_eq!(
+        app.ingest_state().unwrap().target_mode,
+        iv::ingest::plan::IngestTargetMode::ByDate
+    );
+
+    // Queue batch 2 immediately (DCIM/101_FUJI/DSCF0001.JPG) -> reservation sees _2 rename!
+    let idx_2 = app
+        .ingest_state()
+        .unwrap()
+        .photos
+        .iter()
+        .position(|p| p.key == "dcim/101_fuji/dscf0001")
+        .unwrap();
+    app.apply_widget(WidgetEvent::GridClickPhoto(idx_2));
+    app.handle_key_event(key("m"));
+    app.apply_action(Action::Execute);
+    let plan2 = app
+        .ingest_state()
+        .unwrap()
+        .plan
+        .as_ref()
+        .expect("batch 2 plan");
+    assert_eq!(plan2.renames.len(), 1);
+    assert_eq!(plan2.renames[0].resolved_stem, "DSCF0001_2");
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+
+    // Wait for all queued ingest + decoupled cache jobs to finish and drain their events.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        let has_cache_summary = app.job_summaries().iter().any(|c| {
+            matches!(
+                c.payload,
+                iv::ui::session::JobSummaryPayload::OfflineCacheShoots { .. }
+            )
+        });
+        if !app.has_active_background_jobs() && app.job_summaries().len() >= 2 && has_cache_summary
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ingest and decoupled cache jobs (summaries={:?})",
+            app.job_summaries()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let shoot_dir = lib.join("2026/2026-12-22");
+    assert_eq!(
+        std::fs::read(shoot_dir.join("DSCF0001.JPG")).unwrap(),
+        jpg_a
+    );
+    assert_eq!(
+        std::fs::read(shoot_dir.join("DSCF0001_2.JPG")).unwrap(),
+        jpg_b
+    );
+
+    // Stacked HUD summaries render cleanly, and Esc dismisses them.
+    assert!(app.job_summaries().len() >= 2);
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    out.textures_delta.clear();
+    app.apply_action(Action::ExitToNormal);
+    assert!(app.job_summaries().is_empty());
+}

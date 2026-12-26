@@ -1,15 +1,12 @@
-use std::path::PathBuf;
-
 use egui::{
-    Align, Align2, Button, Color32, ComboBox, CornerRadius, Frame, Margin, ProgressBar, RichText,
-    Stroke, Window,
+    Align, Align2, Button, Color32, ComboBox, CornerRadius, Frame, Margin, RichText, Stroke, Window,
 };
 
 use super::session::{IngestSessionState, PendingIngestDiscard};
 use super::theme::{
     AMBER_ACCENT, AMBER_DEEP, BANNER_WARN_BG, BANNER_WARN_TEXT, BANNER_WARN_TITLE, CANVAS_BG,
-    COMMAND_GREEN, ERROR_RED, ERROR_SOFT, PILL_ACTIVE_BG, SKY_ACCENT, SLATE_MUTED, SUCCESS_GREEN,
-    TEXT_LIGHT_205, TEXT_MUTED_130, TEXT_MUTED_135, TEXT_MUTED_165, TITLE_SLATE,
+    COMMAND_GREEN, ERROR_RED, ERROR_SOFT, PILL_ACTIVE_BG, SKY_ACCENT, SLATE_MUTED, TEXT_LIGHT_205,
+    TEXT_MUTED_130, TEXT_MUTED_135, TEXT_MUTED_165, TITLE_SLATE,
 };
 use crate::ingest::history::IngestDisposition;
 use crate::ingest::plan::{IngestPlan, IngestRefusal, IngestTargetMode};
@@ -23,7 +20,6 @@ pub enum IngestViewAction {
     ConfirmExecute,
     CancelPlanModal,
     Close,
-    OpenResultShoot(PathBuf),
     ConfirmDiscard,
     CancelDiscard,
     ToggleShowHandled,
@@ -322,105 +318,6 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
                             ))
                             .size(11.5)
                             .color(BANNER_WARN_TITLE),
-                        );
-                    });
-            }
-
-            if state.executing {
-                ui.add_space(6.0);
-                if let Some(prog) = &state.progress {
-                    let frac = if prog.total > 0 {
-                        prog.completed as f32 / prog.total as f32
-                    } else {
-                        0.0
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "{} ({}/{})",
-                            prog.stage, prog.completed, prog.total
-                        ))
-                        .monospace()
-                        .size(11.5)
-                        .color(Color32::WHITE),
-                    );
-                    ui.add(ProgressBar::new(frac).show_percentage());
-                } else {
-                    ui.spinner();
-                }
-            }
-
-            if let Some(summary) = &state.last_summary {
-                ui.add_space(6.0);
-                let border = if summary.errors.is_empty() {
-                    SUCCESS_GREEN
-                } else {
-                    AMBER_DEEP
-                };
-                Frame::NONE
-                    .fill(Color32::from_rgb(20, 32, 26))
-                    .stroke(Stroke::new(1.0, border))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        let manifest_note = if summary.manifests_written > 0 {
-                            format!(", {} manifest(s) updated", summary.manifests_written)
-                        } else {
-                            String::new()
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "Ingest complete: {} file(s) copied ({}), {} trash skipped, {} skipped existing, {} renamed{manifest_note}",
-                                summary.files_copied,
-                                format_bytes(summary.bytes_copied),
-                                summary.trash_skipped,
-                                summary.skipped_existing,
-                                summary.renamed
-                            ))
-                            .strong()
-                            .size(11.5)
-                            .color(if summary.errors.is_empty() {
-                                COMMAND_GREEN
-                            } else {
-                                AMBER_ACCENT
-                            }),
-                        );
-                        if !summary.errors.is_empty() {
-                            for err in summary.errors.iter().take(4) {
-                                ui.label(RichText::new(err).size(11.0).color(ERROR_SOFT));
-                            }
-                        }
-                        if !summary.shoots_touched.is_empty() {
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for shoot_path in &summary.shoots_touched {
-                                    let label = shoot_path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("shoot");
-                                    if ui
-                                        .small_button(format!("Open {label}"))
-                                        .on_hover_text(shoot_path.display().to_string())
-                                        .clicked()
-                                    {
-                                        action =
-                                            IngestViewAction::OpenResultShoot(shoot_path.clone());
-                                    }
-                                }
-                            });
-                        }
-                    });
-            } else if let Some(err) = &state.last_error {
-                ui.add_space(6.0);
-                Frame::NONE
-                    .fill(Color32::from_rgb(42, 20, 22))
-                    .stroke(Stroke::new(1.0, ERROR_SOFT))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("Ingest failed: {err}"))
-                                .size(11.5)
-                                .color(ERROR_SOFT),
                         );
                     });
             }

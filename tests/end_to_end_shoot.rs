@@ -1000,3 +1000,68 @@ fn headless_iv_app_cache_drive_non_eviction_online_prune_and_cache_prune() {
         app.status_message()
     );
 }
+
+#[test]
+fn headless_iv_app_non_blocking_execute_switch_busy_refusal_and_hud_summary() {
+    use iv::ui::keymap::Action;
+    use iv::ui::session::WidgetEvent;
+
+    let dir = TempDir::new().unwrap();
+    let lib = dir.path().join("lib");
+    let shoot_a = lib.join("2026/shoot-a");
+    let shoot_b = lib.join("2026/shoot-b");
+    std::fs::create_dir_all(&shoot_a).unwrap();
+    std::fs::create_dir_all(&shoot_b).unwrap();
+    std::fs::write(
+        shoot_a.join("A1.JPG"),
+        make_simple_rgb_jpeg(32, 24, "2026:12:22 10:00:00"),
+    )
+    .unwrap();
+    std::fs::write(
+        shoot_b.join("B1.JPG"),
+        make_simple_rgb_jpeg(32, 24, "2026:12:22 10:05:00"),
+    )
+    .unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".into(),
+            path: lib.clone(),
+            ingest_default: true,
+        }],
+        ..Default::default()
+    };
+
+    let mut app = IvApp::new_headless(Some(shoot_a.clone()), cfg, None, cache_path);
+    app.apply_action(Action::SetMark(Mark::Keep));
+    app.apply_action(Action::Execute);
+
+    // Immediately switch to shoot-b non-blockingly and queue :execute on shoot-b too.
+    app.apply_widget(WidgetEvent::SidebarOpenShoot(shoot_b.clone()));
+    assert_eq!(app.shoot().unwrap().root, shoot_b);
+    app.apply_action(Action::SetMark(Mark::Reject));
+    app.apply_action(Action::Execute);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if !app.has_active_background_jobs() && app.job_summaries().len() == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for execute jobs (summaries={:?})",
+            app.job_summaries()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(shoot_a.join("selected/A1.JPG").is_file());
+    assert!(shoot_b.join("rejected/B1.JPG").is_file());
+    assert_eq!(app.job_summaries().len(), 2);
+
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    out.textures_delta.clear();
+}
