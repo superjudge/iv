@@ -2,6 +2,7 @@ pub mod command;
 pub mod grid;
 pub mod ingest_view;
 mod input;
+pub mod jobs;
 pub mod keymap;
 pub mod overlays;
 pub mod session;
@@ -37,13 +38,13 @@ use crate::ingest::history::{
 use crate::ingest::plan::{online_ingest_roots, plan_ingest_batch};
 use crate::ingest::{IngestScan, IngestSource, MountedIngestSource};
 use crate::model::EditParams;
-use crate::shoot::execute::{ExecuteProgress, ExecuteSummary, execute_shoot};
+use crate::shoot::execute::ExecuteSummary;
 use crate::shoot::library::{DriveStatus, LibraryDriveState, scan_library};
 use crate::shoot::manifest::save_manifest_atomic;
 use crate::shoot::offline_cache::{
-    DriveCacheProgress, DriveCacheSummary, cache_library_drive, cache_shoot_previews,
-    load_offline_shoot, offline_cache_dir_for_library_cache, prune_offline_cache_manual,
-    prune_online_drives, sync_shoot_metadata_to_offline_cache,
+    DriveCacheProgress, cache_shoot_previews, load_offline_shoot,
+    offline_cache_dir_for_library_cache, prune_offline_cache_manual, prune_online_drives,
+    sync_shoot_metadata_to_offline_cache,
 };
 use crate::shoot::{PhotoItem, Shoot, open_shoot_fast, reconcile_shoot_in_place};
 
@@ -52,6 +53,7 @@ use self::ingest_view::{
     IngestViewAction, show_ingest_empty_or_status, show_ingest_modals, show_ingest_top_panel,
 };
 use self::input::egui_key_to_ascii_char;
+use self::jobs::{BackgroundJobs, JobEvent, JobKind, JobOutcome, JobSpec};
 use self::keymap::{Action, Filter, KeyEvent, Mode};
 use self::overlays::{
     APP_VERSION, HistogramOverlayOutput, StatusBarAction, StatusBarState, show_config_error_banner,
@@ -59,8 +61,8 @@ use self::overlays::{
     show_offline_shoot_banner, show_status_bar,
 };
 use self::session::{
-    ExecuteCompletion, KeyRetentionQuery, OfflineShootNotice, SessionCommand, SessionCtx,
-    SessionEffects, UiSession, ViewportEffect, WidgetEvent,
+    KeyRetentionQuery, OfflineShootNotice, SessionCommand, SessionCtx, SessionEffects, UiSession,
+    ViewportEffect, WidgetEvent,
 };
 use self::sidebar::{LibrarySidebarInput, SidebarAction, show_library_sidebar};
 use self::theme::{
@@ -105,13 +107,6 @@ impl HistogramCacheKey {
 
 type ExifScanBatch = (u64, PathBuf, Vec<(String, ExifHeader)>);
 
-#[derive(Default)]
-struct ExecuteWorker {
-    handle: Option<std::thread::JoinHandle<()>>,
-    progress_rx: Option<crossbeam_channel::Receiver<ExecuteProgress>>,
-    done_rx: Option<crossbeam_channel::Receiver<(Shoot, Result<ExecuteSummary, String>)>>,
-}
-
 type IngestScanResult = (
     PathBuf,
     Result<IngestScan, String>,
@@ -124,14 +119,6 @@ struct IngestWorker {
     exec_handle: Option<std::thread::JoinHandle<()>>,
     progress_rx: Option<crossbeam_channel::Receiver<IngestProgress>>,
     done_rx: Option<crossbeam_channel::Receiver<Result<IngestSummary, String>>>,
-}
-
-#[derive(Default)]
-struct DriveCacheWorker {
-    handle: Option<std::thread::JoinHandle<()>>,
-    progress_rx: Option<crossbeam_channel::Receiver<DriveCacheProgress>>,
-    done_rx: Option<crossbeam_channel::Receiver<Result<DriveCacheSummary, String>>>,
-    cancel: Arc<AtomicBool>,
 }
 
 struct AppLaunchConfig<'a> {
@@ -163,9 +150,8 @@ pub struct IvApp {
     viewport: ViewportState,
     grid: GridState,
     histogram_cached: Option<(HistogramCacheKey, HistogramData)>,
-    execute: ExecuteWorker,
+    jobs: BackgroundJobs,
     ingest_worker: IngestWorker,
-    drive_cache_worker: DriveCacheWorker,
     exif_scan_generation: Arc<AtomicU64>,
     exif_scan_rx: Option<crossbeam_channel::Receiver<ExifScanBatch>>,
     last_window_title: String,
@@ -300,9 +286,8 @@ impl IvApp {
             viewport: ViewportState::default(),
             grid: GridState::default(),
             histogram_cached: None,
-            execute: ExecuteWorker::default(),
+            jobs: BackgroundJobs::new(egui_ctx.clone()),
             ingest_worker: IngestWorker::default(),
-            drive_cache_worker: DriveCacheWorker::default(),
             exif_scan_generation: Arc::new(AtomicU64::new(1)),
             exif_scan_rx: None,
             last_window_title: "iv".to_string(),
@@ -374,6 +359,10 @@ impl IvApp {
 
     pub fn drive_cache_in_flight(&self) -> bool {
         self.session.drive_cache_in_flight().is_some()
+    }
+
+    pub fn has_active_background_jobs(&self) -> bool {
+        self.jobs.has_any_active_or_queued()
     }
 
     pub fn library_scanning(&self) -> bool {
@@ -696,81 +685,77 @@ impl IvApp {
             }
         }
 
-        if let Some(rx) = &self.drive_cache_worker.progress_rx {
-            while let Ok(progress) = rx.try_recv() {
-                effects.merge(
-                    self.session
-                        .update_drive_cache_progress(progress, Instant::now()),
-                );
-                updated = true;
-            }
-        }
-
-        let drive_cache_done =
-            self.drive_cache_worker
-                .done_rx
-                .as_ref()
-                .and_then(|rx| match rx.try_recv() {
-                    Ok(res) => Some(res),
-                    Err(TryRecvError::Disconnected) => {
-                        Some(Err("drive cache worker disconnected".to_string()))
-                    }
-                    Err(TryRecvError::Empty) => None,
-                });
-        if let Some(res) = drive_cache_done {
-            if let Some(handle) = self.drive_cache_worker.handle.take() {
-                let _ = handle.join();
-            }
-            self.drive_cache_worker.progress_rx = None;
-            self.drive_cache_worker.done_rx = None;
-            effects.merge(
-                self.session
-                    .adopt_drive_cache_completion(res, Instant::now()),
-            );
-            updated = true;
-        }
-
-        if let Some(rx) = &self.execute.progress_rx {
-            while let Ok(progress) = rx.try_recv() {
-                effects.merge(self.session.update_execute_progress(progress));
-                updated = true;
-            }
-        }
-
-        let done_msg = self
-            .execute
-            .done_rx
-            .as_ref()
-            .and_then(|rx| match rx.try_recv() {
-                Ok(res) => Some(Ok(res)),
-                Err(TryRecvError::Disconnected) => Some(Err(())),
-                Err(TryRecvError::Empty) => None,
-            });
-
-        if let Some(done) = done_msg {
-            if let Some(handle) = self.execute.handle.take() {
-                let _ = handle.join();
-            }
-            self.execute.progress_rx = None;
-            self.execute.done_rx = None;
-            let outcome = match done {
-                Ok((shoot, Ok(summary))) => ExecuteCompletion::Succeeded { shoot, summary },
-                Ok((shoot, Err(error))) => {
-                    let root_accessible = shoot.root.is_dir();
-                    ExecuteCompletion::Failed {
-                        shoot,
-                        error,
-                        root_accessible,
-                    }
+        for event in self.jobs.poll() {
+            match event {
+                JobEvent::Started { .. } => {
+                    updated = true;
                 }
-                Err(()) => ExecuteCompletion::Disconnected,
-            };
-            effects.merge(
-                self.session
-                    .adopt_execute_completion(outcome, Instant::now()),
-            );
-            self.sync_active_shoot_offline_metadata();
-            updated = true;
+                JobEvent::Progress {
+                    kind,
+                    label,
+                    target_root_path,
+                    progress,
+                    ..
+                } => {
+                    match kind {
+                        JobKind::Execute => {
+                            effects.merge(self.session.update_execute_progress(
+                                crate::shoot::execute::ExecuteProgress {
+                                    stage: progress.stage,
+                                    completed: progress.completed,
+                                    total: progress.total,
+                                },
+                            ));
+                        }
+                        JobKind::DriveCache => {
+                            let drive_name = label
+                                .strip_prefix("Cache ")
+                                .unwrap_or(label.as_str())
+                                .to_string();
+                            effects.merge(self.session.update_drive_cache_progress(
+                                DriveCacheProgress {
+                                    drive_name,
+                                    root_path: target_root_path.unwrap_or_default(),
+                                    shoots_completed: progress.completed,
+                                    shoots_total: progress.total,
+                                    current_shoot: progress.stage,
+                                },
+                                Instant::now(),
+                            ));
+                        }
+                        JobKind::Ingest | JobKind::OfflineCacheShoot => {}
+                    }
+                    updated = true;
+                }
+                JobEvent::Completed { outcome, .. } => {
+                    match outcome {
+                        JobOutcome::Execute { completion, .. } => {
+                            effects.merge(
+                                self.session
+                                    .adopt_execute_completion(completion, Instant::now()),
+                            );
+                            self.sync_active_shoot_offline_metadata();
+                        }
+                        JobOutcome::DriveCache { result, .. } => {
+                            effects.merge(
+                                self.session
+                                    .adopt_drive_cache_completion(result, Instant::now()),
+                            );
+                        }
+                        JobOutcome::Ingest { .. } | JobOutcome::OfflineCacheShoots { .. } => {}
+                    }
+                    updated = true;
+                }
+                JobEvent::Cancelled { kind, reason, .. } => {
+                    if kind == JobKind::DriveCache {
+                        effects.merge(
+                            self.session
+                                .adopt_drive_cache_completion(Err(reason), Instant::now()),
+                        );
+                    }
+                    updated = true;
+                }
+            }
         }
 
         if let Some(rx) = &self.ingest_worker.scan_rx {
@@ -1077,61 +1062,13 @@ impl IvApp {
             .find(|d| d.root_path == root_path)
             .map(|d| d.shoots.clone())
             .unwrap_or_default();
-        let cache_dir = self.offline_cache_dir.clone();
-        let library_cache_path = self.library_cache_path.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.drive_cache_worker.cancel = Arc::clone(&cancel);
-        let ctx = self.egui_ctx.clone();
-        let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
-        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-        self.drive_cache_worker.progress_rx = Some(prog_rx);
-        self.drive_cache_worker.done_rx = Some(done_rx);
-
-        let handle = std::thread::Builder::new()
-            .name("iv-drive-cache".to_string())
-            .spawn(move || {
-                let prog_ctx = ctx.clone();
-                let (fwd_tx, fwd_rx) = crossbeam_channel::unbounded::<DriveCacheProgress>();
-                let worker = std::thread::spawn(move || {
-                    let effective_shoots = if shoots.is_empty() {
-                        let root = crate::config::LibraryRoot {
-                            name: drive_name.clone(),
-                            path: root_path.clone(),
-                            ingest_default: false,
-                        };
-                        scan_library(&[root], &library_cache_path)
-                            .into_iter()
-                            .next()
-                            .map(|d| d.shoots)
-                            .unwrap_or_default()
-                    } else {
-                        shoots
-                    };
-                    cache_library_drive(
-                        &cache_dir,
-                        &drive_name,
-                        &root_path,
-                        &effective_shoots,
-                        Some(&cancel),
-                        Some(&fwd_tx),
-                    )
-                });
-                while let Ok(p) = fwd_rx.recv() {
-                    let _ = prog_tx.send(p);
-                    if let Some(c) = &prog_ctx {
-                        c.request_repaint();
-                    }
-                }
-                let res = worker
-                    .join()
-                    .map_err(|_| "drive cache worker panicked".to_string());
-                let _ = done_tx.send(res);
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-            })
-            .expect("failed to spawn drive cache thread");
-        self.drive_cache_worker.handle = Some(handle);
+        self.jobs.enqueue(JobSpec::DriveCache {
+            cache_dir: self.offline_cache_dir.clone(),
+            library_cache_path: self.library_cache_path.clone(),
+            drive_name,
+            root_path,
+            shoots,
+        });
     }
 
     fn start_execute(&mut self) {
@@ -1145,53 +1082,13 @@ impl IvApp {
         }
         self.flush_if_dirty();
 
-        let mut shoot_clone = self.session.shoot().cloned().unwrap();
+        let shoot_clone = self.session.shoot().cloned().unwrap();
         let presets = self.session.config().presets.clone();
-        let ctx = self.egui_ctx.clone();
-
-        let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
-        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         self.session.mark_execute_started();
-        self.execute.progress_rx = Some(prog_rx);
-        self.execute.done_rx = Some(done_rx);
-
-        let handle = std::thread::Builder::new()
-            .name("iv-execute".to_string())
-            .spawn(move || {
-                let prog_ctx = ctx.clone();
-                let (fwd_tx, fwd_rx) = crossbeam_channel::unbounded::<ExecuteProgress>();
-                let worker = std::thread::spawn(move || {
-                    let res = execute_shoot(&mut shoot_clone, &presets, Some(fwd_tx));
-                    (res, shoot_clone)
-                });
-                while let Ok(p) = fwd_rx.recv() {
-                    let _ = prog_tx.send(p);
-                    if let Some(c) = &prog_ctx {
-                        c.request_repaint();
-                    }
-                }
-                let (res, shoot_out) = worker.join().unwrap_or_else(|_| {
-                    (
-                        Err(crate::shoot::ShootError::Io(std::io::Error::other(
-                            "execute worker panicked",
-                        ))),
-                        Shoot {
-                            root: PathBuf::new(),
-                            photos: Vec::new(),
-                            manifest_dirty: false,
-                            had_manifest_on_disk: false,
-                            stale_exports_to_clean: Vec::new(),
-                        },
-                    )
-                });
-                let payload = (shoot_out, res.map_err(|err| err.to_string()));
-                let _ = done_tx.send(payload);
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-            })
-            .expect("failed to spawn execute thread");
-        self.execute.handle = Some(handle);
+        self.jobs.enqueue(JobSpec::Execute {
+            shoot: shoot_clone,
+            presets,
+        });
     }
 
     fn start_ingest_open(&mut self, path: Option<PathBuf>) {
@@ -2002,9 +1899,7 @@ impl eframe::App for IvApp {
     }
 
     fn on_exit(&mut self) {
-        if let Some(handle) = self.execute.handle.take() {
-            let _ = handle.join();
-        }
+        self.jobs.shutdown_and_join();
         if let Some(handle) = self.ingest_worker.exec_handle.take() {
             let _ = handle.join();
         }

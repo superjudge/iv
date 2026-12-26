@@ -100,6 +100,15 @@ pub struct OfflineCacheStats {
     pub failed: usize,
 }
 
+/// Per-photo progress emitted by [`cache_shoot_previews_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShootCacheProgress {
+    pub shoot_root: PathBuf,
+    pub completed: usize,
+    pub total: usize,
+    pub stage: String,
+}
+
 /// Scope for manual `:cache-prune`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachePruneMode {
@@ -351,6 +360,18 @@ pub fn cache_shoot_previews(
     shoot: &Shoot,
     cancel: Option<&AtomicBool>,
 ) -> OfflineCacheStats {
+    cache_shoot_previews_with_progress(cache_dir, library_root, shoot, cancel, None)
+}
+
+/// Generates or reuses unedited ~1024 px WebP previews for `shoot` while emitting optional
+/// per-photo [`ShootCacheProgress`] updates on `progress_tx`.
+pub fn cache_shoot_previews_with_progress(
+    cache_dir: &Path,
+    library_root: Option<&Path>,
+    shoot: &Shoot,
+    cancel: Option<&AtomicBool>,
+    progress_tx: Option<&crossbeam_channel::Sender<ShootCacheProgress>>,
+) -> OfflineCacheStats {
     let existing_map: BTreeMap<String, OfflinePhotoEntry> =
         load_shoot_index(cache_dir, &shoot.root)
             .map(|idx| idx.photos.into_iter().map(|e| (e.key.clone(), e)).collect())
@@ -359,6 +380,19 @@ pub fn cache_shoot_previews(
     let previews_dir = shoot_previews_dir(cache_dir, &shoot.root);
     let mut stats = OfflineCacheStats::default();
     let mut entries = Vec::with_capacity(shoot.photos.len());
+    let total = shoot.photos.len();
+    let mut completed = 0usize;
+
+    if let Some(tx) = progress_tx
+        && total > 0
+    {
+        let _ = tx.send(ShootCacheProgress {
+            shoot_root: shoot.root.clone(),
+            completed: 0,
+            total,
+            stage: "Caching previews…".to_string(),
+        });
+    }
 
     for photo in &shoot.photos {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -366,10 +400,28 @@ pub fn cache_shoot_previews(
         }
         let Some(src_path) = photo.display_path() else {
             stats.failed += 1;
+            completed += 1;
+            if let Some(tx) = progress_tx {
+                let _ = tx.send(ShootCacheProgress {
+                    shoot_root: shoot.root.clone(),
+                    completed,
+                    total,
+                    stage: format!("Caching {}", photo.stem),
+                });
+            }
             continue;
         };
         let Some((src_size, src_mtime)) = source_file_stamp(src_path) else {
             stats.failed += 1;
+            completed += 1;
+            if let Some(tx) = progress_tx {
+                let _ = tx.send(ShootCacheProgress {
+                    shoot_root: shoot.root.clone(),
+                    completed,
+                    total,
+                    stage: format!("Caching {}", photo.stem),
+                });
+            }
             continue;
         };
 
@@ -385,6 +437,15 @@ pub fn cache_shoot_previews(
         if reusable {
             stats.reused += 1;
             entries.push(make_entry(photo, src_size, src_mtime, preview_file));
+            completed += 1;
+            if let Some(tx) = progress_tx {
+                let _ = tx.send(ShootCacheProgress {
+                    shoot_root: shoot.root.clone(),
+                    completed,
+                    total,
+                    stage: format!("Caching {}", photo.stem),
+                });
+            }
             continue;
         }
 
@@ -401,6 +462,15 @@ pub fn cache_shoot_previews(
                     "failed to generate offline cache WebP preview"
                 );
             }
+        }
+        completed += 1;
+        if let Some(tx) = progress_tx {
+            let _ = tx.send(ShootCacheProgress {
+                shoot_root: shoot.root.clone(),
+                completed,
+                total,
+                stage: format!("Caching {}", photo.stem),
+            });
         }
     }
 
@@ -1016,5 +1086,44 @@ mod tests {
         assert_eq!(all.previews_removed, 2);
         assert!(all.bytes_reclaimed > 0);
         assert!(!cache_dir.exists());
+    }
+
+    #[test]
+    fn cache_shoot_previews_with_progress_emits_monotonic_updates_and_respects_cancel() {
+        let dir = TempDir::new().unwrap();
+        let cache_dir = dir.path().join("offline_cache");
+        let shoot_dir = dir.path().join("shoot");
+        std::fs::create_dir_all(&shoot_dir).unwrap();
+        for name in ["P1.JPG", "P2.JPG", "P3.JPG"] {
+            std::fs::write(
+                shoot_dir.join(name),
+                encode_solid_rgb_jpeg(32, 24, [100, 120, 140], 90),
+            )
+            .unwrap();
+        }
+        let shoot = open_shoot(&shoot_dir).unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let stats = cache_shoot_previews_with_progress(&cache_dir, None, &shoot, None, Some(&tx));
+        assert_eq!(stats.generated, 3);
+        let events: Vec<ShootCacheProgress> = rx.try_iter().collect();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].completed, 0);
+        assert_eq!(events[0].total, 3);
+        assert_eq!(events[1].completed, 1);
+        assert_eq!(events[2].completed, 2);
+        assert_eq!(events[3].completed, 3);
+        assert!(events.iter().all(|e| e.shoot_root == shoot_dir));
+
+        let cancel = AtomicBool::new(true);
+        let (tx2, rx2) = crossbeam_channel::unbounded();
+        let cancelled_stats =
+            cache_shoot_previews_with_progress(&cache_dir, None, &shoot, Some(&cancel), Some(&tx2));
+        assert_eq!(cancelled_stats.generated, 0);
+        assert_eq!(cancelled_stats.reused, 0);
+        let cancelled_events: Vec<ShootCacheProgress> = rx2.try_iter().collect();
+        // Only the initial 0/3 event is sent before loop sees cancel=true and exits.
+        assert_eq!(cancelled_events.len(), 1);
+        assert_eq!(cancelled_events[0].completed, 0);
     }
 }

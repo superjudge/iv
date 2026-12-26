@@ -195,6 +195,9 @@ pub fn execute_ingest_with_history(
                             file.dest_path.display()
                         ));
                     }
+                    Err(IngestError::SourceNotFound(path)) => {
+                        return Err(IngestError::SourceNotFound(path));
+                    }
                     Err(IngestError::Io(io_err))
                         if is_fatal_storage_error(&plan.target_root_path, &io_err) =>
                     {

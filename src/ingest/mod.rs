@@ -207,9 +207,16 @@ impl IngestSource for MountedIngestSource {
         file: &IngestFileRef,
         dst: &Path,
     ) -> Result<IngestCopyOutcome, IngestError> {
-        match copy_file_atomic_no_overwrite(&file.path, dst)? {
-            CopyOutcome::Copied(bytes) => Ok(IngestCopyOutcome::Copied(bytes)),
-            CopyOutcome::Collision => Ok(IngestCopyOutcome::Collision),
+        if !self.root.is_dir() {
+            return Err(IngestError::SourceNotFound(self.root.clone()));
+        }
+        match copy_file_atomic_no_overwrite(&file.path, dst) {
+            Ok(CopyOutcome::Copied(bytes)) => Ok(IngestCopyOutcome::Copied(bytes)),
+            Ok(CopyOutcome::Collision) => Ok(IngestCopyOutcome::Collision),
+            Err(_io_err) if !self.root.is_dir() => {
+                Err(IngestError::SourceNotFound(self.root.clone()))
+            }
+            Err(io_err) => Err(IngestError::Io(io_err)),
         }
     }
 }
