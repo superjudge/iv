@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use chrono::{Local, NaiveDate, TimeZone};
 use exif::{Field, In, Tag, Value};
 use img_parts::ImageEXIF;
 use img_parts::jpeg::Jpeg;
@@ -83,7 +84,24 @@ fn headless_iv_app_ingests_dcim_card_with_collision_and_opens_result_shoot() {
     write_file(&card.join("DCIM/100_FUJI/DSCF0001.JPG"), &jpg_1);
     write_file(&card.join("DCIM/100_FUJI/DSCF0001.RAF"), &raf_1);
     write_file(&card.join("DCIM/101_FUJI/DSCF0001.JPG"), &jpg_2);
-    write_file(&card.join("DCIM/100_FUJI/NOEXIF.JPG"), &jpg_no_exif);
+    let noexif_path = card.join("DCIM/100_FUJI/NOEXIF.JPG");
+    write_file(&noexif_path, &jpg_no_exif);
+    let fixed_mtime: std::time::SystemTime = Local
+        .from_local_datetime(
+            &NaiveDate::from_ymd_opt(2026, 12, 22)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+        )
+        .earliest()
+        .unwrap()
+        .into();
+    std::fs::File::options()
+        .write(true)
+        .open(&noexif_path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(fixed_mtime))
+        .unwrap();
     write_file(&card.join("DCIM/100_FUJI/CLIP01.MOV"), b"video-bytes");
 
     let cfg = Config {
