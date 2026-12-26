@@ -572,9 +572,14 @@ fn headless_iv_app_mixed_day_batch_selection_named_shoot_and_incremental_merge()
     let m1 = load_manifest(&named_dir).unwrap().unwrap();
     assert_eq!(m1.photos["trip_1"].edit.exposure_ev, 0.5);
 
-    // Completed batch items drop out immediately leaving PRIV_1, TRIP_2, PRIV_2.
+    // Completed batch items drop out immediately leaving PRIV_1, TRIP_2, PRIV_2, and slug resets.
     assert_eq!(app.ingest_state().unwrap().selected_count(), 0);
     assert_eq!(app.ingest_state().unwrap().handled_count(), 2);
+    assert_eq!(
+        app.ingest_state().unwrap().target_mode,
+        iv::ingest::plan::IngestTargetMode::ByDate
+    );
+    assert!(app.ingest_state().unwrap().slug_input.is_empty());
 
     // Batch 2: select missed frame TRIP_2, edit (-0.25 EV), mark Keep, merge into SAME Named Shoot!
     let idx_trip2 = app
@@ -588,6 +593,7 @@ fn headless_iv_app_mixed_day_batch_selection_named_shoot_and_incremental_merge()
     app.handle_key_event(key("m"));
     app.apply_action(Action::AdjustExposure(-0.25));
     app.apply_action(Action::SetMark(Mark::Keep));
+    app.apply_action(Action::SetIngestNamedShoot(Some("lofoten".into())));
     app.apply_action(Action::Execute);
     app.apply_widget(WidgetEvent::IngestConfirmExecute);
     wait_exec(&mut app);
@@ -748,11 +754,24 @@ fn headless_iv_app_ingest_passively_caches_offline_previews_for_disconnected_roo
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
+        app.ingest_state().is_some_and(|s| s.last_summary.is_some()),
+        "ingest summary should appear right when copy finishes"
+    );
+    assert!(
         external_root
             .join("2026/2026-12-22/selected/KEEP_ME.JPG")
             .is_file()
     );
     assert!(external_root.join("2026/2026-12-22/RAW_ONLY.RAF").is_file());
+    let cache_deadline = Instant::now() + Duration::from_secs(5);
+    while app.has_active_background_jobs() && Instant::now() < cache_deadline {
+        app.poll_background();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !app.has_active_background_jobs(),
+        "post-ingest offline cache job timed out"
+    );
     drop(app);
 
     // Wait nothing — immediately disconnect External2026 without ever opening the shoot online.

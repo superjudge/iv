@@ -25,6 +25,7 @@ use crate::shoot::offline_cache::{
 };
 use crate::shoot::{PhotoItem, Shoot, ShootCounts, apply_hydrated_exif};
 
+use super::jobs::{IngestItemQueueState, JobId};
 use super::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
 pub use super::sidebar_tree::{FuzzyShootMatch, SidebarRowKind, SidebarTarget, SidebarTreeRow};
 use super::sidebar_tree::{build_visible_sidebar_rows, fuzzy_match_shoots, shoot_ancestor_targets};
@@ -144,7 +145,16 @@ pub enum SessionCommand {
         mode: CachePruneMode,
     },
     StartExecute,
-    StartIngestExecute,
+    EnqueueIngest {
+        source_path: PathBuf,
+        source_label: String,
+        plan: Box<IngestPlan>,
+        item_keys: Vec<String>,
+    },
+    EnqueuePostIngestCache {
+        target_root_path: PathBuf,
+        shoot_roots: Vec<PathBuf>,
+    },
     ComputeAutoLevels,
     CloseWindow,
 }
@@ -402,6 +412,7 @@ pub struct IngestSessionState {
     pub plan_stale: bool,
     pub pending_discard: Option<PendingIngestDiscard>,
     pub handled_dispositions: BTreeMap<String, IngestDisposition>,
+    pub in_flight_items: BTreeMap<String, IngestItemQueueState>,
     pub show_handled: bool,
     pub selected_keys: HashSet<String>,
     pub selection_anchor: Option<usize>,
@@ -442,6 +453,7 @@ impl IngestSessionState {
             plan_stale: false,
             pending_discard: None,
             handled_dispositions: BTreeMap::new(),
+            in_flight_items: BTreeMap::new(),
             show_handled: false,
             selected_keys: HashSet::new(),
             selection_anchor: None,
@@ -466,11 +478,13 @@ impl IngestSessionState {
     }
 
     /// Collects non-default pre-ingest marks and edits keyed by item ID (`photo.key`),
-    /// excluding already-handled items still tracked in `handled_dispositions`.
+    /// excluding already-handled items and items locked in running/queued **Ingest** batches.
     pub fn drafts(&self) -> BTreeMap<String, IngestItemDraft> {
         let mut out = BTreeMap::new();
         for photo in &self.photos {
-            if self.handled_dispositions.contains_key(&photo.key) {
+            if self.handled_dispositions.contains_key(&photo.key)
+                || self.in_flight_items.contains_key(&photo.key)
+            {
                 continue;
             }
             if photo.mark != Mark::Unmarked || !photo.edit.is_identity() {
@@ -491,14 +505,33 @@ impl IngestSessionState {
         self.handled_dispositions.len()
     }
 
+    /// Total number of scanned items currently hidden when `show_handled` is `false`
+    /// (previously handled plus queued/ingesting items).
+    pub fn hidden_count(&self) -> usize {
+        let mut count = self.handled_dispositions.len();
+        for key in self.in_flight_items.keys() {
+            if !self.handled_dispositions.contains_key(key) {
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Returns the previously recorded disposition for `key`, if any.
     pub fn disposition_for(&self, key: &str) -> Option<IngestDisposition> {
         self.handled_dispositions.get(key).copied()
     }
 
-    /// Returns the set of item IDs currently excluded from planning as already handled.
+    /// Returns the active/queued **Ingest** state for `key`, if locked by a pending batch.
+    pub fn in_flight_state_for(&self, key: &str) -> Option<IngestItemQueueState> {
+        self.in_flight_items.get(key).copied()
+    }
+
+    /// Returns the set of item IDs currently excluded from planning (handled + in-flight).
     pub fn excluded_item_ids(&self) -> HashSet<String> {
-        self.handled_dispositions.keys().cloned().collect()
+        let mut out: HashSet<String> = self.handled_dispositions.keys().cloned().collect();
+        out.extend(self.in_flight_items.keys().cloned());
+        out
     }
 
     pub fn selected_count(&self) -> usize {
@@ -552,6 +585,7 @@ impl IngestSessionState {
         self.unexecuted_dirty
             && self.photos.iter().any(|p| {
                 !self.handled_dispositions.contains_key(&p.key)
+                    && !self.in_flight_items.contains_key(&p.key)
                     && (p.mark != Mark::Unmarked || !p.edit.is_identity())
             })
     }
@@ -559,10 +593,21 @@ impl IngestSessionState {
     fn refresh_dirty_flag(&mut self) {
         self.unexecuted_dirty = self.photos.iter().any(|p| {
             !self.handled_dispositions.contains_key(&p.key)
+                && !self.in_flight_items.contains_key(&p.key)
                 && (p.mark != Mark::Unmarked || !p.edit.is_identity())
         });
         self.plan_stale = true;
     }
+}
+
+/// Tracking metadata for an enqueued or running **Ingest** batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingIngestBatch {
+    source_path: PathBuf,
+    target_root_path: PathBuf,
+    target_shoots: Vec<PathBuf>,
+    item_keys: Vec<String>,
+    running: bool,
 }
 
 /// Pure, in-process UI session owning the active `Shoot`, `Mode`, `Filter`, focus arbitration,
@@ -593,6 +638,7 @@ pub struct UiSession {
     ingest: Option<IngestSessionState>,
     library_scanning: bool,
     drive_cache_in_flight: Option<PathBuf>,
+    pending_ingest_batches: BTreeMap<JobId, PendingIngestBatch>,
     lazy_exif_checked: HashSet<String>,
 }
 
@@ -643,6 +689,7 @@ impl UiSession {
             ingest: None,
             library_scanning: false,
             drive_cache_in_flight: None,
+            pending_ingest_batches: BTreeMap::new(),
             lazy_exif_checked: HashSet::new(),
         };
         session.init_sidebar_tree_defaults();
@@ -715,7 +762,7 @@ impl UiSession {
     }
 
     pub fn ingest_executing(&self) -> bool {
-        self.ingest.as_ref().is_some_and(|s| s.executing)
+        !self.pending_ingest_batches.is_empty() || self.ingest.as_ref().is_some_and(|s| s.executing)
     }
 
     pub fn ingest_has_unexecuted_changes(&self) -> bool {
@@ -880,8 +927,9 @@ impl UiSession {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, p)| {
-                    let visible =
-                        ing.show_handled || !ing.handled_dispositions.contains_key(&p.key);
+                    let visible = ing.show_handled
+                        || (!ing.handled_dispositions.contains_key(&p.key)
+                            && !ing.in_flight_items.contains_key(&p.key));
                     (visible && photo_matches_filter(p, ing.filter)).then_some(i)
                 })
                 .collect();
@@ -1397,31 +1445,56 @@ impl UiSession {
             Action::ToggleSelect => {
                 if focus != FocusOwner::Sidebar
                     && let Some(idx) = self.active_idx()
-                    && let Some(ing) = &mut self.ingest
-                    && let Some(photo) = ing.photos.get(idx)
                 {
-                    let key = photo.key.clone();
-                    if !ing.selected_keys.insert(key.clone()) {
-                        ing.selected_keys.remove(&key);
+                    let mut locked_notice = false;
+                    if let Some(ing) = &mut self.ingest
+                        && let Some(photo) = ing.photos.get(idx)
+                    {
+                        let key = photo.key.clone();
+                        if ing.in_flight_items.contains_key(&key) {
+                            locked_notice = true;
+                        } else {
+                            if !ing.selected_keys.insert(key.clone()) {
+                                ing.selected_keys.remove(&key);
+                            }
+                            ing.selection_anchor = None;
+                            ing.selection_base.clear();
+                            ing.plan_stale = true;
+                        }
                     }
-                    ing.selection_anchor = None;
-                    ing.selection_base.clear();
-                    ing.plan_stale = true;
+                    if locked_notice {
+                        self.set_status(
+                            "Photo is currently queued/ingesting and cannot be selected",
+                            ctx.now,
+                        );
+                    }
                 }
             }
             Action::ToggleSelectRange => {
                 if focus != FocusOwner::Sidebar
                     && let Some(idx) = self.active_idx()
-                    && let Some(ing) = &mut self.ingest
                 {
-                    if ing.selection_anchor.is_some() {
-                        ing.selection_anchor = None;
-                        ing.selection_base.clear();
-                    } else if let Some(photo) = ing.photos.get(idx) {
-                        ing.selection_base = ing.selected_keys.clone();
-                        ing.selection_anchor = Some(idx);
-                        ing.selected_keys.insert(photo.key.clone());
-                        ing.plan_stale = true;
+                    let mut locked_notice = false;
+                    if let Some(ing) = &mut self.ingest {
+                        if ing.selection_anchor.is_some() {
+                            ing.selection_anchor = None;
+                            ing.selection_base.clear();
+                        } else if let Some(photo) = ing.photos.get(idx) {
+                            if ing.in_flight_items.contains_key(&photo.key) {
+                                locked_notice = true;
+                            } else {
+                                ing.selection_base = ing.selected_keys.clone();
+                                ing.selection_anchor = Some(idx);
+                                ing.selected_keys.insert(photo.key.clone());
+                                ing.plan_stale = true;
+                            }
+                        }
+                    }
+                    if locked_notice {
+                        self.set_status(
+                            "Photo is currently queued/ingesting and cannot be selected",
+                            ctx.now,
+                        );
                     }
                 }
             }
@@ -1721,7 +1794,6 @@ impl UiSession {
             }
             WidgetEvent::IngestSelectRoot(idx) => {
                 if let Some(ing) = &mut self.ingest
-                    && !ing.executing
                     && idx < ing.online_roots.len()
                 {
                     ing.selected_root_idx = Some(idx);
@@ -1738,20 +1810,65 @@ impl UiSession {
                 self.open_ingest_plan_modal(now, &mut effects);
             }
             WidgetEvent::IngestConfirmExecute => {
-                if let Some(ing) = &mut self.ingest {
-                    if ing.executing {
-                        self.set_status("Ingest already in progress", now);
-                    } else if ing.plan.as_ref().is_some_and(IngestPlan::is_executable) {
-                        ing.plan_modal_open = false;
-                        ing.executing = true;
-                        ing.last_summary = None;
-                        ing.last_error = None;
-                        ing.progress = Some(IngestProgress {
-                            stage: "Starting copy…".to_string(),
-                            completed: 0,
-                            total: ing.plan.as_ref().map_or(0, |p| p.total_files_to_copy),
+                let mut enqueued = false;
+                let mut queued_count = 0usize;
+                let mut selected_root: Option<(String, PathBuf)> = None;
+                if let Some(ing) = &mut self.ingest
+                    && ing.plan.as_ref().is_some_and(IngestPlan::is_executable)
+                    && let Some(source_path) = ing.source_path.clone()
+                {
+                    let plan = ing.plan.take().unwrap();
+                    let source_label = ing.source_label.clone();
+                    let mut item_keys: Vec<String> = Vec::new();
+                    for shoot in &plan.shoots {
+                        for item in &shoot.items {
+                            if !item_keys.contains(&item.item_id) {
+                                item_keys.push(item.item_id.clone());
+                            }
+                        }
+                    }
+                    for key in &item_keys {
+                        ing.in_flight_items
+                            .insert(key.clone(), IngestItemQueueState::Queued);
+                    }
+                    queued_count = item_keys.len();
+                    ing.plan_modal_open = false;
+                    ing.executing = true;
+                    ing.last_summary = None;
+                    ing.last_error = None;
+                    ing.progress = Some(IngestProgress {
+                        stage: "Queued…".to_string(),
+                        completed: 0,
+                        total: plan.total_files_to_copy,
+                    });
+                    ing.clear_selection();
+                    ing.target_mode = IngestTargetMode::ByDate;
+                    ing.slug_input.clear();
+                    ing.slug_error = None;
+                    ing.refresh_dirty_flag();
+                    selected_root = ing
+                        .selected_root()
+                        .map(|r| (r.name.clone(), r.path.clone()));
+                    effects.push_command(SessionCommand::EnqueueIngest {
+                        source_path,
+                        source_label,
+                        plan: Box::new(plan),
+                        item_keys,
+                    });
+                    enqueued = true;
+                }
+                if enqueued {
+                    self.ensure_active_in_filter();
+                    effects.set_viewport(ViewportEffect::Reset);
+                    self.scroll_grid_to_active = true;
+                    effects.cache.decode_window = true;
+                    effects.repaint = true;
+                    self.set_status(format!("Queued ingest ({queued_count} item(s))"), now);
+                    if let Some((target_root_name, target_root_path)) = selected_root {
+                        effects.push_command(SessionCommand::ReplanIngest {
+                            target_root_name,
+                            target_root_path,
                         });
-                        effects.push_command(SessionCommand::StartIngestExecute);
                     }
                 }
             }
@@ -1919,16 +2036,20 @@ impl UiSession {
             );
             return;
         }
-        if self.ingest_executing() {
+        let Some(idx) = self.active_idx() else {
+            return;
+        };
+
+        if let Some(ing) = &self.ingest
+            && let Some(photo) = ing.photos.get(idx)
+            && ing.in_flight_items.contains_key(&photo.key)
+        {
             self.set_status(
-                "Ingest in progress; wait for completion before marking",
+                "Photo is currently queued/ingesting and cannot be modified",
                 now,
             );
             return;
         }
-        let Some(idx) = self.active_idx() else {
-            return;
-        };
 
         let filtered_before = self.filtered_indices();
         let pos_before = filtered_before.iter().position(|&p| p == idx);
@@ -2014,16 +2135,19 @@ impl UiSession {
             );
             return;
         }
-        if self.ingest_executing() {
+        let Some(idx) = self.active_idx() else {
+            return;
+        };
+        if let Some(ing) = &self.ingest
+            && let Some(photo) = ing.photos.get(idx)
+            && ing.in_flight_items.contains_key(&photo.key)
+        {
             self.set_status(
-                "Ingest in progress; wait for completion before editing",
+                "Photo is currently queued/ingesting and cannot be modified",
                 ctx.now,
             );
             return;
         }
-        let Some(idx) = self.active_idx() else {
-            return;
-        };
         let Some(photo) = self.active_photos().and_then(|p| p.get(idx)) else {
             return;
         };
@@ -2064,16 +2188,19 @@ impl UiSession {
             );
             return;
         }
-        if self.ingest_executing() {
+        let Some(idx) = self.active_idx() else {
+            return;
+        };
+        if let Some(ing) = &self.ingest
+            && let Some(photo) = ing.photos.get(idx)
+            && ing.in_flight_items.contains_key(&photo.key)
+        {
             self.set_status(
-                "Ingest in progress; wait for completion before editing",
+                "Photo is currently queued/ingesting and cannot be modified",
                 now,
             );
             return;
         }
-        let Some(idx) = self.active_idx() else {
-            return;
-        };
         let Some(photo) = self.active_photos().and_then(|p| p.get(idx)) else {
             return;
         };
@@ -3076,7 +3203,9 @@ impl UiSession {
         if let Some(ing) = &mut self.ingest {
             ing.selected_keys.clear();
             for idx in visible {
-                if let Some(photo) = ing.photos.get(idx) {
+                if let Some(photo) = ing.photos.get(idx)
+                    && !ing.in_flight_items.contains_key(&photo.key)
+                {
                     ing.selected_keys.insert(photo.key.clone());
                 }
             }
@@ -3114,7 +3243,9 @@ impl UiSession {
         };
         ing.selected_keys = ing.selection_base.clone();
         for &idx in &filtered[start..=end] {
-            if let Some(photo) = ing.photos.get(idx) {
+            if let Some(photo) = ing.photos.get(idx)
+                && !ing.in_flight_items.contains_key(&photo.key)
+            {
                 ing.selected_keys.insert(photo.key.clone());
             }
         }
@@ -3350,10 +3481,6 @@ impl UiSession {
             Some(s) => s,
             None => return,
         };
-        if state.executing {
-            self.set_status("Ingest already in progress", now);
-            return;
-        }
         if state.scanning {
             self.set_status("Still scanning ingest source…", now);
             return;
@@ -3411,6 +3538,23 @@ impl UiSession {
         ing.unexecuted_dirty = false;
         ing.plan_stale = false;
         ing.handled_dispositions = handled;
+        ing.in_flight_items.clear();
+        for batch in self.pending_ingest_batches.values() {
+            if batch.source_path == source_path {
+                let state = if batch.running {
+                    IngestItemQueueState::Ingesting
+                } else {
+                    IngestItemQueueState::Queued
+                };
+                for key in &batch.item_keys {
+                    ing.in_flight_items.insert(key.clone(), state);
+                }
+            }
+        }
+        ing.executing = self
+            .pending_ingest_batches
+            .values()
+            .any(|b| b.source_path == source_path);
         ing.show_handled = false;
         ing.selected_keys.clear();
         ing.selection_anchor = None;
@@ -3506,44 +3650,146 @@ impl UiSession {
         }
     }
 
-    /// Adopts completion of an **Ingest** copy run, refreshing the library sidebar and replanning.
-    pub fn adopt_ingest_completion(
+    /// Records a newly enqueued **Ingest** batch returned by `BackgroundJobs::enqueue`.
+    pub fn record_ingest_job_enqueued(
         &mut self,
+        job_id: JobId,
+        source_path: PathBuf,
+        target_root_path: PathBuf,
+        target_shoots: Vec<PathBuf>,
+        item_keys: Vec<String>,
+    ) {
+        self.pending_ingest_batches.insert(
+            job_id,
+            PendingIngestBatch {
+                source_path,
+                target_root_path,
+                target_shoots,
+                item_keys,
+                running: false,
+            },
+        );
+    }
+
+    /// Marks an enqueued **Ingest** batch as actively copying on the worker thread.
+    pub fn mark_ingest_job_started(&mut self, job_id: JobId) {
+        let mut started_source: Option<PathBuf> = None;
+        let mut started_keys: Vec<String> = Vec::new();
+        if let Some(batch) = self.pending_ingest_batches.get_mut(&job_id) {
+            batch.running = true;
+            started_source = Some(batch.source_path.clone());
+            started_keys = batch.item_keys.clone();
+        }
+        if let Some(src) = started_source
+            && let Some(ing) = &mut self.ingest
+            && ing.source_path.as_deref() == Some(src.as_path())
+        {
+            for key in &started_keys {
+                if ing.in_flight_items.contains_key(key) {
+                    ing.in_flight_items
+                        .insert(key.clone(), IngestItemQueueState::Ingesting);
+                }
+            }
+        }
+    }
+
+    /// Restores items belonging to a cancelled queued **Ingest** batch.
+    pub fn adopt_ingest_job_cancelled(
+        &mut self,
+        job_id: JobId,
+        restored_keys: &[String],
+        reason: &str,
+        now: Instant,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let removed = self.pending_ingest_batches.remove(&job_id);
+        let still_pending = !self.pending_ingest_batches.is_empty();
+        let mut selected_root: Option<(String, PathBuf)> = None;
+        if let Some(ing) = &mut self.ingest {
+            let matches_open_source = removed
+                .as_ref()
+                .is_none_or(|b| ing.source_path.as_deref() == Some(b.source_path.as_path()));
+            if matches_open_source {
+                for key in restored_keys {
+                    ing.in_flight_items.remove(key);
+                }
+                ing.executing = still_pending;
+                if !still_pending {
+                    ing.progress = None;
+                }
+                ing.refresh_dirty_flag();
+                selected_root = ing
+                    .selected_root()
+                    .map(|r| (r.name.clone(), r.path.clone()));
+            }
+        }
+        self.ensure_active_in_filter();
+        self.set_status(format!("Ingest batch cancelled: {reason}"), now);
+        if let Some((target_root_name, target_root_path)) = selected_root {
+            effects.push_command(SessionCommand::ReplanIngest {
+                target_root_name,
+                target_root_path,
+            });
+        }
+        effects.repaint = true;
+        effects
+    }
+
+    /// Adopts completion of an **Ingest** copy job immediately at 100%, restoring failed items and
+    /// enqueuing post-ingest **Offline Cache** preview generation separately.
+    pub fn adopt_ingest_job_completion(
+        &mut self,
+        job_id: Option<JobId>,
+        target_root_path: PathBuf,
+        item_keys: &[String],
         result: Result<IngestSummary, String>,
         now: Instant,
     ) -> SessionEffects {
         let mut effects = SessionEffects::default();
-        let Some(ing) = &mut self.ingest else {
-            return effects;
-        };
-        ing.executing = false;
-        ing.progress = None;
+        let removed = job_id.and_then(|id| self.pending_ingest_batches.remove(&id));
+        let still_pending = !self.pending_ingest_batches.is_empty();
+        let mut selected_root: Option<(String, PathBuf)> = None;
+        let matches_open_source = self.ingest.as_ref().is_some_and(|ing| {
+            removed
+                .as_ref()
+                .is_none_or(|b| ing.source_path.as_deref() == Some(b.source_path.as_path()))
+        });
 
         match result {
             Ok(summary) => {
                 let copied = summary.files_copied;
                 let trash_skipped = summary.trash_skipped;
                 let errors = summary.errors.len();
-                if let Some(scan) = &ing.scan {
-                    for (fp, entry) in &summary.recorded_outcomes {
-                        for item in &scan.items {
-                            if &item.fingerprint == fp {
-                                ing.handled_dispositions
-                                    .insert(item.id.clone(), entry.disposition);
-                                ing.selected_keys.remove(&item.id);
+                let shoots_touched = summary.shoots_touched.clone();
+
+                if matches_open_source && let Some(ing) = &mut self.ingest {
+                    ing.executing = still_pending;
+                    if !still_pending {
+                        ing.progress = None;
+                    }
+                    for key in item_keys {
+                        ing.in_flight_items.remove(key);
+                    }
+                    if let Some(scan) = &ing.scan {
+                        for (fp, entry) in &summary.recorded_outcomes {
+                            for item in &scan.items {
+                                if &item.fingerprint == fp {
+                                    ing.handled_dispositions
+                                        .insert(item.id.clone(), entry.disposition);
+                                    ing.selected_keys.remove(&item.id);
+                                }
                             }
                         }
                     }
-                }
-                ing.selection_anchor = None;
-                ing.selection_base.clear();
-                let selected_root = ing
-                    .selected_root()
-                    .map(|r| (r.name.clone(), r.path.clone()));
-                ing.last_summary = Some(summary);
-                ing.last_error = None;
-                if errors == 0 {
                     ing.refresh_dirty_flag();
+                    selected_root = ing
+                        .selected_root()
+                        .map(|r| (r.name.clone(), r.path.clone()));
+                    ing.last_summary = Some(summary);
+                    ing.last_error = None;
+                }
+
+                if errors == 0 {
                     self.set_status(format!("Ingest complete: copied {copied} file(s)"), now);
                 } else {
                     self.set_status(
@@ -3555,7 +3801,13 @@ impl UiSession {
                 if copied > 0 && !self.config.library_roots.is_empty() {
                     effects.push_command(SessionCommand::StartLibraryScan);
                 }
-                if (copied > 0 || trash_skipped > 0)
+                if !shoots_touched.is_empty() {
+                    effects.push_command(SessionCommand::EnqueuePostIngestCache {
+                        target_root_path,
+                        shoot_roots: shoots_touched,
+                    });
+                }
+                if (copied > 0 || trash_skipped > 0 || errors > 0 || !item_keys.is_empty())
                     && let Some((target_root_name, target_root_path)) = selected_root
                 {
                     effects.push_command(SessionCommand::ReplanIngest {
@@ -3565,12 +3817,54 @@ impl UiSession {
                 }
             }
             Err(err) => {
-                ing.last_error = Some(err.clone());
+                if matches_open_source && let Some(ing) = &mut self.ingest {
+                    ing.executing = still_pending;
+                    if !still_pending {
+                        ing.progress = None;
+                    }
+                    for key in item_keys {
+                        ing.in_flight_items.remove(key);
+                    }
+                    ing.refresh_dirty_flag();
+                    selected_root = ing
+                        .selected_root()
+                        .map(|r| (r.name.clone(), r.path.clone()));
+                    ing.last_error = Some(err.clone());
+                }
+                self.ensure_active_in_filter();
                 self.set_status(format!("Ingest failed: {err}"), now);
+                if let Some((target_root_name, target_root_path)) = selected_root {
+                    effects.push_command(SessionCommand::ReplanIngest {
+                        target_root_name,
+                        target_root_path,
+                    });
+                }
             }
         }
         effects.repaint = true;
         effects
+    }
+
+    /// Adopts completion of an **Ingest** copy run, refreshing the library sidebar and replanning.
+    pub fn adopt_ingest_completion(
+        &mut self,
+        result: Result<IngestSummary, String>,
+        now: Instant,
+    ) -> SessionEffects {
+        let oldest_id = self.pending_ingest_batches.keys().next().copied();
+        let (target_root_path, item_keys) = oldest_id
+            .and_then(|id| self.pending_ingest_batches.get(&id))
+            .map(|b| (b.target_root_path.clone(), b.item_keys.clone()))
+            .unwrap_or_else(|| {
+                let root = self
+                    .ingest
+                    .as_ref()
+                    .and_then(|i| i.selected_root())
+                    .map(|r| r.path.clone())
+                    .unwrap_or_default();
+                (root, Vec::new())
+            });
+        self.adopt_ingest_job_completion(oldest_id, target_root_path, &item_keys, result, now)
     }
 
     fn request_execute(&mut self, now: Instant, effects: &mut SessionEffects) {
@@ -5356,7 +5650,8 @@ mod tests {
         assert!(
             fx_exec
                 .commands
-                .contains(&SessionCommand::StartIngestExecute)
+                .iter()
+                .any(|c| matches!(c, SessionCommand::EnqueueIngest { .. }))
         );
 
         let fx_quit = s.apply_action(Action::Quit, ctx);
@@ -6281,5 +6576,202 @@ mod tests {
             ctx.now,
         );
         assert!(s.status_message().unwrap_or("").contains("2.0 KB"));
+    }
+
+    #[test]
+    fn fifo_ingest_enqueue_hides_locks_resets_slug_and_restores_on_cancel_or_error() {
+        use crate::ingest::plan::{PlannedIngestItem, PlannedIngestShoot};
+        use crate::ingest::{IngestDateSource, IngestFileRef, IngestItem};
+
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let mut s = UiSession::new(Config::default(), None, Vec::new(), false);
+        let _ = s.apply_action(Action::OpenIngest(Some(PathBuf::from("/card"))), ctx);
+
+        let make_item = |id: &str, stem: &str, fp: &str| IngestItem {
+            id: id.into(),
+            rel_dir: PathBuf::from("DCIM/100"),
+            stem: stem.into(),
+            jpeg: Some(IngestFileRef {
+                path: PathBuf::from(format!("/card/DCIM/100/{stem}.JPG")),
+                file_name: format!("{stem}.JPG"),
+                size_bytes: 100,
+                mtime: None,
+            }),
+            raw: None,
+            capture_time: None,
+            date_source: IngestDateSource::Exif,
+            exif: ExifSummary::default(),
+            total_bytes: 100,
+            fingerprint: fp.into(),
+        };
+        let scan = IngestScan {
+            source_label: "CARD".into(),
+            source_root: Some(PathBuf::from("/card")),
+            items: vec![
+                make_item("dcim/100/a", "A", "fp_a"),
+                make_item("dcim/100/b", "B", "fp_b"),
+                make_item("dcim/100/c", "C", "fp_c"),
+            ],
+            video_count: 0,
+            video_examples: Vec::new(),
+        };
+        let _ = s.adopt_ingest_scan(
+            Path::new("/card"),
+            Ok(scan),
+            vec![IngestTargetRoot {
+                config_index: 0,
+                name: "Main".into(),
+                path: PathBuf::from("/mnt/main"),
+                ingest_default: true,
+            }],
+            BTreeMap::new(),
+            now,
+        );
+
+        // Toggle Grid, set Named Shoot slug, select A and B, and confirm batch 1.
+        let _ = s.apply_action(Action::ToggleGrid, ctx);
+        let _ = s.apply_action(Action::SetIngestNamedShoot(Some("trip".into())), ctx);
+        s.adopt_ingest_plan(IngestPlan {
+            target_root_name: "Main".into(),
+            target_root_path: PathBuf::from("/mnt/main"),
+            shoots: vec![PlannedIngestShoot {
+                shoot_rel_path: "2026/2026-12-22-trip".into(),
+                shoot_abs_path: PathBuf::from("/mnt/main/2026/2026-12-22-trip"),
+                items: vec!["dcim/100/a", "dcim/100/b"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, id)| PlannedIngestItem {
+                        item_id: id.into(),
+                        fingerprint: if i == 0 { "fp_a".into() } else { "fp_b".into() },
+                        original_stem: if i == 0 { "A".into() } else { "B".into() },
+                        resolved_stem: if i == 0 { "A".into() } else { "B".into() },
+                        slot: FolderSlot::Root,
+                        mark: Mark::Unmarked,
+                        edit: EditParams::default(),
+                        capture_time: None,
+                        exif: ExifSummary::default(),
+                        date_source: IngestDateSource::Exif,
+                        files_to_copy: Vec::new(),
+                        already_present: false,
+                        skipped_trash: false,
+                    })
+                    .collect(),
+                root_slot_count: 2,
+                selected_slot_count: 0,
+                rejected_slot_count: 0,
+                trash_skipped_count: 0,
+                already_present_count: 0,
+                will_write_manifest: false,
+            }],
+            total_items_to_copy: 2,
+            total_files_to_copy: 2,
+            total_bytes_to_copy: 200,
+            available_bytes: Some(100_000),
+            already_present_count: 0,
+            excluded_handled_count: 0,
+            selected_batch_count: Some(2),
+            target_mode: IngestTargetMode::NamedShoot {
+                slug: "trip".into(),
+                anchor_date: None,
+            },
+            trash_skipped_count: 0,
+            mtime_fallback_count: 0,
+            renames: Vec::new(),
+            video_count: 0,
+            video_examples: Vec::new(),
+            refusals: Vec::new(),
+        });
+
+        let fx_enq = s.apply_widget(WidgetEvent::IngestConfirmExecute, now);
+        assert!(
+            fx_enq
+                .commands
+                .iter()
+                .any(|c| matches!(c, SessionCommand::EnqueueIngest { .. }))
+        );
+        // Slug resets to ByDate, selection clears, Grid mode is preserved, and A & B hide immediately.
+        assert!(s.grid_view());
+        let ing = s.ingest().unwrap();
+        assert_eq!(ing.target_mode, IngestTargetMode::ByDate);
+        assert!(ing.slug_input.is_empty());
+        assert_eq!(ing.selected_count(), 0);
+        assert_eq!(s.filtered_indices(), vec![2]); // only C visible
+
+        s.record_ingest_job_enqueued(
+            1,
+            PathBuf::from("/card"),
+            PathBuf::from("/mnt/main"),
+            vec![PathBuf::from("/mnt/main/2026/2026-12-22-trip")],
+            vec!["dcim/100/a".into(), "dcim/100/b".into()],
+        );
+        s.mark_ingest_job_started(1);
+        assert_eq!(
+            s.ingest().unwrap().in_flight_state_for("dcim/100/a"),
+            Some(IngestItemQueueState::Ingesting)
+        );
+
+        // With Show handled ON, A is visible but locked against mark/edit/select.
+        let _ = s.apply_widget(WidgetEvent::IngestToggleShowHandled, now);
+        assert_eq!(s.filtered_indices(), vec![0, 1, 2]);
+        let _ = s.apply_widget(WidgetEvent::GridClickPhoto(0), now);
+        let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        let _ = s.apply_action(Action::AdjustExposure(0.5), ctx);
+        let _ = s.apply_action(Action::ToggleSelect, ctx);
+        assert_eq!(s.ingest().unwrap().photos[0].mark, Mark::Unmarked);
+        assert!(s.ingest().unwrap().photos[0].edit.is_identity());
+        assert_eq!(s.ingest().unwrap().selected_count(), 0);
+
+        // Partial completion: A succeeds, B fails -> B restores to un-ingested view; post-ingest cache enqueued.
+        let fx_done = s.adopt_ingest_job_completion(
+            Some(1),
+            PathBuf::from("/mnt/main"),
+            &["dcim/100/a".into(), "dcim/100/b".into()],
+            Ok(IngestSummary {
+                shoots_touched: vec![PathBuf::from("/mnt/main/2026/2026-12-22-trip")],
+                items_copied: 1,
+                files_copied: 1,
+                bytes_copied: 100,
+                skipped_existing: 0,
+                trash_skipped: 0,
+                renamed: 0,
+                manifests_written: 0,
+                recorded_outcomes: vec![(
+                    "fp_a".into(),
+                    crate::ingest::history::IngestHistoryEntry {
+                        disposition: IngestDisposition::Copied,
+                        target_shoot: Some(PathBuf::from("/mnt/main/2026/2026-12-22-trip")),
+                        resolved_stem: Some("A".into()),
+                    },
+                )],
+                errors: vec!["B failed".into()],
+            }),
+            now,
+        );
+        assert!(
+            fx_done
+                .commands
+                .iter()
+                .any(|c| matches!(c, SessionCommand::EnqueuePostIngestCache { .. }))
+        );
+        let _ = s.apply_widget(WidgetEvent::IngestToggleShowHandled, now);
+        assert_eq!(s.filtered_indices(), vec![1, 2]); // B restored alongside C
+
+        // Cancelling a queued batch restores its items immediately.
+        s.record_ingest_job_enqueued(
+            2,
+            PathBuf::from("/card"),
+            PathBuf::from("/mnt/main"),
+            Vec::new(),
+            vec!["dcim/100/c".into()],
+        );
+        s.ingest
+            .as_mut()
+            .unwrap()
+            .in_flight_items
+            .insert("dcim/100/c".into(), IngestItemQueueState::Queued);
+        assert_eq!(s.filtered_indices(), vec![1]);
+        let _ = s.adopt_ingest_job_cancelled(2, &["dcim/100/c".into()], "Cancelled", now);
+        assert_eq!(s.filtered_indices(), vec![1, 2]);
     }
 }

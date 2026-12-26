@@ -93,8 +93,7 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
                         action = IngestViewAction::Close;
                     }
 
-                    let can_review = !state.executing
-                        && !state.scanning
+                    let can_review = !state.scanning
                         && state.scan.is_some()
                         && (state.plan.is_some() || state.selected_root().is_some());
                     if ui
@@ -178,7 +177,7 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
                                 .color(AMBER_ACCENT),
                         );
                     }
-                    let handled_count = state.handled_count();
+                    let handled_count = state.hidden_count();
                     if handled_count > 0 {
                         let toggle_label = if state.show_handled {
                             format!("Hide handled ({handled_count})")
@@ -208,6 +207,16 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
                             let (badge, color) = match disp {
                                 IngestDisposition::Copied => ("[ingested]", COMMAND_GREEN),
                                 IngestDisposition::SkippedTrash => ("[skipped]", AMBER_ACCENT),
+                            };
+                            ui.label(RichText::new(badge).monospace().size(10.5).color(color));
+                        } else if let Some(qstate) = state.in_flight_state_for(&active.key) {
+                            let (badge, color) = match qstate {
+                                super::jobs::IngestItemQueueState::Ingesting => {
+                                    ("[ingesting…]", SKY_ACCENT)
+                                }
+                                super::jobs::IngestItemQueueState::Queued => {
+                                    ("[queued…]", AMBER_ACCENT)
+                                }
                             };
                             ui.label(RichText::new(badge).monospace().size(10.5).color(color));
                         }

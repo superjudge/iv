@@ -324,6 +324,51 @@ pub fn plan_ingest_with_drafts_and_options(
     )
 }
 
+/// Destination filename and space reservations held by running or queued **Ingest** jobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestReservations {
+    /// Lowercased destination filenames already claimed inside each target **Shoot** directory.
+    pub reserved_names_by_shoot: BTreeMap<PathBuf, HashSet<String>>,
+    /// Total bytes already committed per target **Library Root** path.
+    pub reserved_bytes_by_root: BTreeMap<PathBuf, u64>,
+}
+
+impl IngestReservations {
+    /// Records destination filenames and byte totals from `plan`.
+    pub fn record_plan(&mut self, plan: &IngestPlan) {
+        if plan.total_bytes_to_copy > 0 {
+            *self
+                .reserved_bytes_by_root
+                .entry(plan.target_root_path.clone())
+                .or_insert(0) += plan.total_bytes_to_copy;
+        }
+        for shoot in &plan.shoots {
+            let entry = self
+                .reserved_names_by_shoot
+                .entry(shoot.shoot_abs_path.clone())
+                .or_default();
+            for item in &shoot.items {
+                for f in &item.files_to_copy {
+                    entry.insert(f.dest_file_name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    /// Merges `other` into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        for (root, bytes) in &other.reserved_bytes_by_root {
+            *self.reserved_bytes_by_root.entry(root.clone()).or_insert(0) += *bytes;
+        }
+        for (shoot, names) in &other.reserved_names_by_shoot {
+            self.reserved_names_by_shoot
+                .entry(shoot.clone())
+                .or_default()
+                .extend(names.iter().cloned());
+        }
+    }
+}
+
 /// Builds a dry-run [`IngestPlan`] for an optional selected batch and [`IngestTargetMode`].
 pub fn plan_ingest_batch(
     scan: &IngestScan,
@@ -334,9 +379,7 @@ pub fn plan_ingest_batch(
     selected_item_ids: Option<&HashSet<String>>,
     target_mode: &IngestTargetMode,
 ) -> IngestPlan {
-    let fallback_today = Local::now().date_naive();
-    let avail = available_disk_bytes(target_root_path);
-    plan_ingest_batch_with_options(
+    plan_ingest_batch_with_reservations(
         scan,
         target_root_name,
         target_root_path,
@@ -344,6 +387,34 @@ pub fn plan_ingest_batch(
         excluded_item_ids,
         selected_item_ids,
         target_mode,
+        &IngestReservations::default(),
+    )
+}
+
+/// Builds a dry-run [`IngestPlan`] accounting for filename and disk-space reservations held by
+/// currently running or queued **Ingest** batches.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_ingest_batch_with_reservations(
+    scan: &IngestScan,
+    target_root_name: &str,
+    target_root_path: &Path,
+    drafts: &BTreeMap<String, IngestItemDraft>,
+    excluded_item_ids: &HashSet<String>,
+    selected_item_ids: Option<&HashSet<String>>,
+    target_mode: &IngestTargetMode,
+    reservations: &IngestReservations,
+) -> IngestPlan {
+    let fallback_today = Local::now().date_naive();
+    let avail = available_disk_bytes(target_root_path);
+    plan_ingest_batch_with_reservations_and_options(
+        scan,
+        target_root_name,
+        target_root_path,
+        drafts,
+        excluded_item_ids,
+        selected_item_ids,
+        target_mode,
+        reservations,
         fallback_today,
         avail,
     )
@@ -387,6 +458,42 @@ pub fn plan_ingest_batch_with_options(
     fallback_today: NaiveDate,
     available_bytes: Option<u64>,
 ) -> IngestPlan {
+    plan_ingest_batch_with_reservations_and_options(
+        scan,
+        target_root_name,
+        target_root_path,
+        drafts,
+        excluded_item_ids,
+        selected_item_ids,
+        target_mode,
+        &IngestReservations::default(),
+        fallback_today,
+        available_bytes,
+    )
+}
+
+/// Builds a dry-run [`IngestPlan`] with full control over drafts, exclusions, batch selection,
+/// target grouping mode, cross-batch reservations, fallback date, and free-space budget.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_ingest_batch_with_reservations_and_options(
+    scan: &IngestScan,
+    target_root_name: &str,
+    target_root_path: &Path,
+    drafts: &BTreeMap<String, IngestItemDraft>,
+    excluded_item_ids: &HashSet<String>,
+    selected_item_ids: Option<&HashSet<String>>,
+    target_mode: &IngestTargetMode,
+    reservations: &IngestReservations,
+    fallback_today: NaiveDate,
+    available_bytes: Option<u64>,
+) -> IngestPlan {
+    let reserved_root_bytes = reservations
+        .reserved_bytes_by_root
+        .get(target_root_path)
+        .copied()
+        .unwrap_or(0);
+    let effective_available_bytes = available_bytes.map(|a| a.saturating_sub(reserved_root_bytes));
+
     let mut plan = IngestPlan {
         target_root_name: target_root_name.to_string(),
         target_root_path: target_root_path.to_path_buf(),
@@ -394,7 +501,7 @@ pub fn plan_ingest_batch_with_options(
         total_items_to_copy: 0,
         total_files_to_copy: 0,
         total_bytes_to_copy: 0,
-        available_bytes,
+        available_bytes: effective_available_bytes,
         already_present_count: 0,
         excluded_handled_count: 0,
         selected_batch_count: None,
@@ -509,7 +616,11 @@ pub fn plan_ingest_batch_with_options(
         }
 
         let existing_files = scan_existing_shoot_files(&shoot_abs_path);
-        let mut reserved_names: HashSet<String> = HashSet::new();
+        let mut reserved_names: HashSet<String> = reservations
+            .reserved_names_by_shoot
+            .get(&shoot_abs_path)
+            .cloned()
+            .unwrap_or_default();
 
         let mut planned_shoot = PlannedIngestShoot {
             shoot_rel_path: shoot_rel_path.clone(),
@@ -601,7 +712,7 @@ pub fn plan_ingest_batch_with_options(
         plan.shoots.push(planned_shoot);
     }
 
-    if let Some(avail) = available_bytes
+    if let Some(avail) = effective_available_bytes
         && plan.total_bytes_to_copy > avail
     {
         plan.refusals.push(IngestRefusal::InsufficientSpace {
@@ -1277,5 +1388,95 @@ mod tests {
         );
         assert_eq!(plan_merge.already_present_count, 1);
         assert_eq!(plan_merge.total_items_to_copy, 1);
+    }
+
+    #[test]
+    fn reservations_disambiguate_cross_batch_filename_collisions_and_deduct_free_space() {
+        let dir = TempDir::new().unwrap();
+        let card = dir.path().join("CARD");
+        let lib = dir.path().join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let jpg_1 = make_exif_jpeg(16, 16, "2026:12:20 08:00:00");
+        let jpg_2 = make_exif_jpeg(24, 16, "2026:12:20 09:00:00");
+        write_file(&card.join("DCIM/100_FUJI/DSCF0001.JPG"), &jpg_1);
+        write_file(&card.join("DCIM/101_FUJI/DSCF0001.JPG"), &jpg_2);
+
+        let scan = MountedIngestSource::new(card).scan().unwrap();
+        let id_1 = scan
+            .items
+            .iter()
+            .find(|i| i.rel_dir == Path::new("DCIM/100_FUJI"))
+            .unwrap()
+            .id
+            .clone();
+        let id_2 = scan
+            .items
+            .iter()
+            .find(|i| i.rel_dir == Path::new("DCIM/101_FUJI"))
+            .unwrap()
+            .id
+            .clone();
+        let fallback = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+
+        let mut sel1 = HashSet::new();
+        sel1.insert(id_1);
+        let plan1 = plan_ingest_batch_with_reservations_and_options(
+            &scan,
+            "Main",
+            &lib,
+            &BTreeMap::new(),
+            &HashSet::new(),
+            Some(&sel1),
+            &IngestTargetMode::ByDate,
+            &IngestReservations::default(),
+            fallback,
+            Some(100_000),
+        );
+        assert!(plan1.is_executable());
+        assert_eq!(plan1.renames.len(), 0);
+
+        let mut reservations = IngestReservations::default();
+        reservations.record_plan(&plan1);
+
+        let mut sel2 = HashSet::new();
+        sel2.insert(id_2);
+        let plan2 = plan_ingest_batch_with_reservations_and_options(
+            &scan,
+            "Main",
+            &lib,
+            &BTreeMap::new(),
+            &HashSet::new(),
+            Some(&sel2),
+            &IngestTargetMode::ByDate,
+            &reservations,
+            fallback,
+            Some(plan1.total_bytes_to_copy + 10_000),
+        );
+        assert!(plan2.is_executable());
+        assert_eq!(plan2.renames.len(), 1);
+        assert_eq!(plan2.renames[0].resolved_stem, "DSCF0001_2");
+        assert_eq!(plan2.available_bytes, Some(10_000));
+
+        // Combined bytes exceed tight free-space budget -> InsufficientSpace refusal.
+        let tight_plan = plan_ingest_batch_with_reservations_and_options(
+            &scan,
+            "Main",
+            &lib,
+            &BTreeMap::new(),
+            &HashSet::new(),
+            Some(&sel2),
+            &IngestTargetMode::ByDate,
+            &reservations,
+            fallback,
+            Some(plan1.total_bytes_to_copy + 1),
+        );
+        assert!(!tight_plan.is_executable());
+        assert!(
+            tight_plan
+                .refusals
+                .iter()
+                .any(|r| matches!(r, IngestRefusal::InsufficientSpace { .. }))
+        );
     }
 }

@@ -31,11 +31,11 @@ use crate::histogram::{HistogramData, HistogramMode, compute_auto_levels, comput
 use crate::ingest::detect::{
     DetectedIngestSource, detect_ingest_sources_from_paths, detect_mounted_ingest_sources,
 };
-use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest_with_history};
+use crate::ingest::execute::IngestProgress;
 use crate::ingest::history::{
     IngestDisposition, ingest_history_path_for_cache, load_ingest_history, match_scan_history,
 };
-use crate::ingest::plan::{online_ingest_roots, plan_ingest_batch};
+use crate::ingest::plan::{online_ingest_roots, plan_ingest_batch_with_reservations};
 use crate::ingest::{IngestScan, IngestSource, MountedIngestSource};
 use crate::model::EditParams;
 use crate::shoot::execute::ExecuteSummary;
@@ -116,9 +116,6 @@ type IngestScanResult = (
 #[derive(Default)]
 struct IngestWorker {
     scan_rx: Option<crossbeam_channel::Receiver<IngestScanResult>>,
-    exec_handle: Option<std::thread::JoinHandle<()>>,
-    progress_rx: Option<crossbeam_channel::Receiver<IngestProgress>>,
-    done_rx: Option<crossbeam_channel::Receiver<Result<IngestSummary, String>>>,
 }
 
 struct AppLaunchConfig<'a> {
@@ -561,7 +558,45 @@ impl IvApp {
                     self.run_effects(fx);
                 }
                 SessionCommand::StartExecute => self.start_execute(),
-                SessionCommand::StartIngestExecute => self.start_ingest_execute(),
+                SessionCommand::EnqueueIngest {
+                    source_path,
+                    source_label,
+                    plan,
+                    item_keys,
+                } => {
+                    let target_root_path = plan.target_root_path.clone();
+                    let target_shoots: Vec<PathBuf> = plan
+                        .shoots
+                        .iter()
+                        .filter(|s| s.items.iter().any(|i| !i.files_to_copy.is_empty()))
+                        .map(|s| s.shoot_abs_path.clone())
+                        .collect();
+                    let job_id = self.jobs.enqueue(JobSpec::Ingest {
+                        source_path: source_path.clone(),
+                        source_label,
+                        plan,
+                        history_path: self.ingest_history_path.clone(),
+                        item_keys: item_keys.clone(),
+                    });
+                    self.session.record_ingest_job_enqueued(
+                        job_id,
+                        source_path,
+                        target_root_path,
+                        target_shoots,
+                        item_keys,
+                    );
+                }
+                SessionCommand::EnqueuePostIngestCache {
+                    target_root_path,
+                    shoot_roots,
+                } => {
+                    self.jobs.enqueue(JobSpec::OfflineCacheShoots {
+                        cache_dir: self.offline_cache_dir.clone(),
+                        target_root_path,
+                        shoot_roots,
+                        label: String::new(),
+                    });
+                }
                 SessionCommand::ComputeAutoLevels => self.compute_and_apply_auto_levels(),
                 SessionCommand::CloseWindow => {
                     if let Some(ctx) = &self.egui_ctx {
@@ -687,7 +722,10 @@ impl IvApp {
 
         for event in self.jobs.poll() {
             match event {
-                JobEvent::Started { .. } => {
+                JobEvent::Started { id, kind, .. } => {
+                    if kind == JobKind::Ingest {
+                        self.session.mark_ingest_job_started(id);
+                    }
                     updated = true;
                 }
                 JobEvent::Progress {
@@ -698,6 +736,13 @@ impl IvApp {
                     ..
                 } => {
                     match kind {
+                        JobKind::Ingest => {
+                            effects.merge(self.session.update_ingest_progress(IngestProgress {
+                                stage: progress.stage,
+                                completed: progress.completed,
+                                total: progress.total,
+                            }));
+                        }
                         JobKind::Execute => {
                             effects.merge(self.session.update_execute_progress(
                                 crate::shoot::execute::ExecuteProgress {
@@ -723,12 +768,26 @@ impl IvApp {
                                 Instant::now(),
                             ));
                         }
-                        JobKind::Ingest | JobKind::OfflineCacheShoot => {}
+                        JobKind::OfflineCacheShoot => {}
                     }
                     updated = true;
                 }
-                JobEvent::Completed { outcome, .. } => {
+                JobEvent::Completed { id, outcome, .. } => {
                     match outcome {
+                        JobOutcome::Ingest {
+                            target_root_path,
+                            item_keys,
+                            result,
+                            ..
+                        } => {
+                            effects.merge(self.session.adopt_ingest_job_completion(
+                                Some(id),
+                                target_root_path,
+                                &item_keys,
+                                result,
+                                Instant::now(),
+                            ));
+                        }
                         JobOutcome::Execute { completion, .. } => {
                             effects.merge(
                                 self.session
@@ -742,16 +801,33 @@ impl IvApp {
                                     .adopt_drive_cache_completion(result, Instant::now()),
                             );
                         }
-                        JobOutcome::Ingest { .. } | JobOutcome::OfflineCacheShoots { .. } => {}
+                        JobOutcome::OfflineCacheShoots { .. } => {}
                     }
                     updated = true;
                 }
-                JobEvent::Cancelled { kind, reason, .. } => {
-                    if kind == JobKind::DriveCache {
-                        effects.merge(
-                            self.session
-                                .adopt_drive_cache_completion(Err(reason), Instant::now()),
-                        );
+                JobEvent::Cancelled {
+                    id,
+                    kind,
+                    reason,
+                    restored_ingest_keys,
+                    ..
+                } => {
+                    match kind {
+                        JobKind::Ingest => {
+                            effects.merge(self.session.adopt_ingest_job_cancelled(
+                                id,
+                                &restored_ingest_keys,
+                                &reason,
+                                Instant::now(),
+                            ));
+                        }
+                        JobKind::DriveCache => {
+                            effects.merge(
+                                self.session
+                                    .adopt_drive_cache_completion(Err(reason), Instant::now()),
+                            );
+                        }
+                        JobKind::Execute | JobKind::OfflineCacheShoot => {}
                     }
                     updated = true;
                 }
@@ -777,34 +853,6 @@ impl IvApp {
                 }
                 Err(TryRecvError::Empty) => {}
             }
-        }
-
-        if let Some(rx) = &self.ingest_worker.progress_rx {
-            while let Ok(progress) = rx.try_recv() {
-                effects.merge(self.session.update_ingest_progress(progress));
-                updated = true;
-            }
-        }
-
-        let ingest_done = self
-            .ingest_worker
-            .done_rx
-            .as_ref()
-            .and_then(|rx| match rx.try_recv() {
-                Ok(res) => Some(res),
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err("ingest worker disconnected".to_string()))
-                }
-                Err(TryRecvError::Empty) => None,
-            });
-        if let Some(res) = ingest_done {
-            if let Some(handle) = self.ingest_worker.exec_handle.take() {
-                let _ = handle.join();
-            }
-            self.ingest_worker.progress_rx = None;
-            self.ingest_worker.done_rx = None;
-            effects.merge(self.session.adopt_ingest_completion(res, Instant::now()));
-            updated = true;
         }
 
         let tick_fx = self.session.tick(Instant::now());
@@ -1156,7 +1204,8 @@ impl IvApp {
         let drafts = ing.drafts();
         let excluded = ing.excluded_item_ids();
         let selected = ing.selected_item_ids_for_plan();
-        let plan = plan_ingest_batch(
+        let reservations = self.jobs.ingest_reservations();
+        let plan = plan_ingest_batch_with_reservations(
             scan,
             target_root_name,
             target_root_path,
@@ -1164,83 +1213,9 @@ impl IvApp {
             &excluded,
             selected.as_ref(),
             &ing.target_mode,
+            &reservations,
         );
         self.session.adopt_ingest_plan(plan);
-    }
-
-    fn start_ingest_execute(&mut self) {
-        let (Some(src_path), Some(plan)) = (
-            self.session.ingest().and_then(|s| s.source_path.clone()),
-            self.session.ingest().and_then(|s| s.plan.clone()),
-        ) else {
-            let fx = self.session.adopt_ingest_completion(
-                Err("missing ingest source or plan".to_string()),
-                Instant::now(),
-            );
-            self.run_effects(fx);
-            return;
-        };
-
-        let ctx = self.egui_ctx.clone();
-        let history_path = self.ingest_history_path.clone();
-        let offline_cache_dir = self.offline_cache_dir.clone();
-        let target_root_path = plan.target_root_path.clone();
-        let (prog_tx, prog_rx) = crossbeam_channel::unbounded();
-        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-        self.ingest_worker.progress_rx = Some(prog_rx);
-        self.ingest_worker.done_rx = Some(done_rx);
-
-        let handle = std::thread::Builder::new()
-            .name("iv-ingest-exec".to_string())
-            .spawn(move || {
-                let prog_ctx = ctx.clone();
-                let (fwd_tx, fwd_rx) = crossbeam_channel::unbounded::<IngestProgress>();
-                let source = MountedIngestSource::new(src_path);
-                let worker = std::thread::spawn(move || {
-                    let res = execute_ingest_with_history(
-                        &source,
-                        &plan,
-                        Some(fwd_tx.clone()),
-                        Some(&history_path),
-                    )
-                    .map_err(|e| e.to_string());
-                    if let Ok(ref summary) = res
-                        && !summary.shoots_touched.is_empty()
-                    {
-                        let _ = fwd_tx.send(IngestProgress {
-                            stage: "Caching offline previews…".to_string(),
-                            completed: summary.files_copied,
-                            total: summary.files_copied.max(1),
-                        });
-                        for shoot_dir in &summary.shoots_touched {
-                            if let Ok(opened) = crate::shoot::open_shoot(shoot_dir) {
-                                let _ = cache_shoot_previews(
-                                    &offline_cache_dir,
-                                    Some(&target_root_path),
-                                    &opened,
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    res
-                });
-                while let Ok(p) = fwd_rx.recv() {
-                    let _ = prog_tx.send(p);
-                    if let Some(c) = &prog_ctx {
-                        c.request_repaint();
-                    }
-                }
-                let res = worker
-                    .join()
-                    .unwrap_or_else(|_| Err("ingest worker panicked".to_string()));
-                let _ = done_tx.send(res);
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-            })
-            .expect("failed to spawn ingest execute thread");
-        self.ingest_worker.exec_handle = Some(handle);
     }
 
     fn request_decode_window(&self) {
@@ -1900,9 +1875,6 @@ impl eframe::App for IvApp {
 
     fn on_exit(&mut self) {
         self.jobs.shutdown_and_join();
-        if let Some(handle) = self.ingest_worker.exec_handle.take() {
-            let _ = handle.join();
-        }
         self.poll_background();
         self.flush_if_dirty();
     }

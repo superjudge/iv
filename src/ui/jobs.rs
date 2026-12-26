@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use crate::config::{ExportPreset, LibraryRoot};
 use crate::fs_atomic::is_fatal_storage_error;
 use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest_with_history};
-use crate::ingest::plan::IngestPlan;
+use crate::ingest::plan::{IngestPlan, IngestReservations};
 use crate::ingest::{IngestError, MountedIngestSource};
 use crate::shoot::execute::{ExecuteProgress, execute_shoot};
 use crate::shoot::library::{ShootSummary, scan_library};
@@ -81,6 +81,13 @@ pub enum FatalIngestScope {
     Source,
     TargetRoot,
     Both,
+}
+
+/// Queue state of a single **Ingest** photo belonging to an active or queued batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestItemQueueState {
+    Queued,
+    Ingesting,
 }
 
 /// Concrete work specification submitted to [`BackgroundJobs::enqueue`].
@@ -505,9 +512,26 @@ impl JobExecutor for RealJobExecutor {
 struct QueuedJob {
     id: JobId,
     spec: JobSpec,
+    ingest_reservations: Option<IngestReservations>,
 }
 
 impl QueuedJob {
+    fn new(id: JobId, spec: JobSpec) -> Self {
+        let ingest_reservations = match &spec {
+            JobSpec::Ingest { plan, .. } => {
+                let mut res = IngestReservations::default();
+                res.record_plan(plan);
+                Some(res)
+            }
+            _ => None,
+        };
+        Self {
+            id,
+            spec,
+            ingest_reservations,
+        }
+    }
+
     fn snapshot(&self) -> JobSnapshot {
         JobSnapshot {
             id: self.id,
@@ -532,6 +556,8 @@ struct ActiveJob {
     target_shoots: Vec<PathBuf>,
     source_path: Option<PathBuf>,
     target_root_path: Option<PathBuf>,
+    ingest_item_keys: Vec<String>,
+    ingest_reservations: Option<IngestReservations>,
 }
 
 impl ActiveJob {
@@ -700,15 +726,15 @@ impl BackgroundJobs {
             } else {
                 label
             };
-            guard.cache_queue.push_back(QueuedJob {
+            guard.cache_queue.push_back(QueuedJob::new(
                 id,
-                spec: JobSpec::OfflineCacheShoots {
+                JobSpec::OfflineCacheShoots {
                     cache_dir,
                     target_root_path,
                     shoot_roots: new_shoots,
                     label: final_label,
                 },
-            });
+            ));
             cv.notify_one();
             drop(guard);
             if let Some(ctx) = &self.egui_ctx {
@@ -720,7 +746,7 @@ impl BackgroundJobs {
         let id = self.next_id;
         self.next_id += 1;
         let is_write = spec.kind().is_write();
-        let queued = QueuedJob { id, spec };
+        let queued = QueuedJob::new(id, spec);
         if is_write {
             guard.write_queue.push_back(queued);
         } else {
@@ -827,6 +853,54 @@ impl BackgroundJobs {
         out
     }
 
+    /// Returns merged filename and free-space reservations across all active and queued
+    /// **Ingest** jobs.
+    pub fn ingest_reservations(&self) -> IngestReservations {
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = IngestReservations::default();
+        if let Some(active) = &guard.active
+            && let Some(res) = &active.ingest_reservations
+        {
+            out.merge(res);
+        }
+        for job in &guard.write_queue {
+            if let Some(res) = &job.ingest_reservations {
+                out.merge(res);
+            }
+        }
+        out
+    }
+
+    /// Returns the queue state (`Ingesting` / `Queued`) for every item belonging to active or
+    /// queued **Ingest** jobs whose source matches `source_path`.
+    pub fn ingest_item_states_for_source(
+        &self,
+        source_path: &Path,
+    ) -> BTreeMap<String, IngestItemQueueState> {
+        let (lock, _) = &*self.shared;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = BTreeMap::new();
+        for job in &guard.write_queue {
+            if job.spec.kind() == JobKind::Ingest
+                && job.spec.source_path().as_deref() == Some(source_path)
+            {
+                for key in job.spec.ingest_item_keys() {
+                    out.insert(key, IngestItemQueueState::Queued);
+                }
+            }
+        }
+        if let Some(active) = &guard.active
+            && active.kind == JobKind::Ingest
+            && active.source_path.as_deref() == Some(source_path)
+        {
+            for key in &active.ingest_item_keys {
+                out.insert(key.clone(), IngestItemQueueState::Ingesting);
+            }
+        }
+        out
+    }
+
     /// Returns `true` if any write job (**Ingest** or `:execute`) is running or queued.
     pub fn has_pending_writes(&self) -> bool {
         let (lock, _) = &*self.shared;
@@ -895,6 +969,8 @@ fn worker_loop(
                         target_shoots: next.spec.target_shoots(),
                         source_path: next.spec.source_path(),
                         target_root_path: next.spec.target_root_path(),
+                        ingest_item_keys: next.spec.ingest_item_keys(),
+                        ingest_reservations: next.ingest_reservations.clone(),
                     });
                     break (next, cancel);
                 }
