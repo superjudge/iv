@@ -50,6 +50,13 @@ pub enum ExecuteCompletion {
     Disconnected,
 }
 
+/// Reason a **Shoot** is currently busy with an active or queued background write job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusyShootKind {
+    Ingesting,
+    Executing,
+}
+
 fn round_ev(ev: f32) -> f32 {
     ((ev * 100.0).round() / 100.0).clamp(-6.0, 6.0)
 }
@@ -639,6 +646,7 @@ pub struct UiSession {
     library_scanning: bool,
     drive_cache_in_flight: Option<PathBuf>,
     pending_ingest_batches: BTreeMap<JobId, PendingIngestBatch>,
+    pending_execute_jobs: BTreeMap<JobId, PathBuf>,
     lazy_exif_checked: HashSet<String>,
 }
 
@@ -690,6 +698,7 @@ impl UiSession {
             library_scanning: false,
             drive_cache_in_flight: None,
             pending_ingest_batches: BTreeMap::new(),
+            pending_execute_jobs: BTreeMap::new(),
             lazy_exif_checked: HashSet::new(),
         };
         session.init_sidebar_tree_defaults();
@@ -720,7 +729,64 @@ impl UiSession {
     }
 
     pub fn execute_in_flight(&self) -> bool {
-        self.execute.in_flight
+        !self.pending_execute_jobs.is_empty() || self.execute.in_flight
+    }
+
+    /// Returns `true` if the currently open **Shoot** is executing in the background.
+    pub fn active_shoot_executing(&self) -> bool {
+        if !self.pending_execute_jobs.is_empty() {
+            self.shoot.as_ref().is_some_and(|s| {
+                self.pending_execute_jobs
+                    .values()
+                    .any(|root| root == &s.root)
+            })
+        } else {
+            self.execute.in_flight
+        }
+    }
+
+    /// Returns `true` if any background write job (**Ingest** or `:execute`) is running or queued.
+    pub fn has_pending_writes(&self) -> bool {
+        self.execute_in_flight() || self.ingest_executing()
+    }
+
+    /// Returns all **Shoots** currently targeted by active or queued write jobs.
+    pub fn busy_shoots(&self) -> BTreeMap<PathBuf, BusyShootKind> {
+        let mut out = BTreeMap::new();
+        for root in self.pending_execute_jobs.values() {
+            out.insert(root.clone(), BusyShootKind::Executing);
+        }
+        if self.execute.in_flight
+            && self.pending_execute_jobs.is_empty()
+            && let Some(shoot) = &self.shoot
+        {
+            out.insert(shoot.root.clone(), BusyShootKind::Executing);
+        }
+        for batch in self.pending_ingest_batches.values() {
+            for shoot in &batch.target_shoots {
+                out.insert(shoot.clone(), BusyShootKind::Ingesting);
+            }
+        }
+        out
+    }
+
+    /// Returns the busy reason if `path` (or its parent directory) belongs to a busy **Shoot**.
+    pub fn busy_shoot_kind(&self, path: &Path) -> Option<BusyShootKind> {
+        let busy = self.busy_shoots();
+        busy.get(path)
+            .copied()
+            .or_else(|| path.parent().and_then(|p| busy.get(p).copied()))
+    }
+
+    /// Reports a non-blocking status notice when attempting to open a busy **Shoot**.
+    pub fn report_busy_shoot(&mut self, kind: BusyShootKind, now: Instant) {
+        let msg = match kind {
+            BusyShootKind::Ingesting => {
+                "Shoot is currently being ingested — wait for copy to finish"
+            }
+            BusyShootKind::Executing => "Shoot is currently executing — wait for execute to finish",
+        };
+        self.set_status(msg, now);
     }
 
     pub fn execute_progress(&self) -> Option<&ExecuteProgress> {
@@ -1878,9 +1944,7 @@ impl UiSession {
                 }
             }
             WidgetEvent::IngestClose => {
-                if self.ingest_executing() {
-                    self.set_status("Ingest in progress; please wait…", now);
-                } else if self.ingest_has_unexecuted_changes() {
+                if self.ingest_has_unexecuted_changes() {
                     self.prompt_ingest_discard(PendingIngestDiscard::CloseIngest);
                 } else {
                     self.ingest = None;
@@ -1892,11 +1956,7 @@ impl UiSession {
                 }
             }
             WidgetEvent::IngestOpenResultShoot(path) => {
-                if self.ingest_executing() {
-                    self.set_status("Ingest in progress; please wait…", now);
-                } else {
-                    self.request_open_target(path, false, now, &mut effects);
-                }
+                self.request_open_target(path, false, now, &mut effects);
             }
             WidgetEvent::IngestConfirmDiscard => {
                 if let Some(pending) = self.ingest.as_mut().and_then(|ing| {
@@ -1965,7 +2025,7 @@ impl UiSession {
     /// Applies the result of an asynchronous/host-computed Auto Levels analysis (`None` when the
     /// active photo has not finished decoding yet).
     pub fn apply_auto_levels(&mut self, levels: Option<(u8, u8)>, now: Instant) -> SessionEffects {
-        if self.execute.in_flight {
+        if self.active_shoot_executing() {
             self.set_status(
                 "Execute in progress; wait for completion before editing",
                 now,
@@ -2006,7 +2066,7 @@ impl UiSession {
             self.set_status(msg, now);
             return;
         }
-        if self.execute.in_flight {
+        if self.active_shoot_executing() {
             self.set_status(
                 "Execute in progress; wait for completion before editing",
                 now,
@@ -2029,7 +2089,7 @@ impl UiSession {
             self.set_status(msg, now);
             return;
         }
-        if self.execute.in_flight {
+        if self.active_shoot_executing() {
             self.set_status(
                 "Execute in progress; wait for completion before marking",
                 now,
@@ -2128,7 +2188,7 @@ impl UiSession {
             self.set_status(msg, ctx.now);
             return;
         }
-        if self.execute.in_flight {
+        if self.active_shoot_executing() {
             self.set_status(
                 "Execute in progress; wait for completion before editing",
                 ctx.now,
@@ -2181,7 +2241,7 @@ impl UiSession {
             self.set_status(msg, now);
             return;
         }
-        if self.execute.in_flight {
+        if self.active_shoot_executing() {
             self.set_status(
                 "Execute in progress; wait for completion before editing",
                 now,
@@ -2752,7 +2812,7 @@ impl UiSession {
         now: Instant,
     ) -> SessionEffects {
         let mut effects = SessionEffects::default();
-        if self.execute.in_flight {
+        if self.active_shoot_executing() {
             self.set_status("Execute in progress", now);
             return effects;
         }
@@ -3134,6 +3194,39 @@ impl UiSession {
         self.clear_execute_feedback();
     }
 
+    /// Records a newly enqueued **Shoot** `:execute` job returned by `BackgroundJobs::enqueue`.
+    pub fn record_execute_job_enqueued(&mut self, job_id: JobId, shoot_root: PathBuf) {
+        self.pending_execute_jobs.insert(job_id, shoot_root);
+        self.execute.in_flight = true;
+        if self.execute.progress.is_none() {
+            self.execute.progress = Some(ExecuteProgress {
+                stage: "queued".to_string(),
+                completed: 0,
+                total: 0,
+            });
+        }
+        self.clear_execute_feedback();
+    }
+
+    /// Clears a cancelled queued **Shoot** `:execute` job.
+    pub fn adopt_execute_job_cancelled(
+        &mut self,
+        job_id: JobId,
+        reason: &str,
+        now: Instant,
+    ) -> SessionEffects {
+        self.pending_execute_jobs.remove(&job_id);
+        self.execute.in_flight = !self.pending_execute_jobs.is_empty();
+        if !self.execute.in_flight {
+            self.execute.progress = None;
+        }
+        self.set_status(format!("Execute cancelled: {reason}"), now);
+        SessionEffects {
+            repaint: true,
+            ..Default::default()
+        }
+    }
+
     pub fn update_execute_progress(&mut self, progress: ExecuteProgress) -> SessionEffects {
         self.execute.progress = Some(progress);
         SessionEffects {
@@ -3142,11 +3235,11 @@ impl UiSession {
         }
     }
 
-    /// Adopts the completion outcome of an execute run, enforcing CR-0003 INV-9 / EDGE-10 so
-    /// accessible progressed `Shoot` state is adopted on error while panic sentinels and unmounted
-    /// roots are ignored.
-    pub fn adopt_execute_completion(
+    /// Adopts completion of a background `:execute` job. If the user navigated away from that
+    /// **Shoot**, their active view is left undisturbed and the sidebar refreshes.
+    pub fn adopt_execute_job_completion(
         &mut self,
+        job_id: Option<JobId>,
         outcome: ExecuteCompletion,
         now: Instant,
     ) -> SessionEffects {
@@ -3154,12 +3247,25 @@ impl UiSession {
             repaint: true,
             ..Default::default()
         };
-        self.execute.in_flight = false;
-        self.execute.progress = None;
+        if let Some(id) = job_id {
+            self.pending_execute_jobs.remove(&id);
+        }
+        self.execute.in_flight = !self.pending_execute_jobs.is_empty();
+        if !self.execute.in_flight {
+            self.execute.progress = None;
+        }
 
         match outcome {
             ExecuteCompletion::Succeeded { shoot, summary } => {
-                self.apply_executed_shoot(shoot, &mut effects);
+                let is_open = self
+                    .shoot
+                    .as_ref()
+                    .is_some_and(|cur| cur.root == shoot.root);
+                if is_open {
+                    self.apply_executed_shoot(shoot, &mut effects);
+                } else if !self.config.library_roots.is_empty() {
+                    effects.push_command(SessionCommand::StartLibraryScan);
+                }
                 let is_clean = summary.conflicts.is_empty() && summary.errors.is_empty();
                 self.execute.last_finished_at = if is_clean {
                     effects.merge(SessionEffects {
@@ -3196,6 +3302,18 @@ impl UiSession {
         }
 
         effects
+    }
+
+    /// Adopts the completion outcome of an execute run, enforcing CR-0003 INV-9 / EDGE-10 so
+    /// accessible progressed `Shoot` state is adopted on error while panic sentinels and unmounted
+    /// roots are ignored.
+    pub fn adopt_execute_completion(
+        &mut self,
+        outcome: ExecuteCompletion,
+        now: Instant,
+    ) -> SessionEffects {
+        let oldest_id = self.pending_execute_jobs.keys().next().copied();
+        self.adopt_execute_job_completion(oldest_id, outcome, now)
     }
 
     fn select_all_visible_ingest(&mut self) {
@@ -3329,7 +3447,7 @@ impl UiSession {
     }
 
     fn request_quit(&mut self, now: Instant, effects: &mut SessionEffects) {
-        if self.execute.in_flight {
+        if self.execute_in_flight() {
             self.set_status("Execute in progress; please wait…", now);
         } else if self.ingest_executing() {
             self.set_status("Ingest in progress; please wait…", now);
@@ -3366,15 +3484,8 @@ impl UiSession {
         effects: &mut SessionEffects,
     ) {
         if let Some(notice) = self.find_offline_shoot(&path) {
-            if self.execute.in_flight {
-                self.report_open_blocked(now);
-                return;
-            }
-            if self.ingest_executing() {
-                self.set_status(
-                    "Ingest in progress; wait for completion before switching shoots",
-                    now,
-                );
+            if let Some(kind) = self.busy_shoot_kind(&path) {
+                self.report_busy_shoot(kind, now);
                 return;
             }
             if self.ingest_has_unexecuted_changes() {
@@ -3420,15 +3531,8 @@ impl UiSession {
         now: Instant,
         effects: &mut SessionEffects,
     ) {
-        if self.execute.in_flight {
-            self.report_open_blocked(now);
-            return;
-        }
-        if self.ingest_executing() {
-            self.set_status(
-                "Ingest in progress; wait for completion before switching shoots",
-                now,
-            );
+        if let Some(kind) = self.busy_shoot_kind(&path) {
+            self.report_busy_shoot(kind, now);
             return;
         }
         if self.ingest_has_unexecuted_changes() {
@@ -3442,20 +3546,9 @@ impl UiSession {
     fn request_open_ingest(
         &mut self,
         path: Option<PathBuf>,
-        now: Instant,
+        _now: Instant,
         effects: &mut SessionEffects,
     ) {
-        if self.execute.in_flight {
-            self.set_status(
-                "Execute in progress; wait for completion before opening Ingest",
-                now,
-            );
-            return;
-        }
-        if self.ingest_executing() {
-            self.set_status("Ingest in progress; please wait…", now);
-            return;
-        }
         if self.ingest_has_unexecuted_changes() {
             self.prompt_ingest_discard(PendingIngestDiscard::OpenNewIngest { path });
             return;
@@ -3876,7 +3969,7 @@ impl UiSession {
             self.set_status(msg, now);
             return;
         }
-        if self.execute.in_flight {
+        if self.active_shoot_executing() {
             self.set_status("Execute already in progress", now);
             return;
         }
@@ -3889,12 +3982,8 @@ impl UiSession {
     }
 
     fn request_reload(&mut self, now: Instant, effects: &mut SessionEffects) {
-        if self.execute.in_flight {
+        if self.active_shoot_executing() {
             self.set_status("Execute in progress", now);
-            return;
-        }
-        if self.ingest_executing() {
-            self.set_status("Ingest in progress", now);
             return;
         }
         effects.push_command(SessionCommand::ReloadCurrent);
@@ -5643,23 +5732,33 @@ mod tests {
         let _ = s.apply_action(Action::ExitToNormal, ctx);
         assert!(!s.ingest().unwrap().plan_modal_open);
 
-        // Confirm starts ingest execution and blocks Quit / Reload / OpenPath / IngestClose.
+        // Confirm starts ingest execution and queues the background batch.
         let _ = s.apply_widget(WidgetEvent::IngestOpenPlanModal, now);
         let fx_exec = s.apply_widget(WidgetEvent::IngestConfirmExecute, now);
-        assert!(s.ingest_executing());
         assert!(
             fx_exec
                 .commands
                 .iter()
                 .any(|c| matches!(c, SessionCommand::EnqueueIngest { .. }))
         );
+        s.record_ingest_job_enqueued(
+            1,
+            PathBuf::from("/card"),
+            PathBuf::from("/mnt/archive"),
+            vec![PathBuf::from("/mnt/archive/2026/2026-12-22")],
+            vec!["dcim/100/img1".into()],
+        );
+        assert!(s.ingest_executing());
 
+        // Quit still blocks while background ingest writes are pending, while IngestClose
+        // and Reload are non-blocking.
         let fx_quit = s.apply_action(Action::Quit, ctx);
         assert!(fx_quit.commands.is_empty());
         let fx_reload = s.apply_action(Action::Reload, ctx);
-        assert!(fx_reload.commands.is_empty());
+        assert_eq!(fx_reload.commands, vec![SessionCommand::ReloadCurrent]);
         let _ = s.apply_widget(WidgetEvent::IngestClose, now);
-        assert!(s.ingest_open());
+        assert!(!s.ingest_open());
+        assert!(s.ingest_executing());
 
         // Completion clears executing flag and triggers library scan + replan.
         let fx_done = s.adopt_ingest_completion(
@@ -5680,9 +5779,9 @@ mod tests {
         assert!(!s.ingest_executing());
         assert!(fx_done.commands.contains(&SessionCommand::StartLibraryScan));
 
-        // Closing Ingest succeeds now.
-        let _ = s.apply_widget(WidgetEvent::IngestClose, now);
-        assert!(!s.ingest_open());
+        // Quit succeeds now.
+        let fx_quit_ok = s.apply_action(Action::Quit, ctx);
+        assert!(fx_quit_ok.commands.contains(&SessionCommand::CloseWindow));
     }
 
     #[test]
@@ -6773,5 +6872,125 @@ mod tests {
         assert_eq!(s.filtered_indices(), vec![1]);
         let _ = s.adopt_ingest_job_cancelled(2, &["dcim/100/c".into()], "Cancelled", now);
         assert_eq!(s.filtered_indices(), vec![1, 2]);
+    }
+
+    #[test]
+    fn non_blocking_navigation_busy_shoots_execute_adoption_and_quit_guards() {
+        let now = Instant::now();
+        let ctx = SessionCtx::at(now);
+        let shoot_a_root = PathBuf::from("/lib/2026/shoot-a");
+        let shoot_b_root = PathBuf::from("/lib/2026/shoot-b");
+        let shoot_c_root = PathBuf::from("/lib/2026/shoot-c");
+        let mut shoot_a = make_shoot(vec![make_photo(
+            "A1",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        shoot_a.root = shoot_a_root.clone();
+        let mut shoot_b = make_shoot(vec![make_photo(
+            "B1",
+            true,
+            Mark::Unmarked,
+            EditParams::default(),
+        )]);
+        shoot_b.root = shoot_b_root.clone();
+
+        let mut cfg = Config::default();
+        cfg.library_roots.push(crate::config::LibraryRoot {
+            name: "Main".into(),
+            path: PathBuf::from("/lib"),
+            ingest_default: true,
+        });
+        let mut s = UiSession::with_shoot(cfg, shoot_a.clone());
+
+        // Start :execute on shoot-a -> shoot-a is read-only and busy.
+        s.record_execute_job_enqueued(10, shoot_a_root.clone());
+        assert!(s.active_shoot_executing());
+        assert_eq!(
+            s.busy_shoot_kind(&shoot_a_root),
+            Some(BusyShootKind::Executing)
+        );
+        let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert_eq!(s.active_photo().unwrap().mark, Mark::Unmarked);
+
+        // Switching to shoot-b succeeds non-blockingly!
+        let fx_open_b = s.apply_widget(WidgetEvent::SidebarOpenShoot(shoot_b_root.clone()), now);
+        assert!(fx_open_b.commands.iter().any(|c| matches!(
+            c,
+            SessionCommand::OpenTarget { path, .. } if path == &shoot_b_root
+        )));
+        s.adopt_opened_shoot(shoot_b.clone(), Some(0), false);
+        assert!(!s.active_shoot_executing());
+        // Marks/edits and queuing :execute on shoot-b all succeed while shoot-a runs.
+        let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+        assert_eq!(s.active_photo().unwrap().mark, Mark::Keep);
+        let fx_exec_b = s.apply_action(Action::Execute, ctx);
+        assert!(fx_exec_b.commands.contains(&SessionCommand::StartExecute));
+        s.record_execute_job_enqueued(11, shoot_b_root.clone());
+
+        // Attempting to re-open busy shoot-a is refused with a non-blocking status message.
+        let fx_open_a = s.apply_widget(WidgetEvent::SidebarOpenShoot(shoot_a_root.clone()), now);
+        assert!(fx_open_a.commands.is_empty());
+        assert!(s.status_message().is_some_and(|m| m.contains("executing")));
+
+        // Completing shoot-a while viewing shoot-b leaves shoot-b untouched and triggers library scan.
+        let fx_done_a = s.adopt_execute_job_completion(
+            Some(10),
+            ExecuteCompletion::Succeeded {
+                shoot: shoot_a,
+                summary: ExecuteSummary::default(),
+            },
+            now,
+        );
+        assert_eq!(s.shoot().unwrap().root, shoot_b_root);
+        assert!(
+            fx_done_a
+                .commands
+                .contains(&SessionCommand::StartLibraryScan)
+        );
+        assert!(s.active_shoot_executing()); // shoot-b still executing
+
+        // Completing shoot-b while viewing shoot-b adopts updated shoot seamlessly.
+        let mut shoot_b_after = shoot_b.clone();
+        shoot_b_after.photos[0].mark = Mark::Keep;
+        let _ = s.adopt_execute_job_completion(
+            Some(11),
+            ExecuteCompletion::Succeeded {
+                shoot: shoot_b_after,
+                summary: ExecuteSummary::default(),
+            },
+            now,
+        );
+        assert!(!s.execute_in_flight());
+        assert_eq!(s.shoot().unwrap().photos[0].mark, Mark::Keep);
+
+        // Ingest targeting shoot-c greys/refuses shoot-c, allows shoot-b, and blocks Quit.
+        s.record_ingest_job_enqueued(
+            20,
+            PathBuf::from("/card"),
+            PathBuf::from("/lib"),
+            vec![shoot_c_root.clone()],
+            vec!["dcim/100/x".into()],
+        );
+        assert_eq!(
+            s.busy_shoot_kind(&shoot_c_root),
+            Some(BusyShootKind::Ingesting)
+        );
+        let fx_open_c = s.apply_widget(WidgetEvent::SidebarOpenShoot(shoot_c_root), now);
+        assert!(fx_open_c.commands.is_empty());
+        assert!(s.status_message().is_some_and(|m| m.contains("ingested")));
+        let fx_quit_ing = s.apply_action(Action::Quit, ctx);
+        assert!(fx_quit_ing.commands.is_empty());
+
+        // Clearing pending writes allows Quit immediately even if a disposable cache job is running.
+        let _ = s.adopt_ingest_job_cancelled(20, &["dcim/100/x".into()], "Cancelled", now);
+        s.drive_cache_in_flight = Some(PathBuf::from("/lib"));
+        let fx_quit_cache = s.apply_action(Action::Quit, ctx);
+        assert!(
+            fx_quit_cache
+                .commands
+                .contains(&SessionCommand::CloseWindow)
+        );
     }
 }

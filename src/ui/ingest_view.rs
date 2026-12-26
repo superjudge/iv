@@ -86,8 +86,8 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
 
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add_enabled(!state.executing, Button::new("Close"))
-                        .on_hover_text("Leave Ingest view")
+                        .add(Button::new("Close"))
+                        .on_hover_text("Leave Ingest view (background jobs keep running)")
                         .clicked()
                     {
                         action = IngestViewAction::Close;

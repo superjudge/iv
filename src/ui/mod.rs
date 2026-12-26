@@ -599,6 +599,7 @@ impl IvApp {
                 }
                 SessionCommand::ComputeAutoLevels => self.compute_and_apply_auto_levels(),
                 SessionCommand::CloseWindow => {
+                    self.jobs.cancel_all_cache_jobs();
                     if let Some(ctx) = &self.egui_ctx {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -789,10 +790,11 @@ impl IvApp {
                             ));
                         }
                         JobOutcome::Execute { completion, .. } => {
-                            effects.merge(
-                                self.session
-                                    .adopt_execute_completion(completion, Instant::now()),
-                            );
+                            effects.merge(self.session.adopt_execute_job_completion(
+                                Some(id),
+                                completion,
+                                Instant::now(),
+                            ));
                             self.sync_active_shoot_offline_metadata();
                         }
                         JobOutcome::DriveCache { result, .. } => {
@@ -827,7 +829,14 @@ impl IvApp {
                                     .adopt_drive_cache_completion(Err(reason), Instant::now()),
                             );
                         }
-                        JobKind::Execute | JobKind::OfflineCacheShoot => {}
+                        JobKind::Execute => {
+                            effects.merge(self.session.adopt_execute_job_cancelled(
+                                id,
+                                &reason,
+                                Instant::now(),
+                            ));
+                        }
+                        JobKind::OfflineCacheShoot => {}
                     }
                     updated = true;
                 }
@@ -870,12 +879,6 @@ impl IvApp {
     }
 
     fn open_target_with_sidebar(&mut self, target: &Path, hide_sidebar: bool) -> bool {
-        if self.session.execute_in_flight() {
-            self.session.report_open_blocked(Instant::now());
-            return false;
-        }
-        self.flush_if_dirty();
-
         let (shoot_dir, target_file): (&Path, Option<&Path>) = if target.is_file() {
             let parent = target
                 .parent()
@@ -885,6 +888,12 @@ impl IvApp {
         } else {
             (target, None)
         };
+
+        if let Some(kind) = self.session.busy_shoot_kind(shoot_dir) {
+            self.session.report_busy_shoot(kind, Instant::now());
+            return false;
+        }
+        self.flush_if_dirty();
 
         match open_shoot_fast(shoot_dir) {
             Ok((shoot, pending_exif)) => {
@@ -1019,7 +1028,7 @@ impl IvApp {
     }
 
     fn reload_current(&mut self) {
-        if self.session.execute_in_flight() {
+        if self.session.active_shoot_executing() {
             self.set_status("Execute in progress");
             return;
         }
@@ -1120,7 +1129,7 @@ impl IvApp {
     }
 
     fn start_execute(&mut self) {
-        if self.session.execute_in_flight() {
+        if self.session.active_shoot_executing() {
             self.set_status("Execute already in progress");
             return;
         }
@@ -1131,12 +1140,13 @@ impl IvApp {
         self.flush_if_dirty();
 
         let shoot_clone = self.session.shoot().cloned().unwrap();
+        let shoot_root = shoot_clone.root.clone();
         let presets = self.session.config().presets.clone();
-        self.session.mark_execute_started();
-        self.jobs.enqueue(JobSpec::Execute {
+        let job_id = self.jobs.enqueue(JobSpec::Execute {
             shoot: shoot_clone,
             presets,
         });
+        self.session.record_execute_job_enqueued(job_id, shoot_root);
     }
 
     fn start_ingest_open(&mut self, path: Option<PathBuf>) {
@@ -1291,17 +1301,19 @@ impl IvApp {
             ctx.request_repaint();
         }
 
-        if self.session.execute_in_flight() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.set_status("Execute in progress; please wait…");
-        } else if self.session.ingest_executing() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.set_status("Ingest in progress; please wait…");
-        } else if self.session.ingest_has_unexecuted_changes()
-            && ctx.input(|i| i.viewport().close_requested())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.apply_widget(WidgetEvent::IngestRequestQuit);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.session.execute_in_flight() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.set_status("Execute in progress; please wait…");
+            } else if self.session.ingest_executing() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.set_status("Ingest in progress; please wait…");
+            } else if self.session.ingest_has_unexecuted_changes() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.apply_widget(WidgetEvent::IngestRequestQuit);
+            } else {
+                self.jobs.cancel_all_cache_jobs();
+            }
         }
 
         // Handle dropped files/folders
@@ -1380,7 +1392,7 @@ impl IvApp {
             .and_then(|idx| filtered.iter().position(|&p| p == idx));
         let total_photos = self.session.active_photos().map_or(0, <[PhotoItem]>::len);
         let pending_exec = self.session.execute_pending_count();
-        let execute_in_flight = self.session.execute_in_flight();
+        let execute_in_flight = self.session.active_shoot_executing();
         let status_msg = self.session.status_message();
 
         let bar_action = show_status_bar(
@@ -1432,6 +1444,7 @@ impl IvApp {
             } else {
                 Vec::new()
             };
+            let busy_shoots = self.session.busy_shoots();
             let sidebar_action = show_library_sidebar(
                 ui,
                 &LibrarySidebarInput {
@@ -1451,6 +1464,7 @@ impl IvApp {
                     config_path: &self.config_path,
                     library_scanning: self.session.library_scanning(),
                     caching_drive_root: self.session.drive_cache_in_flight(),
+                    busy_shoots: &busy_shoots,
                 },
             );
             match sidebar_action {
@@ -1861,6 +1875,7 @@ impl IvApp {
             || self.session.library_scanning()
             || self.session.execute_in_flight()
             || self.session.ingest_executing()
+            || self.jobs.has_any_active_or_queued()
             || self.session.ingest().is_some_and(|s| s.scanning)
         {
             ctx.request_repaint_after(Duration::from_millis(250));

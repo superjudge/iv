@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, Panel, RichText, ScrollArea, Sense, Stroke, vec2};
 
+use super::session::BusyShootKind;
 use super::sidebar_tree::{FuzzyShootMatch, SidebarRowKind, SidebarTarget, SidebarTreeRow};
 use super::theme::{
     AMBER_DEEP, COMMAND_GREEN, FOCUS_BLUE, PILL_ACTIVE_BG, SKY_ACCENT, SLATE_MUTED, TEXT_LIGHT_205,
@@ -96,6 +98,7 @@ pub struct LibrarySidebarInput<'a> {
     pub config_path: &'a Path,
     pub library_scanning: bool,
     pub caching_drive_root: Option<&'a Path>,
+    pub busy_shoots: &'a BTreeMap<PathBuf, BusyShootKind>,
 }
 
 /// Renders the collapsible library sidebar with detected sources, fuzzy shoot jump, and
@@ -118,6 +121,7 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
         config_path,
         library_scanning,
         caching_drive_root,
+        busy_shoots,
     } = *input;
     let mut action = SidebarAction::None;
 
@@ -334,10 +338,14 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                         let clamped = filter_selected_idx.min(fuzzy_matches.len() - 1);
                         for (idx, m) in fuzzy_matches.iter().enumerate() {
                             let is_selected = idx == clamped;
-                            let counts_label = if m.offline {
-                                format!("[off] {}", format_shoot_counts_label(&m.counts))
-                            } else {
-                                format_shoot_counts_label(&m.counts)
+                            let busy = busy_shoots.get(&m.abs_path).copied();
+                            let counts_label = match busy {
+                                Some(BusyShootKind::Ingesting) => "[ingesting…]".to_string(),
+                                Some(BusyShootKind::Executing) => "[executing…]".to_string(),
+                                None if m.offline => {
+                                    format!("[off] {}", format_shoot_counts_label(&m.counts))
+                                }
+                                None => format_shoot_counts_label(&m.counts),
                             };
                             let row_w = ui.available_width();
                             let (rect, resp) =
@@ -368,17 +376,19 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                 );
                             }
 
-                            let text_color = if m.offline {
+                            let text_color = if busy.is_some() {
+                                Color32::from_gray(115)
+                            } else if m.offline {
                                 Color32::from_gray(145)
                             } else {
                                 TEXT_LIGHT_205
                             };
-                            let badge_color = if m.offline {
-                                AMBER_DEEP
-                            } else if m.counts.unhandled > 0 {
-                                SKY_ACCENT
-                            } else {
-                                COMMAND_GREEN
+                            let badge_color = match busy {
+                                Some(BusyShootKind::Ingesting) => SKY_ACCENT,
+                                Some(BusyShootKind::Executing) => AMBER_DEEP,
+                                None if m.offline => AMBER_DEEP,
+                                None if m.counts.unhandled > 0 => SKY_ACCENT,
+                                None => COMMAND_GREEN,
                             };
                             let count_font = egui::FontId::monospace(10.5);
                             let name_font = egui::FontId::monospace(11.5);
@@ -426,6 +436,15 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                 m.counts.trashed,
                                 if m.offline {
                                     "\n(Drive offline — read-only)"
+                                } else if let Some(kind) = busy {
+                                    match kind {
+                                        BusyShootKind::Ingesting => {
+                                            "\n(Currently ingesting in background)"
+                                        }
+                                        BusyShootKind::Executing => {
+                                            "\n(Currently executing in background)"
+                                        }
+                                    }
                                 } else {
                                     ""
                                 }
@@ -704,6 +723,7 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                     offline,
                                     ..
                                 } => {
+                                    let busy = busy_shoots.get(abs_path).copied();
                                     let is_active =
                                         active_shoot_root.is_some_and(|p| p == abs_path)
                                             || active_offline_shoot.is_some_and(|p| p == abs_path);
@@ -714,19 +734,32 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                         is_selected,
                                         resp.hovered(),
                                     );
-                                    let text_color = if is_active {
+                                    let text_color = if busy.is_some() {
+                                        Color32::from_gray(115)
+                                    } else if is_active {
                                         Color32::WHITE
                                     } else if *offline {
                                         Color32::from_gray(135)
                                     } else {
                                         TEXT_LIGHT_205
                                     };
-                                    let count_color = if *offline {
-                                        Color32::from_gray(115)
-                                    } else if counts.unhandled > 0 {
-                                        SKY_ACCENT
-                                    } else {
-                                        COMMAND_GREEN
+                                    let (badge_text, count_color) = match busy {
+                                        Some(BusyShootKind::Ingesting) => {
+                                            ("ingesting…".to_string(), SKY_ACCENT)
+                                        }
+                                        Some(BusyShootKind::Executing) => {
+                                            ("executing…".to_string(), AMBER_DEEP)
+                                        }
+                                        None => {
+                                            let c = if *offline {
+                                                Color32::from_gray(115)
+                                            } else if counts.unhandled > 0 {
+                                                SKY_ACCENT
+                                            } else {
+                                                COMMAND_GREEN
+                                            };
+                                            (format_shoot_counts_label(counts), c)
+                                        }
                                     };
                                     paint_label_and_badge(
                                         ui.painter(),
@@ -735,23 +768,32 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                         label,
                                         egui::FontId::monospace(12.0),
                                         text_color,
-                                        format_shoot_counts_label(counts),
+                                        badge_text,
                                         egui::FontId::monospace(11.0),
                                         count_color,
                                     );
+                                    let extra_note = if *offline {
+                                        format!("\n(Drive '{drive_name}' offline — read-only)")
+                                    } else if let Some(kind) = busy {
+                                        match kind {
+                                            BusyShootKind::Ingesting => {
+                                                "\n(Currently ingesting in background)".to_string()
+                                            }
+                                            BusyShootKind::Executing => {
+                                                "\n(Currently executing in background)".to_string()
+                                            }
+                                        }
+                                    } else {
+                                        String::new()
+                                    };
                                     let tooltip = format!(
-                                        "{rel_path}\n{}\ntotal: {} | new: {} | kept: {} | rejected: {} | trash: {}{}",
+                                        "{rel_path}\n{}\ntotal: {} | new: {} | kept: {} | rejected: {} | trash: {}{extra_note}",
                                         abs_path.display(),
                                         counts.total,
                                         counts.unhandled,
                                         counts.kept,
                                         counts.rejected,
                                         counts.trashed,
-                                        if *offline {
-                                            format!("\n(Drive '{drive_name}' offline — read-only)")
-                                        } else {
-                                            String::new()
-                                        }
                                     );
                                     if resp.on_hover_text(tooltip).clicked() {
                                         action = SidebarAction::OpenShoot(abs_path.clone());
@@ -928,6 +970,7 @@ mod tests {
                         config_path: Path::new("config.toml"),
                         library_scanning: false,
                         caching_drive_root: None,
+                        busy_shoots: &BTreeMap::new(),
                     },
                 );
             },
@@ -1026,6 +1069,7 @@ mod tests {
                         config_path: Path::new("config.toml"),
                         library_scanning: false,
                         caching_drive_root: None,
+                        busy_shoots: &BTreeMap::new(),
                     },
                 );
                 assert_eq!(action, SidebarAction::None);
@@ -1125,6 +1169,7 @@ mod tests {
                         config_path: Path::new("config.toml"),
                         library_scanning: false,
                         caching_drive_root: None,
+                        busy_shoots: &BTreeMap::new(),
                     },
                 );
             },
@@ -1167,6 +1212,7 @@ mod tests {
                         config_path: Path::new("config.toml"),
                         library_scanning: false,
                         caching_drive_root: None,
+                        busy_shoots: &BTreeMap::new(),
                     },
                 );
             },
@@ -1179,6 +1225,99 @@ mod tests {
         assert!(
             filter_texts.contains("2019-08-01-alps"),
             "filter_texts={filter_texts}"
+        );
+
+        // Busy shoots show ingesting… / executing… badges in both tree view and fuzzy jump.
+        let mut busy_expanded = expanded.clone();
+        busy_expanded.insert(SidebarTarget::Directory {
+            root_path: PathBuf::from("/lib"),
+            rel_dir: "2026".into(),
+        });
+        let busy_rows = build_visible_sidebar_rows(&drives, &busy_expanded);
+        let mut busy = BTreeMap::new();
+        busy.insert(
+            PathBuf::from("/lib/2026/2026-12-22-lofoten"),
+            BusyShootKind::Ingesting,
+        );
+        busy.insert(
+            PathBuf::from("/archive2019/2019/2019-08-01-alps"),
+            BusyShootKind::Executing,
+        );
+        let mut busy_tree_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(264.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_library_sidebar(
+                    ui,
+                    &LibrarySidebarInput {
+                        drives: &drives,
+                        tree_rows: &busy_rows,
+                        detected_sources: &[],
+                        active_ingest_source: None,
+                        active_shoot_root: None,
+                        active_offline_shoot: None,
+                        selected_target: None,
+                        filter_active: false,
+                        filter_query: "",
+                        filter_selected_idx: 0,
+                        fuzzy_matches: &[],
+                        sidebar_focused: false,
+                        scroll_to_selected: false,
+                        config_path: Path::new("config.toml"),
+                        library_scanning: false,
+                        caching_drive_root: None,
+                        busy_shoots: &busy,
+                    },
+                );
+            },
+        );
+        let busy_tree_texts = collect_texts(&mut busy_tree_out);
+        assert!(
+            busy_tree_texts.contains("ingesting…"),
+            "busy_tree_texts={busy_tree_texts}"
+        );
+        let mut busy_filter_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(264.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_library_sidebar(
+                    ui,
+                    &LibrarySidebarInput {
+                        drives: &drives,
+                        tree_rows: &busy_rows,
+                        detected_sources: &[],
+                        active_ingest_source: None,
+                        active_shoot_root: None,
+                        active_offline_shoot: None,
+                        selected_target: None,
+                        filter_active: true,
+                        filter_query: "alps",
+                        filter_selected_idx: 0,
+                        fuzzy_matches: &matches,
+                        sidebar_focused: true,
+                        scroll_to_selected: false,
+                        config_path: Path::new("config.toml"),
+                        library_scanning: false,
+                        caching_drive_root: None,
+                        busy_shoots: &busy,
+                    },
+                );
+            },
+        );
+        let busy_filter_texts = collect_texts(&mut busy_filter_out);
+        assert!(
+            busy_filter_texts.contains("[executing…]"),
+            "busy_filter_texts={busy_filter_texts}"
         );
     }
 }
