@@ -1,17 +1,155 @@
 //! Safety-validated Shoot Plan derivation and manifest-commit helpers.
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::config::ExportPreset;
+use crate::decode::is_supported_ext;
 use crate::export::{compute_export_fingerprint, export_filename};
 use crate::fs_atomic::{
     TargetLeafKind, ensure_no_symlink_components, is_fatal_storage_error, is_safe_path_component,
 };
 use crate::model::{EditParams, FolderSlot, Mark};
 use crate::shoot::{PhotoItem, Shoot, ensure_slot_dir_no_symlink, path_folder_slot, slot_dir};
+
+const SIDECAR_EXTENSIONS: &[&str] = &["xmp", "gcd", "pp3", "arp", "dop"];
+
+fn is_sidecar_ext(ext: &str) -> bool {
+    SIDECAR_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+fn parse_dt_variant_stem(stem: &str) -> Option<(&str, &str)> {
+    let (base, digits) = stem.rsplit_once('_')?;
+    if base.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((base, digits))
+}
+
+#[derive(Default)]
+struct SlotSidecarIndex {
+    photo_stems: HashSet<String>,
+    by_prefix: HashMap<String, Vec<PathBuf>>,
+    dt_variants: HashMap<(String, String), Vec<(String, PathBuf)>>,
+}
+
+impl SlotSidecarIndex {
+    fn collect_for_photo_file(
+        &self,
+        photo_key: &str,
+        photo_path: &Path,
+        shoot_photo_keys: &HashSet<&str>,
+        out: &mut Vec<PathBuf>,
+    ) {
+        if let Some(file_name) = photo_path.file_name().and_then(|n| n.to_str())
+            && let Some(matches) = self.by_prefix.get(&file_name.to_lowercase())
+        {
+            out.extend(matches.iter().cloned());
+        }
+        if let Some(matches) = self.by_prefix.get(photo_key) {
+            out.extend(matches.iter().cloned());
+        }
+        if let Some(ext) = photo_path.extension().and_then(|e| e.to_str())
+            && let Some(variants) = self
+                .dt_variants
+                .get(&(photo_key.to_string(), ext.to_lowercase()))
+        {
+            for (variant_stem, path) in variants {
+                if !self.photo_stems.contains(variant_stem)
+                    && !shoot_photo_keys.contains(variant_stem.as_str())
+                {
+                    out.push(path.clone());
+                }
+            }
+        }
+    }
+}
+
+fn scan_slot_sidecars(root: &Path, slot: FolderSlot) -> std::io::Result<SlotSidecarIndex> {
+    let dir = slot_dir(root, slot);
+    let read_dir = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(err) if is_fatal_storage_error(root, &err) => return Err(err),
+        Err(err) if slot != FolderSlot::Root && err.kind() == ErrorKind::NotFound => {
+            return Ok(SlotSidecarIndex::default());
+        }
+        Err(_) if slot != FolderSlot::Root && !dir.is_dir() => {
+            return Ok(SlotSidecarIndex::default());
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut entries = match read_dir.collect::<Result<Vec<_>, _>>() {
+        Ok(entries) => entries,
+        Err(err) if is_fatal_storage_error(root, &err) => return Err(err),
+        Err(err) => return Err(err),
+    };
+    entries.sort_by_key(|e| e.file_name());
+
+    let mut index = SlotSidecarIndex::default();
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+
+        // Track visible photo stems (following symlinks to files, matching `is_visible_photo_entry`)
+        // so symlinked photos still guard against false darktable duplicate-variant claims.
+        if (ft.is_file() || (ft.is_symlink() && path.is_file()))
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && is_supported_ext(ext)
+            && let Some(stem) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+        {
+            index.photo_stems.insert(stem.to_lowercase());
+        }
+
+        // Sidecars must be regular files (never symlinks or directories).
+        if !ft.is_file() {
+            continue;
+        }
+        let Some((prefix, ext)) = name_str.rsplit_once('.') else {
+            continue;
+        };
+        if prefix.is_empty() || !is_sidecar_ext(ext) {
+            continue;
+        }
+        index
+            .by_prefix
+            .entry(prefix.to_lowercase())
+            .or_default()
+            .push(path.clone());
+
+        if ext.eq_ignore_ascii_case("xmp")
+            && let Some((inner_stem, inner_ext)) = prefix.rsplit_once('.')
+            && !inner_stem.is_empty()
+            && is_supported_ext(inner_ext)
+            && let Some((base, _digits)) = parse_dt_variant_stem(inner_stem)
+        {
+            index
+                .dt_variants
+                .entry((base.to_lowercase(), inner_ext.to_lowercase()))
+                .or_default()
+                .push((inner_stem.to_lowercase(), path));
+        }
+    }
+
+    Ok(index)
+}
 
 /// Private handle referencing a `PhotoItem` in `Shoot::photos` without exposing raw indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +167,7 @@ pub(crate) struct ShootPlan {
 pub(crate) enum FileRole {
     Jpeg,
     Raw,
+    Sidecar,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +215,7 @@ impl PlannedMove {
             match file.role {
                 FileRole::Jpeg => photo.jpeg_path = Some(file.dst.clone()),
                 FileRole::Raw => photo.raw_path = Some(file.dst.clone()),
+                FileRole::Sidecar => {}
             }
         }
         photo.physical_folder = self.target;
@@ -375,6 +515,8 @@ impl ShootPlan {
 
     pub(crate) fn plan_moves(shoot: &Shoot) -> std::io::Result<MovePlan> {
         ensure_root_accessible(&shoot.root)?;
+        let shoot_photo_keys: HashSet<&str> = shoot.photos.iter().map(|p| p.key.as_str()).collect();
+        let mut slot_indexes: HashMap<FolderSlot, SlotSidecarIndex> = HashMap::new();
         let mut plan = MovePlan::default();
         for (idx, photo) in shoot.photos.iter().enumerate() {
             let target = photo.mark.target_folder();
@@ -407,7 +549,7 @@ impl ShootPlan {
                 continue;
             }
 
-            // Reject symlinked target or source Slot directories before probing destinations.
+            // Reject symlinked target or source Slot directories before scanning or probing.
             let mut symlink_refusal = ensure_slot_dir_no_symlink(&shoot.root, target)
                 .err()
                 .map(|err| (target, err));
@@ -433,9 +575,48 @@ impl ShootPlan {
                 continue;
             }
 
-            // Non-following destination collision probe (catches regular files, dirs, and dangling symlinks).
+            // Discover companion sidecars in each moving source file's verified non-symlink Slot.
+            let photo_sources: Vec<(Option<FolderSlot>, PathBuf)> = files
+                .iter()
+                .map(|f| (path_folder_slot(&shoot.root, &f.src), f.src.clone()))
+                .collect();
+            let mut sidecar_paths: Vec<PathBuf> = Vec::new();
+            for (src_slot_opt, src_path) in photo_sources {
+                let Some(src_slot) = src_slot_opt else {
+                    continue;
+                };
+                let index = match slot_indexes.entry(src_slot) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(scan_slot_sidecars(&shoot.root, src_slot)?),
+                };
+                index.collect_for_photo_file(
+                    &photo.key,
+                    &src_path,
+                    &shoot_photo_keys,
+                    &mut sidecar_paths,
+                );
+            }
+            sidecar_paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()).then_with(|| a.cmp(b)));
+            sidecar_paths.dedup();
+            for src in sidecar_paths {
+                if let Some(file_name) = src.file_name() {
+                    files.push(FileMove {
+                        role: FileRole::Sidecar,
+                        src: src.clone(),
+                        dst: target_dir.join(file_name),
+                    });
+                }
+            }
+
+            // Non-following destination collision probe (catches intra-op duplicates, regular files,
+            // dirs, and dangling symlinks).
+            let mut seen_dsts: HashSet<&Path> = HashSet::with_capacity(files.len());
             let mut collided_dst = None;
             for file in &files {
+                if !seen_dsts.insert(file.dst.as_path()) {
+                    collided_dst = Some(file.dst.clone());
+                    break;
+                }
                 match std::fs::symlink_metadata(&file.dst) {
                     Ok(_) => {
                         collided_dst = Some(file.dst.clone());
@@ -1234,5 +1415,184 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
         assert_eq!(fp_calls, 1);
+    }
+
+    #[test]
+    fn plan_moves_includes_companion_sidecars_across_patterns_and_skips_symlinks_and_unknown_exts()
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_jpeg(&root.join("A.JPG"));
+        std::fs::write(root.join("A.RAF"), b"RAW").unwrap();
+        // Companion sidecars across all built-in extensions (mixed case).
+        std::fs::write(root.join("A.xmp"), b"stem-xmp").unwrap();
+        std::fs::write(root.join("A.RAF.GCD"), b"raw-gcd").unwrap();
+        std::fs::write(root.join("A.JPG.pp3"), b"jpg-pp3").unwrap();
+        std::fs::write(root.join("A.arp"), b"stem-arp").unwrap();
+        std::fs::write(root.join("A.RAF.dop"), b"raw-dop").unwrap();
+        // Darktable duplicate variants (no separate A_01 / A_02 photo exists).
+        std::fs::write(root.join("A_01.RAF.xmp"), b"dt-01").unwrap();
+        std::fs::write(root.join("A_02.raf.XMP"), b"dt-02").unwrap();
+        // Non-matching / ignored files.
+        std::fs::write(root.join("A.txt"), b"ignore-txt").unwrap();
+        std::fs::write(root.join(".A.xmp"), b"ignore-dotfile").unwrap();
+        std::fs::write(root.join("B.RAF.xmp"), b"ignore-other").unwrap();
+        std::fs::write(root.join("A_01.dop"), b"ignore-non-xmp-variant").unwrap();
+        #[cfg(unix)]
+        {
+            let outside_sidecar = dir.path().join("outside.xmp");
+            std::fs::write(&outside_sidecar, b"symlink-target").unwrap();
+            std::os::unix::fs::symlink(&outside_sidecar, root.join("A.JPG.xmp")).unwrap();
+        }
+
+        let mut shoot = open_shoot(root).unwrap();
+        let a_idx = shoot.photos.iter().position(|p| p.stem == "A").unwrap();
+        shoot.set_mark(a_idx, Mark::Keep);
+
+        let plan = ShootPlan::plan_moves(&shoot).unwrap();
+        assert_eq!(plan.ops().len(), 1);
+        assert!(plan.conflicts().is_empty());
+        assert!(plan.refusals().is_empty());
+
+        let mv = &plan.ops()[0];
+        assert_eq!(mv.files()[0].role, FileRole::Jpeg);
+        assert_eq!(mv.files()[1].role, FileRole::Raw);
+        let sidecar_names: Vec<&str> = mv.files()[2..]
+            .iter()
+            .map(|f| {
+                assert_eq!(f.role, FileRole::Sidecar);
+                f.src.file_name().unwrap().to_str().unwrap()
+            })
+            .collect();
+        // Sorted and deduplicated (A.xmp and A.arp appear once despite matching both JPEG and RAW).
+        assert_eq!(
+            sidecar_names,
+            vec![
+                "A.JPG.pp3",
+                "A.RAF.GCD",
+                "A.RAF.dop",
+                "A.arp",
+                "A.xmp",
+                "A_01.RAF.xmp",
+                "A_02.raf.XMP",
+            ]
+        );
+
+        mv.commit_moved(&mut shoot);
+        assert_eq!(
+            shoot.photos[a_idx].jpeg_path.as_deref(),
+            Some(root.join("selected/A.JPG").as_path())
+        );
+        assert_eq!(
+            shoot.photos[a_idx].raw_path.as_deref(),
+            Some(root.join("selected/A.RAF").as_path())
+        );
+    }
+
+    #[test]
+    fn plan_moves_protects_darktable_variant_when_separate_photo_exists() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("A.RAF"), b"RAW-A").unwrap();
+        // Same-slot separate photo A_01.
+        std::fs::write(root.join("A_01.RAF"), b"RAW-A01").unwrap();
+        std::fs::write(root.join("A_01.RAF.xmp"), b"belongs-to-A01").unwrap();
+        // Cross-slot separate photo A_02 (already in selected/).
+        std::fs::create_dir_all(root.join("selected")).unwrap();
+        std::fs::write(root.join("selected/A_02.RAF"), b"RAW-A02").unwrap();
+        std::fs::write(root.join("A_02.RAF.xmp"), b"belongs-to-cross-slot-A02").unwrap();
+        // True darktable duplicate variant A_03 (no separate photo anywhere).
+        std::fs::write(root.join("A_03.RAF.xmp"), b"variant-of-A").unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        let a_idx = shoot.photos.iter().position(|p| p.stem == "A").unwrap();
+        shoot.set_mark(a_idx, Mark::Reject);
+
+        let plan = ShootPlan::plan_moves(&shoot).unwrap();
+        assert_eq!(plan.ops().len(), 1);
+        let sidecar_names: Vec<&str> = plan.ops()[0].files()[1..]
+            .iter()
+            .map(|f| f.src.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(sidecar_names, vec!["A_03.RAF.xmp"]);
+    }
+
+    #[test]
+    fn plan_moves_detects_sidecar_destination_collision_and_split_pair_collision() {
+        // Case A: regular file and dangling symlink at destination sidecar path.
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_jpeg(&root.join("A.JPG"));
+        std::fs::write(root.join("A.xmp"), b"src-xmp").unwrap();
+        std::fs::create_dir_all(root.join("selected")).unwrap();
+        std::fs::write(root.join("selected/A.xmp"), b"existing-xmp").unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        shoot.set_mark(0, Mark::Keep);
+
+        let plan = ShootPlan::plan_moves(&shoot).unwrap();
+        assert!(plan.ops().is_empty());
+        assert_eq!(plan.conflicts().len(), 1);
+        assert_eq!(plan.conflicts()[0].stem, "A");
+        assert_eq!(plan.conflicts()[0].dst, root.join("selected/A.xmp"));
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(root.join("selected/A.xmp")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("missing.xmp"), root.join("selected/A.xmp"))
+                .unwrap();
+            let plan = ShootPlan::plan_moves(&shoot).unwrap();
+            assert!(plan.ops().is_empty());
+            assert_eq!(plan.conflicts().len(), 1);
+            assert_eq!(plan.conflicts()[0].dst, root.join("selected/A.xmp"));
+        }
+
+        // Case B: split-pair photo with A.xmp in both Root and rejected/ targeting selected/.
+        let split_dir = TempDir::new().unwrap();
+        let split_root = split_dir.path();
+        write_jpeg(&split_root.join("A.JPG"));
+        std::fs::write(split_root.join("A.xmp"), b"root-xmp").unwrap();
+        std::fs::create_dir_all(split_root.join("rejected")).unwrap();
+        std::fs::write(split_root.join("rejected/A.RAF"), b"RAW-A").unwrap();
+        std::fs::write(split_root.join("rejected/A.xmp"), b"rej-xmp").unwrap();
+
+        let mut split_shoot = open_shoot(split_root).unwrap();
+        split_shoot.set_mark(0, Mark::Keep);
+        let split_plan = ShootPlan::plan_moves(&split_shoot).unwrap();
+        assert!(split_plan.ops().is_empty());
+        assert_eq!(split_plan.conflicts().len(), 1);
+        assert_eq!(split_plan.conflicts()[0].stem, "A");
+        assert_eq!(
+            split_plan.conflicts()[0].dst,
+            split_root.join("selected/A.xmp")
+        );
+    }
+
+    #[test]
+    fn plan_moves_handles_dotted_stem_sidecars() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_jpeg(&root.join("2026.01.01_shot.JPG"));
+        std::fs::write(root.join("2026.01.01_shot.xmp"), b"stem-xmp").unwrap();
+        std::fs::write(root.join("2026.01.01_shot.JPG.xmp"), b"full-xmp").unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        shoot.set_mark(0, Mark::Keep);
+
+        let plan = ShootPlan::plan_moves(&shoot).unwrap();
+        assert_eq!(plan.ops().len(), 1);
+        let names: Vec<&str> = plan.ops()[0]
+            .files()
+            .iter()
+            .map(|f| f.src.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "2026.01.01_shot.JPG",
+                "2026.01.01_shot.JPG.xmp",
+                "2026.01.01_shot.xmp",
+            ]
+        );
     }
 }

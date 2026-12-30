@@ -1065,3 +1065,46 @@ fn headless_iv_app_non_blocking_execute_switch_busy_refusal_and_hud_summary() {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
     out.textures_delta.clear();
 }
+
+#[test]
+fn execute_moves_companion_sidecars_and_leaves_unrelated_files() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    std::fs::write(
+        root.join("DSCF0001.JPG"),
+        make_simple_rgb_jpeg(48, 32, "2026:12:22 10:00:00"),
+    )
+    .unwrap();
+    std::fs::write(root.join("DSCF0001.RAF"), b"RAW-1").unwrap();
+    std::fs::write(root.join("DSCF0001.xmp"), b"stem-xmp").unwrap();
+    std::fs::write(root.join("DSCF0001.RAF.gcd"), b"greycard").unwrap();
+    std::fs::write(root.join("DSCF0001_01.RAF.xmp"), b"dt-dup").unwrap();
+    std::fs::write(root.join("notes.txt"), b"unrelated").unwrap();
+    std::fs::write(root.join("DSCF0002.xmp"), b"orphan-sidecar").unwrap();
+
+    let presets = test_presets();
+    let mut shoot = open_shoot(root).unwrap();
+    shoot.set_mark(0, Mark::Keep);
+
+    let summary = execute_shoot(&mut shoot, &presets, None).unwrap();
+    assert_eq!(summary.moved, 1);
+    assert_eq!(summary.exported, 2);
+    assert!(summary.conflicts.is_empty());
+    assert!(summary.errors.is_empty());
+
+    for name in [
+        "DSCF0001.JPG",
+        "DSCF0001.RAF",
+        "DSCF0001.xmp",
+        "DSCF0001.RAF.gcd",
+        "DSCF0001_01.RAF.xmp",
+    ] {
+        assert!(root.join("selected").join(name).is_file(), "missing {name}");
+        assert!(!root.join(name).exists(), "stray {name}");
+    }
+    assert!(root.join("exported/social/DSCF0001.jpg").is_file());
+    assert!(root.join("exported/web/DSCF0001.webp").is_file());
+    assert!(root.join("notes.txt").is_file());
+    assert!(root.join("DSCF0002.xmp").is_file());
+}

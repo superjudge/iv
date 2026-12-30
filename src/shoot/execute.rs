@@ -93,7 +93,7 @@ fn acquire_execute_lock(root: &Path) -> Result<PathLock, ShootError> {
 fn apply_pair_rollback<F>(
     root: &Path,
     photo: &mut crate::shoot::PhotoItem,
-    moved_pairs: Vec<(bool, PathBuf, PathBuf)>,
+    moved_pairs: Vec<(FileRole, PathBuf, PathBuf)>,
     summary: &mut ExecuteSummary,
     manifest_dirty: &mut bool,
     mut rollback_fn: F,
@@ -104,21 +104,19 @@ where
     let mut fatal_err = None;
     let mut rollback_failed = false;
 
-    for (is_jpeg, orig_src, moved_dst) in moved_pairs.into_iter().rev() {
+    for (role, orig_src, moved_dst) in moved_pairs.into_iter().rev() {
         match rollback_fn(&moved_dst, &orig_src) {
-            Ok(MoveOutcome::Moved) => {
-                if is_jpeg {
-                    photo.jpeg_path = Some(orig_src);
-                } else {
-                    photo.raw_path = Some(orig_src);
-                }
-            }
+            Ok(MoveOutcome::Moved) => match role {
+                FileRole::Jpeg => photo.jpeg_path = Some(orig_src),
+                FileRole::Raw => photo.raw_path = Some(orig_src),
+                FileRole::Sidecar => {}
+            },
             Ok(MoveOutcome::Collision) => {
                 rollback_failed = true;
-                if is_jpeg {
-                    photo.jpeg_path = Some(moved_dst.clone());
-                } else {
-                    photo.raw_path = Some(moved_dst.clone());
+                match role {
+                    FileRole::Jpeg => photo.jpeg_path = Some(moved_dst.clone()),
+                    FileRole::Raw => photo.raw_path = Some(moved_dst.clone()),
+                    FileRole::Sidecar => {}
                 }
                 summary.errors.push(format!(
                     "failed to roll back {} -> {} for '{}': destination already exists",
@@ -129,10 +127,10 @@ where
             }
             Err(err) => {
                 rollback_failed = true;
-                if is_jpeg {
-                    photo.jpeg_path = Some(moved_dst.clone());
-                } else {
-                    photo.raw_path = Some(moved_dst.clone());
+                match role {
+                    FileRole::Jpeg => photo.jpeg_path = Some(moved_dst.clone()),
+                    FileRole::Raw => photo.raw_path = Some(moved_dst.clone()),
+                    FileRole::Sidecar => {}
                 }
                 summary.errors.push(format!(
                     "failed to roll back {} -> {} for '{}': {err}",
@@ -171,17 +169,17 @@ fn align_partial_pair_state(
 fn record_partial_moved_pairs(
     root: &Path,
     photo: &mut crate::shoot::PhotoItem,
-    moved_pairs: Vec<(bool, PathBuf, PathBuf)>,
+    moved_pairs: Vec<(FileRole, PathBuf, PathBuf)>,
     manifest_dirty: &mut bool,
 ) {
     if moved_pairs.is_empty() {
         return;
     }
-    for (is_jpeg, _, moved_dst) in moved_pairs {
-        if is_jpeg {
-            photo.jpeg_path = Some(moved_dst);
-        } else {
-            photo.raw_path = Some(moved_dst);
+    for (role, _, moved_dst) in moved_pairs {
+        match role {
+            FileRole::Jpeg => photo.jpeg_path = Some(moved_dst),
+            FileRole::Raw => photo.raw_path = Some(moved_dst),
+            FileRole::Sidecar => {}
         }
     }
     align_partial_pair_state(root, photo, manifest_dirty);
@@ -202,10 +200,10 @@ impl ExecuteSummary {
     }
 }
 
-fn moved_file_tuples(moved: &[&FileMove]) -> Vec<(bool, PathBuf, PathBuf)> {
+fn moved_file_tuples(moved: &[&FileMove]) -> Vec<(FileRole, PathBuf, PathBuf)> {
     moved
         .iter()
-        .map(|f| (f.role == FileRole::Jpeg, f.src.clone(), f.dst.clone()))
+        .map(|f| (f.role, f.src.clone(), f.dst.clone()))
         .collect()
 }
 
@@ -1146,7 +1144,7 @@ mod tests {
         let fatal = apply_pair_rollback(
             root,
             &mut shoot.photos[0],
-            vec![(true, orig_jpg, moved_jpg.clone())],
+            vec![(FileRole::Jpeg, orig_jpg, moved_jpg.clone())],
             &mut summary,
             &mut shoot.manifest_dirty,
             |_from, _to| Ok(MoveOutcome::Collision),
@@ -1239,5 +1237,157 @@ mod tests {
         assert!(matches!(res_gone, Err(ShootError::Io(_))));
         assert_eq!(export_after_unmount.load(Ordering::SeqCst), 0);
         assert!(!shoot_gone.stale_exports_to_clean.is_empty());
+    }
+
+    #[test]
+    fn execute_moves_companion_sidecars_across_slots_without_inflating_moved_count() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_test_jpeg(&root.join("P.JPG"), 120);
+        write_dummy_raw(&root.join("P.RAF"));
+        std::fs::write(root.join("P.xmp"), b"stem-xmp").unwrap();
+        std::fs::write(root.join("P.RAF.gcd"), b"gcd-data").unwrap();
+        std::fs::write(root.join("P_01.RAF.xmp"), b"dt-dup").unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        shoot.set_mark(0, Mark::Keep);
+
+        // Hop 1: root -> selected
+        let s1 = execute_shoot(&mut shoot, &[], None).unwrap();
+        assert_eq!(s1.moved, 1);
+        assert!(s1.conflicts.is_empty());
+        assert!(s1.errors.is_empty());
+        for name in ["P.JPG", "P.RAF", "P.xmp", "P.RAF.gcd", "P_01.RAF.xmp"] {
+            assert!(root.join("selected").join(name).is_file());
+            assert!(!root.join(name).exists());
+        }
+
+        // Hop 2: selected -> rejected
+        shoot.set_mark(0, Mark::Reject);
+        let s2 = execute_shoot(&mut shoot, &[], None).unwrap();
+        assert_eq!(s2.moved, 1);
+        for name in ["P.JPG", "P.RAF", "P.xmp", "P.RAF.gcd", "P_01.RAF.xmp"] {
+            assert!(root.join("rejected").join(name).is_file());
+            assert!(!root.join("selected").join(name).exists());
+        }
+
+        // Hop 3: rejected -> root
+        shoot.set_mark(0, Mark::Unmarked);
+        let s3 = execute_shoot(&mut shoot, &[], None).unwrap();
+        assert_eq!(s3.moved, 1);
+        for name in ["P.JPG", "P.RAF", "P.xmp", "P.RAF.gcd", "P_01.RAF.xmp"] {
+            assert!(root.join(name).is_file());
+            assert!(!root.join("rejected").join(name).exists());
+        }
+
+        // Idempotent no-op.
+        let s4 = execute_shoot(&mut shoot, &[], None).unwrap();
+        assert_eq!(s4.moved, 0);
+        assert!(s4.conflicts.is_empty());
+        assert!(s4.errors.is_empty());
+    }
+
+    #[test]
+    fn execute_sidecar_collision_skips_entire_photo_move_and_preserves_existing_sidecar() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_test_jpeg(&root.join("P.JPG"), 120);
+        write_dummy_raw(&root.join("P.RAF"));
+        std::fs::write(root.join("P.RAF.xmp"), b"SRC_XMP").unwrap();
+        std::fs::create_dir_all(root.join("selected")).unwrap();
+        std::fs::write(root.join("selected/P.RAF.xmp"), b"EXISTING_XMP").unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        shoot.set_mark(0, Mark::Keep);
+
+        let summary = execute_shoot(&mut shoot, &[], None).unwrap();
+        assert_eq!(summary.moved, 0);
+        assert_eq!(summary.conflicts.len(), 1);
+        assert_eq!(summary.conflicts[0].stem, "P");
+        assert!(root.join("P.JPG").is_file());
+        assert!(root.join("P.RAF").is_file());
+        assert_eq!(std::fs::read(root.join("P.RAF.xmp")).unwrap(), b"SRC_XMP");
+        assert!(!root.join("selected/P.JPG").exists());
+        assert!(!root.join("selected/P.RAF").exists());
+        assert_eq!(
+            std::fs::read(root.join("selected/P.RAF.xmp")).unwrap(),
+            b"EXISTING_XMP"
+        );
+    }
+
+    #[test]
+    fn pair_move_rollback_rolls_back_sidecars_without_corrupting_photo_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let orig_jpg = root.join("P.JPG");
+        let orig_raw = root.join("P.RAF");
+        let orig_xmp = root.join("P.xmp");
+        let moved_jpg = root.join("selected/P.JPG");
+        let moved_raw = root.join("selected/P.RAF");
+        let moved_xmp = root.join("selected/P.xmp");
+
+        write_test_jpeg(&moved_jpg, 120);
+        write_dummy_raw(&moved_raw);
+        std::fs::write(&moved_xmp, b"XMP").unwrap();
+
+        let mut shoot = open_shoot(root).unwrap();
+        shoot.photos[0].jpeg_path = Some(moved_jpg.clone());
+        shoot.photos[0].raw_path = Some(moved_raw.clone());
+        shoot.photos[0].physical_folder = FolderSlot::Root;
+        shoot.photos[0].mark_dirty = false;
+        shoot.manifest_dirty = false;
+
+        // Clean rollback restores JPEG, RAW, and sidecar on disk without altering raw_path to sidecar.
+        let mut summary = ExecuteSummary::default();
+        let fatal = apply_pair_rollback(
+            root,
+            &mut shoot.photos[0],
+            vec![
+                (FileRole::Jpeg, orig_jpg.clone(), moved_jpg.clone()),
+                (FileRole::Raw, orig_raw.clone(), moved_raw.clone()),
+                (FileRole::Sidecar, orig_xmp.clone(), moved_xmp.clone()),
+            ],
+            &mut summary,
+            &mut shoot.manifest_dirty,
+            move_file_no_overwrite,
+        );
+        assert!(fatal.is_none());
+        assert!(summary.errors.is_empty());
+        assert!(orig_jpg.is_file() && orig_raw.is_file() && orig_xmp.is_file());
+        assert!(!moved_jpg.exists() && !moved_raw.exists() && !moved_xmp.exists());
+        assert_eq!(
+            shoot.photos[0].jpeg_path.as_deref(),
+            Some(orig_jpg.as_path())
+        );
+        assert_eq!(
+            shoot.photos[0].raw_path.as_deref(),
+            Some(orig_raw.as_path())
+        );
+        assert!(!shoot.photos[0].mark_dirty);
+        assert!(!shoot.manifest_dirty);
+
+        // Sidecar rollback collision records error, marks dirty, and keeps jpeg_path/raw_path intact.
+        let mut collision_summary = ExecuteSummary::default();
+        let fatal2 = apply_pair_rollback(
+            root,
+            &mut shoot.photos[0],
+            vec![(FileRole::Sidecar, orig_xmp, moved_xmp)],
+            &mut collision_summary,
+            &mut shoot.manifest_dirty,
+            |_from, _to| Ok(MoveOutcome::Collision),
+        );
+        assert!(fatal2.is_none());
+        assert_eq!(collision_summary.errors.len(), 1);
+        assert!(collision_summary.errors[0].contains("failed to roll back"));
+        assert_eq!(
+            shoot.photos[0].jpeg_path.as_deref(),
+            Some(orig_jpg.as_path())
+        );
+        assert_eq!(
+            shoot.photos[0].raw_path.as_deref(),
+            Some(orig_raw.as_path())
+        );
+        assert!(shoot.photos[0].mark_dirty);
+        assert!(shoot.manifest_dirty);
     }
 }
