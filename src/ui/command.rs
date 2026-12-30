@@ -28,6 +28,15 @@ impl Filter {
     }
 }
 
+/// Target for `:gallery` switching between the active **Shoot** and its **Read-Only Galleries**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GalleryTarget {
+    Shoot,
+    Next,
+    Prev,
+    Named(String),
+}
+
 /// High-level semantic action shared by keybindings, `:` commands, and UI buttons.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -59,6 +68,7 @@ pub enum Action {
     ToggleHelp,
     SetFilter(Filter),
     CycleFilter,
+    SwitchGallery(GalleryTarget),
     RotateCw,
     RotateCcw,
     AdjustExposure(f32),
@@ -133,6 +143,10 @@ impl Action {
             Action::ToggleHelp => ":help".to_string(),
             Action::SetFilter(f) => format!(":filter {}", f.as_str()),
             Action::CycleFilter => ":filter cycle".to_string(),
+            Action::SwitchGallery(GalleryTarget::Shoot) => ":gallery shoot".to_string(),
+            Action::SwitchGallery(GalleryTarget::Next) => ":gallery next".to_string(),
+            Action::SwitchGallery(GalleryTarget::Prev) => ":gallery prev".to_string(),
+            Action::SwitchGallery(GalleryTarget::Named(name)) => format!(":gallery {name}"),
             Action::RotateCw => ":rotate cw".to_string(),
             Action::RotateCcw => ":rotate ccw".to_string(),
             Action::AdjustExposure(ev) => format!(":exposure {ev:+.1}"),
@@ -214,6 +228,7 @@ impl Action {
             Action::SetFilter(Filter::Rejected) => "Show rejected photos",
             Action::SetFilter(Filter::Trash) => "Show trashed photos",
             Action::CycleFilter => "Cycle gallery filter",
+            Action::SwitchGallery(_) => "Switch between Shoot and Read-Only Galleries",
             Action::RotateCw => "Rotate 90° clockwise",
             Action::RotateCcw => "Rotate 90° counter-clockwise",
             Action::AdjustExposure(ev) if *ev >= 0.0 => "Increase exposure",
@@ -510,6 +525,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         usage: ":ingest [path]",
         description: "Open Ingest view for a mounted camera card or folder",
+    },
+    CommandSpec {
+        name: "gallery",
+        aliases: &["gal"],
+        usage: ":gallery [shoot|next|prev|<name>]",
+        description: "Switch between Shoot and Read-Only Galleries",
     },
     CommandSpec {
         name: "select",
@@ -853,6 +874,19 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
                 Ok(Action::OpenIngest(Some(PathBuf::from(rest))))
             }
         }
+        "gallery" | "gal" => {
+            if rest.is_empty() || rest.eq_ignore_ascii_case("next") {
+                Ok(Action::SwitchGallery(GalleryTarget::Next))
+            } else if rest.eq_ignore_ascii_case("prev") || rest.eq_ignore_ascii_case("previous") {
+                Ok(Action::SwitchGallery(GalleryTarget::Prev))
+            } else if rest.eq_ignore_ascii_case("shoot") {
+                Ok(Action::SwitchGallery(GalleryTarget::Shoot))
+            } else {
+                Ok(Action::SwitchGallery(GalleryTarget::Named(
+                    rest.to_string(),
+                )))
+            }
+        }
         "select" => {
             if rest.is_empty() || rest.eq_ignore_ascii_case("toggle") {
                 Ok(Action::ToggleSelect)
@@ -931,6 +965,7 @@ pub fn complete_command(prefix: &str) -> Vec<String> {
                 ],
             ),
             "open-selected" | "open_selected" => ("open-selected", &["keep-sidebar"]),
+            "gallery" | "gal" => ("gallery", &["next", "prev", "shoot"]),
             "select" => ("select", &["all", "clear", "range", "toggle"]),
             "named-shoot" | "named_shoot" => ("named-shoot", &["clear"]),
             _ => return Vec::new(),
@@ -1120,6 +1155,28 @@ mod tests {
         );
         assert_eq!(complete_command("named-shoot "), vec!["named-shoot clear"]);
         assert_eq!(
+            complete_command("gallery "),
+            vec!["gallery next", "gallery prev", "gallery shoot"]
+        );
+        assert_eq!(
+            parse_command("gallery"),
+            Ok(Action::SwitchGallery(GalleryTarget::Next))
+        );
+        assert_eq!(
+            parse_command("gal previous"),
+            Ok(Action::SwitchGallery(GalleryTarget::Prev))
+        );
+        assert_eq!(
+            parse_command("gal SHOOT"),
+            Ok(Action::SwitchGallery(GalleryTarget::Shoot))
+        );
+        assert_eq!(
+            parse_command("gallery edited by juliana"),
+            Ok(Action::SwitchGallery(GalleryTarget::Named(
+                "edited by juliana".into()
+            )))
+        );
+        assert_eq!(
             complete_command("filter "),
             vec![
                 "filter all",
@@ -1202,6 +1259,10 @@ mod tests {
             Action::ToggleHelp,
             Action::SetFilter(Filter::Kept),
             Action::CycleFilter,
+            Action::SwitchGallery(GalleryTarget::Shoot),
+            Action::SwitchGallery(GalleryTarget::Next),
+            Action::SwitchGallery(GalleryTarget::Prev),
+            Action::SwitchGallery(GalleryTarget::Named("delivered/juliana".into())),
             Action::RotateCw,
             Action::RotateCcw,
             Action::AdjustExposure(0.1),

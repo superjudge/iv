@@ -5,9 +5,9 @@ use crate::config::Config;
 use crate::decode::ExifHeader;
 use crate::model::{EditParams, Mark};
 use crate::shoot::manifest::Manifest;
-use crate::shoot::{PhotoItem, Shoot, apply_hydrated_exif};
+use crate::shoot::{GalleryKind, PhotoItem, ReadOnlyGallery, Shoot, apply_hydrated_exif};
 
-use super::super::keymap::{Filter, Mode};
+use super::super::keymap::{Filter, GalleryTarget, Mode};
 use super::{
     OfflineDriveBanner, OfflineShootNotice, SessionCommand, SessionCtx, SessionEffects, UiSession,
     ViewportEffect,
@@ -43,6 +43,9 @@ impl UiSession {
                 })
                 .collect();
         }
+        if let Some(gallery) = self.active_gallery() {
+            return (0..gallery.photos.len()).collect();
+        }
         let Some(shoot) = &self.shoot else {
             return Vec::new();
         };
@@ -57,6 +60,10 @@ impl UiSession {
     /// Applies the result of an asynchronous/host-computed Auto Levels analysis (`None` when the
     /// active photo has not finished decoding yet).
     pub fn apply_auto_levels(&mut self, levels: Option<(u8, u8)>, now: Instant) -> SessionEffects {
+        if let Some(msg) = self.readonly_status("edit") {
+            self.set_status(msg, now);
+            return SessionEffects::default();
+        }
         if self.active_shoot_executing() {
             self.set_status(
                 "Execute in progress; wait for completion before editing",
@@ -84,17 +91,27 @@ impl UiSession {
         SessionEffects::default()
     }
 
-    pub(super) fn offline_readonly_status(&self, action_verb: &str) -> Option<String> {
-        let banner = self.offline_drive_banner.as_ref()?;
-        Some(format!(
-            "Offline shoot ('{}') is read-only — connect {} to {action_verb}",
-            banner.drive_name,
-            banner.root_path.display()
-        ))
+    pub(super) fn readonly_status(&self, action_verb: &str) -> Option<String> {
+        if let Some(banner) = self.offline_drive_banner.as_ref() {
+            return Some(format!(
+                "Offline shoot ('{}') is read-only — connect {} to {action_verb}",
+                banner.drive_name,
+                banner.root_path.display()
+            ));
+        }
+        if self.ingest.is_none()
+            && let Some(gallery) = self.active_gallery()
+        {
+            return Some(format!(
+                "Read-only gallery ('{}') — switch to Shoot (<leader>g) to {action_verb}",
+                gallery.rel_path
+            ));
+        }
+        None
     }
 
     pub(super) fn request_auto_levels(&mut self, now: Instant, effects: &mut SessionEffects) {
-        if let Some(msg) = self.offline_readonly_status("edit") {
+        if let Some(msg) = self.readonly_status("edit") {
             self.set_status(msg, now);
             return;
         }
@@ -122,7 +139,7 @@ impl UiSession {
         now: Instant,
         effects: &mut SessionEffects,
     ) {
-        if let Some(msg) = self.offline_readonly_status("cull") {
+        if let Some(msg) = self.readonly_status("cull") {
             self.set_status(msg, now);
             return;
         }
@@ -222,7 +239,7 @@ impl UiSession {
         ctx: SessionCtx,
         mut f: impl FnMut(&mut EditParams, (u32, u32)),
     ) {
-        if let Some(msg) = self.offline_readonly_status("edit") {
+        if let Some(msg) = self.readonly_status("edit") {
             self.set_status(msg, ctx.now);
             return;
         }
@@ -276,7 +293,7 @@ impl UiSession {
     }
 
     pub(super) fn set_active_edit_direct(&mut self, next: EditParams, now: Instant) {
-        if let Some(msg) = self.offline_readonly_status("edit") {
+        if let Some(msg) = self.readonly_status("edit") {
             self.set_status(msg, now);
             return;
         }
@@ -330,6 +347,10 @@ impl UiSession {
     pub(super) fn set_active_idx_raw(&mut self, idx: Option<usize>) {
         if let Some(ing) = &mut self.ingest {
             ing.active_idx = idx;
+        } else if let Some(rel) = self.active_gallery.as_deref() {
+            if let Some(i) = idx {
+                self.gallery_active_indices.insert(rel.to_string(), i);
+            }
         } else {
             self.active_idx = idx;
         }
@@ -449,6 +470,9 @@ impl UiSession {
         let switching_shoot = self.shoot.as_ref().is_none_or(|s| s.root != shoot.root);
 
         self.shoot = Some(shoot);
+        self.galleries.clear();
+        self.active_gallery = None;
+        self.gallery_active_indices.clear();
         self.offline_shoot_notice = None;
         self.offline_drive_banner = None;
         self.active_idx = selected_idx;
@@ -490,6 +514,9 @@ impl UiSession {
         let mut effects = SessionEffects::default();
         let active_idx = (!shoot.photos.is_empty()).then_some(0);
         self.shoot = Some(shoot);
+        self.galleries.clear();
+        self.active_gallery = None;
+        self.gallery_active_indices.clear();
         self.active_idx = active_idx;
         self.offline_shoot_notice = None;
         self.offline_drive_banner = Some(OfflineDriveBanner {
@@ -528,6 +555,196 @@ impl UiSession {
         effects.cache.decode_window = true;
         effects.repaint = true;
         effects
+    }
+
+    /// Attaches discovered **Read-Only Galleries** for the active **Shoot**, optionally jumping
+    /// directly into `initial_target` or auto-entering the first `delivered/` gallery for a
+    /// `delivered/`-only **Shoot** (zero own originals).
+    pub fn adopt_shoot_galleries(
+        &mut self,
+        galleries: Vec<ReadOnlyGallery>,
+        initial_target: Option<(&str, Option<&Path>)>,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        self.galleries = galleries;
+        self.active_gallery = None;
+        self.gallery_active_indices.clear();
+
+        if let Some((target_rel, target_file)) = initial_target {
+            let prefix = format!("{target_rel}/");
+            let matched_idx = self
+                .galleries
+                .iter()
+                .position(|g| g.rel_path == target_rel)
+                .or_else(|| {
+                    self.galleries
+                        .iter()
+                        .position(|g| g.rel_path.starts_with(&prefix))
+                });
+            if let Some(idx) = matched_idx {
+                let rel = self.galleries[idx].rel_path.clone();
+                let photo_idx = target_file
+                    .and_then(|file| {
+                        let file_name = file.file_name();
+                        self.galleries[idx].photos.iter().position(|p| {
+                            p.display_path().is_some_and(|c| {
+                                c == file || (file_name.is_some() && c.file_name() == file_name)
+                            })
+                        })
+                    })
+                    .unwrap_or(0);
+                self.active_gallery = Some(rel.clone());
+                self.gallery_active_indices.insert(rel, photo_idx);
+                self.exit_crop_mode();
+                effects.set_viewport(ViewportEffect::Reset);
+                effects.cache.clear_grid_textures = true;
+                effects.cache.active_exif = true;
+                effects.cache.decode_window = true;
+                effects.repaint = true;
+            }
+        } else if self.shoot.as_ref().is_some_and(|s| s.photos.is_empty())
+            && let Some(first_del) = self
+                .galleries
+                .iter()
+                .find(|g| g.kind == GalleryKind::Delivered)
+        {
+            let rel = first_del.rel_path.clone();
+            self.active_gallery = Some(rel.clone());
+            self.gallery_active_indices.insert(rel, 0);
+            self.exit_crop_mode();
+            effects.set_viewport(ViewportEffect::Reset);
+            effects.cache.clear_grid_textures = true;
+            effects.cache.active_exif = true;
+            effects.cache.decode_window = true;
+            effects.repaint = true;
+        }
+        effects
+    }
+
+    /// Refreshes the active **Shoot**'s **Read-Only Galleries** after `:reload` or `:execute`,
+    /// preserving the active gallery and clamping its index (or returning to Shoot view if removed).
+    pub fn refresh_shoot_galleries(&mut self, galleries: Vec<ReadOnlyGallery>) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        self.galleries = galleries;
+        self.gallery_active_indices.retain(|rel, idx| {
+            let Some(g) = self.galleries.iter().find(|g| &g.rel_path == rel) else {
+                return false;
+            };
+            if g.photos.is_empty() {
+                *idx = 0;
+            } else if *idx >= g.photos.len() {
+                *idx = g.photos.len() - 1;
+            }
+            true
+        });
+        if let Some(active_rel) = self.active_gallery.clone()
+            && !self.galleries.iter().any(|g| g.rel_path == active_rel)
+        {
+            self.active_gallery = None;
+            self.ensure_active_in_filter();
+            effects.set_viewport(ViewportEffect::Reset);
+            effects.cache.clear_grid_textures = true;
+            effects.cache.active_exif = true;
+            effects.cache.decode_window = true;
+            effects.repaint = true;
+        } else if self.is_gallery_open() {
+            effects.cache.clear_grid_textures = true;
+            effects.cache.decode_window = true;
+            effects.repaint = true;
+        }
+        effects
+    }
+
+    pub(super) fn switch_gallery(
+        &mut self,
+        target: GalleryTarget,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        if self.ingest.is_some() || self.shoot.is_none() {
+            return;
+        }
+        if self.galleries.is_empty() {
+            if !matches!(target, GalleryTarget::Shoot) {
+                self.set_status("No read-only galleries in this Shoot", now);
+            }
+            return;
+        }
+
+        let next_rel: Option<String> = match target {
+            GalleryTarget::Shoot => None,
+            GalleryTarget::Next => match self.active_gallery.as_deref() {
+                None => Some(self.galleries[0].rel_path.clone()),
+                Some(cur) => {
+                    let pos = self.galleries.iter().position(|g| g.rel_path == cur);
+                    match pos {
+                        Some(i) if i + 1 < self.galleries.len() => {
+                            Some(self.galleries[i + 1].rel_path.clone())
+                        }
+                        _ => None,
+                    }
+                }
+            },
+            GalleryTarget::Prev => match self.active_gallery.as_deref() {
+                None => self.galleries.last().map(|g| g.rel_path.clone()),
+                Some(cur) => {
+                    let pos = self.galleries.iter().position(|g| g.rel_path == cur);
+                    match pos {
+                        Some(0) | None => None,
+                        Some(i) => Some(self.galleries[i - 1].rel_path.clone()),
+                    }
+                }
+            },
+            GalleryTarget::Named(query) => {
+                let q = query.trim();
+                if q.eq_ignore_ascii_case("shoot") {
+                    None
+                } else {
+                    let q_lower = q.to_lowercase();
+                    let found = self
+                        .galleries
+                        .iter()
+                        .find(|g| g.rel_path.eq_ignore_ascii_case(q))
+                        .or_else(|| {
+                            self.galleries.iter().find(|g| {
+                                g.rel_path
+                                    .rsplit('/')
+                                    .next()
+                                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(q))
+                            })
+                        })
+                        .or_else(|| {
+                            self.galleries
+                                .iter()
+                                .find(|g| g.rel_path.to_lowercase().contains(&q_lower))
+                        });
+                    if let Some(g) = found {
+                        Some(g.rel_path.clone())
+                    } else {
+                        self.set_status(format!("No gallery matching '{q}'"), now);
+                        return;
+                    }
+                }
+            }
+        };
+
+        if next_rel == self.active_gallery {
+            return;
+        }
+        self.active_gallery = next_rel;
+        self.sidebar.focused = false;
+        self.exit_crop_mode();
+        if self.active_gallery.is_none() {
+            self.ensure_active_in_filter();
+        }
+        self.scroll_grid_to_active = true;
+        effects.set_viewport(ViewportEffect::Reset);
+        effects.cache.clear_grid_textures = true;
+        if !self.is_offline_read_only() {
+            effects.cache.active_exif = true;
+        }
+        effects.cache.decode_window = true;
+        effects.repaint = true;
     }
 
     /// Records a failed `open_target` attempt without altering active `Shoot` or sidebar state.
@@ -573,16 +790,22 @@ impl UiSession {
         if let Some(res) = reloaded_shoot {
             match res {
                 Ok(updated_shoot) => {
-                    let prev_key = self.active_photo().map(|p| p.key.clone());
+                    let prev_key = self
+                        .shoot
+                        .as_ref()
+                        .and_then(|s| self.active_idx.and_then(|i| s.photos.get(i)))
+                        .map(|p| p.key.clone());
                     let next_active = prev_key
                         .as_deref()
                         .and_then(|k| updated_shoot.photos.iter().position(|p| p.key == k))
                         .or_else(|| (!updated_shoot.photos.is_empty()).then_some(0));
                     self.shoot = Some(updated_shoot);
                     self.active_idx = next_active;
-                    self.ensure_active_in_filter();
-                    if self.active_idx.is_none() {
-                        self.exit_crop_mode();
+                    if self.active_gallery.is_none() {
+                        self.ensure_active_in_filter();
+                        if self.active_idx.is_none() {
+                            self.exit_crop_mode();
+                        }
                     }
                     self.sync_active_shoot_counts_into_drives();
                     effects.cache.bump_decode_generation = true;
@@ -626,8 +849,26 @@ impl UiSession {
     }
 
     /// Returns `(photo_key, display_path)` once per photo key if the active photo needs lazy EXIF
-    /// hydration.
+    /// hydration. Gallery keys are namespaced with `gallery:<rel>\0` so they never collide with
+    /// **Shoot** keys or dirty `.iv.json`.
     pub fn take_active_exif_request(&mut self) -> Option<(String, PathBuf)> {
+        if let Some(rel) = self.active_gallery.clone() {
+            let idx = self.active_idx()?;
+            let photo = self
+                .galleries
+                .iter()
+                .find(|g| g.rel_path == rel)?
+                .photos
+                .get(idx)?;
+            let ns_key = format!("gallery:{rel}\0{}", photo.key);
+            if (!photo.exif.is_empty() && photo.capture_time.is_some())
+                || !self.lazy_exif_checked.insert(ns_key.clone())
+            {
+                return None;
+            }
+            let path = photo.display_path()?.to_path_buf();
+            return Some((ns_key, path));
+        }
         let idx = self.active_idx?;
         let photo = self.shoot.as_ref()?.photos.get(idx)?;
         if (!photo.exif.is_empty() && photo.capture_time.is_some())
@@ -639,8 +880,26 @@ impl UiSession {
         Some((photo.key.clone(), path))
     }
 
-    /// Applies lazily read EXIF header fields to the matching photo in the active `Shoot`.
+    /// Applies lazily read EXIF header fields to the matching photo in the active **Shoot** or
+    /// **Read-Only Gallery** (never dirtying `.iv.json`).
     pub fn apply_active_exif(&mut self, key: &str, header: ExifHeader) {
+        if let Some(rest) = key.strip_prefix("gallery:")
+            && let Some((rel, photo_key)) = rest.split_once('\0')
+        {
+            let Some(gallery) = self.galleries.iter_mut().find(|g| g.rel_path == rel) else {
+                return;
+            };
+            let Some(photo) = gallery.photos.iter_mut().find(|p| p.key == photo_key) else {
+                return;
+            };
+            if photo.capture_time.is_none() && header.capture_time.is_some() {
+                photo.capture_time = header.capture_time;
+            }
+            if photo.exif.is_empty() && !header.summary.is_empty() {
+                photo.exif = header.summary;
+            }
+            return;
+        }
         let Some(shoot) = &mut self.shoot else {
             return;
         };
@@ -690,7 +949,7 @@ impl UiSession {
             self.open_ingest_plan_modal(now, effects);
             return;
         }
-        if let Some(msg) = self.offline_readonly_status("execute") {
+        if let Some(msg) = self.readonly_status("execute") {
             self.set_status(msg, now);
             return;
         }
@@ -719,7 +978,11 @@ impl UiSession {
         updated_shoot: Shoot,
         effects: &mut SessionEffects,
     ) {
-        let prev_key = self.active_photo().map(|p| p.key.clone());
+        let prev_key = self
+            .shoot
+            .as_ref()
+            .and_then(|s| self.active_idx.and_then(|i| s.photos.get(i)))
+            .map(|p| p.key.clone());
         let next_active = prev_key
             .as_deref()
             .and_then(|k| updated_shoot.photos.iter().position(|p| p.key == k))
@@ -727,9 +990,11 @@ impl UiSession {
 
         self.shoot = Some(updated_shoot);
         self.active_idx = next_active;
-        self.ensure_active_in_filter();
-        if self.active_idx.is_none() {
-            self.exit_crop_mode();
+        if self.active_gallery.is_none() {
+            self.ensure_active_in_filter();
+            if self.active_idx.is_none() {
+                self.exit_crop_mode();
+            }
         }
         self.sync_active_shoot_counts_into_drives();
         self.recompute_pending_count();

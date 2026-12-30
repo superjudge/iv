@@ -2966,3 +2966,229 @@ fn hud_summaries_auto_fade_clean_cache_stack_writes_and_dismiss_via_escape_or_co
     assert!(fx_esc.repaint);
     assert!(s.job_summaries().is_empty());
 }
+
+fn make_gallery(kind: crate::shoot::GalleryKind, rel: &str, names: &[&str]) -> ReadOnlyGallery {
+    ReadOnlyGallery {
+        kind,
+        rel_path: rel.to_string(),
+        abs_path: PathBuf::from(format!("/shoot/{rel}")),
+        photos: names
+            .iter()
+            .map(|name| {
+                let mut p = make_photo(
+                    name.trim_end_matches(".jpg"),
+                    true,
+                    Mark::Unmarked,
+                    EditParams::default(),
+                );
+                p.key = name.to_lowercase();
+                p.jpeg_path = Some(PathBuf::from(format!("/shoot/{rel}/{name}")));
+                p
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn gallery_switching_preserves_positions_and_filter_and_escape_stays_inside() {
+    use crate::shoot::GalleryKind;
+
+    let shoot = make_shoot(vec![
+        make_photo("S1", true, Mark::Keep, EditParams::default()),
+        make_photo("S2", true, Mark::Unmarked, EditParams::default()),
+        make_photo("S3", true, Mark::Keep, EditParams::default()),
+    ]);
+    let mut s = UiSession::with_shoot(Config::default(), shoot);
+    let ctx = t0();
+
+    let fx = s.adopt_shoot_galleries(
+        vec![
+            make_gallery(
+                GalleryKind::Delivered,
+                "delivered/juliana/HIGHRES",
+                &["001.jpg", "002.jpg", "003.jpg"],
+            ),
+            make_gallery(
+                GalleryKind::Exported,
+                "exported/social",
+                &["a.jpg", "b.jpg"],
+            ),
+        ],
+        None,
+    );
+    assert!(fx.is_empty());
+    assert!(!s.is_gallery_open());
+
+    // Filter Shoot to Kept and move to S3.
+    let _ = s.apply_action(Action::SetFilter(Filter::Kept), ctx);
+    let _ = s.apply_action(Action::MoveNext(1), ctx);
+    assert_eq!(s.active_photo().unwrap().stem, "S3");
+
+    // Cycle Next into delivered/juliana/HIGHRES and advance to 002.jpg.
+    let _ = s.apply_action(Action::SwitchGallery(GalleryTarget::Next), ctx);
+    assert_eq!(
+        s.active_gallery_rel_path(),
+        Some("delivered/juliana/HIGHRES")
+    );
+    assert!(s.is_view_read_only());
+    assert_eq!(s.filtered_indices(), vec![0, 1, 2]);
+    let _ = s.apply_action(Action::MoveNext(1), ctx);
+    assert_eq!(s.active_photo().unwrap().key, "002.jpg");
+
+    // Escape stays inside the gallery.
+    let _ = s.apply_action(Action::ExitToNormal, ctx);
+    assert_eq!(
+        s.active_gallery_rel_path(),
+        Some("delivered/juliana/HIGHRES")
+    );
+
+    // Filter changes are rejected without altering the Shoot's Kept filter.
+    let _ = s.apply_action(Action::SetFilter(Filter::Rejected), ctx);
+    assert_eq!(s.filter(), Filter::Kept);
+
+    // Cycle Next -> exported/social, then Prev -> delivered/juliana/HIGHRES (remembers 002.jpg).
+    let _ = s.apply_action(Action::SwitchGallery(GalleryTarget::Next), ctx);
+    assert_eq!(s.active_gallery_rel_path(), Some("exported/social"));
+    let _ = s.apply_action(Action::MoveNext(1), ctx);
+    assert_eq!(s.active_photo().unwrap().key, "b.jpg");
+
+    let _ = s.apply_action(Action::SwitchGallery(GalleryTarget::Prev), ctx);
+    assert_eq!(s.active_photo().unwrap().key, "002.jpg");
+
+    // Named match (suffix + substring) and return to Shoot preserving Kept + S3.
+    let _ = s.apply_action(
+        Action::SwitchGallery(GalleryTarget::Named("social".into())),
+        ctx,
+    );
+    assert_eq!(s.active_gallery_rel_path(), Some("exported/social"));
+    assert_eq!(s.active_photo().unwrap().key, "b.jpg");
+
+    let _ = s.apply_widget(WidgetEvent::SelectShootView, ctx.now);
+    assert!(!s.is_gallery_open());
+    assert_eq!(s.filter(), Filter::Kept);
+    assert_eq!(s.active_photo().unwrap().stem, "S3");
+}
+
+#[test]
+fn gallery_blocks_all_mutations_and_supports_lazy_exif_without_dirtying_manifest() {
+    use crate::shoot::GalleryKind;
+
+    let shoot = make_shoot(vec![make_photo(
+        "OWN",
+        true,
+        Mark::Unmarked,
+        EditParams::default(),
+    )]);
+    let mut s = UiSession::with_shoot(Config::default(), shoot);
+    let ctx = t0();
+    let _ = s.adopt_shoot_galleries(
+        vec![make_gallery(
+            GalleryKind::Delivered,
+            "delivered/anna",
+            &["001.jpg", "002.jpg"],
+        )],
+        None,
+    );
+    let _ = s.apply_widget(WidgetEvent::SelectGallery("delivered/anna".into()), ctx.now);
+    assert!(s.is_gallery_open());
+
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    let _ = s.apply_action(Action::EnterCrop, ctx);
+    assert_eq!(s.mode(), Mode::Normal);
+    let _ = s.apply_action(Action::AdjustExposure(0.5), ctx);
+    let _ = s.apply_action(Action::RotateCw, ctx);
+    let _ = s.apply_action(Action::AutoLevels, ctx);
+    let _ = s.apply_auto_levels(Some((10, 240)), ctx.now);
+    let _ = s.apply_widget(
+        WidgetEvent::SetEdit(EditParams {
+            exposure_ev: 1.0,
+            ..Default::default()
+        }),
+        ctx.now,
+    );
+    let exec_fx = s.apply_action(Action::Execute, ctx);
+    assert!(exec_fx.commands.is_empty());
+    assert!(s.active_photo().unwrap().edit.is_identity());
+    assert_eq!(s.active_photo().unwrap().mark, Mark::Unmarked);
+    assert!(!s.shoot().unwrap().manifest_dirty);
+    assert!(s.take_dirty_manifest().is_none());
+
+    // Lazy EXIF hydrates only the gallery item using a namespaced key.
+    let (ns_key, _path) = s.take_active_exif_request().unwrap();
+    assert!(ns_key.starts_with("gallery:delivered/anna\0"));
+    assert!(s.take_active_exif_request().is_none());
+    s.apply_active_exif(
+        &ns_key,
+        ExifHeader {
+            orientation: 1,
+            capture_time: None,
+            gps: None,
+            summary: ExifSummary {
+                make: Some("FUJIFILM".into()),
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(
+        s.active_photo().unwrap().exif.make.as_deref(),
+        Some("FUJIFILM")
+    );
+    assert!(!s.shoot().unwrap().manifest_dirty);
+}
+
+#[test]
+fn gallery_auto_opens_delivered_only_shoot_and_refreshes_cleanly() {
+    use crate::shoot::GalleryKind;
+
+    let mut s = UiSession::with_shoot(Config::default(), make_shoot(Vec::new()));
+    let fx = s.adopt_shoot_galleries(
+        vec![
+            make_gallery(
+                GalleryKind::Delivered,
+                "delivered/juliana/HIGHRES",
+                &["001.jpg", "002.jpg", "003.jpg"],
+            ),
+            make_gallery(GalleryKind::Exported, "exported/social", &["001.jpg"]),
+        ],
+        None,
+    );
+    assert!(fx.repaint);
+    assert_eq!(
+        s.active_gallery_rel_path(),
+        Some("delivered/juliana/HIGHRES")
+    );
+    let _ = s.apply_action(Action::MoveNext(2), t0());
+    assert_eq!(s.active_idx(), Some(2));
+
+    // Refresh shrinking gallery clamps index cleanly.
+    let _ = s.refresh_shoot_galleries(vec![make_gallery(
+        GalleryKind::Delivered,
+        "delivered/juliana/HIGHRES",
+        &["001.jpg"],
+    )]);
+    assert_eq!(s.active_idx(), Some(0));
+
+    // Refresh removing active gallery returns to Shoot view.
+    let fx_gone = s.refresh_shoot_galleries(Vec::new());
+    assert!(fx_gone.repaint);
+    assert!(!s.is_gallery_open());
+
+    // Direct initial target jump matches prefix and exact target file.
+    let fx_jump = s.adopt_shoot_galleries(
+        vec![make_gallery(
+            GalleryKind::Delivered,
+            "delivered/juliana/HIGHRES",
+            &["001.jpg", "002.jpg"],
+        )],
+        Some((
+            "delivered/juliana",
+            Some(Path::new("/shoot/delivered/juliana/HIGHRES/002.jpg")),
+        )),
+    );
+    assert!(fx_jump.repaint);
+    assert_eq!(
+        s.active_gallery_rel_path(),
+        Some("delivered/juliana/HIGHRES")
+    );
+    assert_eq!(s.active_photo().unwrap().key, "002.jpg");
+}

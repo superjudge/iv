@@ -4,7 +4,8 @@ use crate::config::UxConfig;
 use crate::model::Mark;
 
 pub use crate::ui::command::{
-    Action, COMMANDS, CommandSpec, Filter, command_requires_arg, complete_command, parse_command,
+    Action, COMMANDS, CommandSpec, Filter, GalleryTarget, command_requires_arg, complete_command,
+    parse_command,
 };
 
 /// Active modal interaction state.
@@ -539,6 +540,8 @@ fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<Stri
         bind(&[leader, "x"], Action::Execute);
         bind(&[leader, "s"], Action::ToggleSidebar);
         bind(&[leader, "r"], Action::Reload);
+        bind(&[leader, "g"], Action::SwitchGallery(GalleryTarget::Next));
+        bind(&[leader, "G"], Action::SwitchGallery(GalleryTarget::Prev));
         bind(&[leader, "f", "a"], Action::SetFilter(Filter::All));
         bind(&[leader, "f", "u"], Action::SetFilter(Filter::Unhandled));
         bind(&[leader, "f", "k"], Action::SetFilter(Filter::Kept));
@@ -1372,5 +1375,28 @@ s = "aspect 1:1"
             Ok(Action::JumpShoot(Some("lofoten".into())))
         );
         assert_eq!(parse_command("filter-shoots"), Ok(Action::JumpShoot(None)));
+    }
+
+    #[test]
+    fn leader_g_and_shift_g_switch_read_only_galleries() {
+        let mut r = KeyRouter::new(&UxConfig::default());
+        assert_eq!(r.handle_key(Mode::Normal, key(" ")), Vec::new());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("g")),
+            vec![Action::SwitchGallery(GalleryTarget::Next)]
+        );
+        assert_eq!(r.handle_key(Mode::Normal, key(" ")), Vec::new());
+        assert_eq!(
+            r.handle_key(
+                Mode::Normal,
+                KeyEvent {
+                    key: "G".to_string(),
+                    ctrl: false,
+                    shift: true,
+                    alt: false,
+                }
+            ),
+            vec![Action::SwitchGallery(GalleryTarget::Prev)]
+        );
     }
 }

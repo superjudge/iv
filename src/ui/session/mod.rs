@@ -6,7 +6,7 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use crate::model::{
 };
 use crate::shoot::library::LibraryDriveState;
 use crate::shoot::offline_cache::CachePruneMode;
-use crate::shoot::{PhotoItem, Shoot, ShootCounts};
+use crate::shoot::{PhotoItem, ReadOnlyGallery, Shoot, ShootCounts};
 
 use self::ingest::PendingIngestBatch;
 pub use self::ingest::{IngestSessionState, PendingIngestDiscard};
@@ -32,7 +32,7 @@ pub use self::jobs::{
 use self::shoot::round_ev;
 use self::sidebar::SidebarState;
 use super::jobs::{IngestItemQueueState, JobId};
-use super::keymap::{Action, Filter, KeyEvent, KeyRouter, Mode};
+use super::keymap::{Action, Filter, GalleryTarget, KeyEvent, KeyRouter, Mode};
 pub use super::sidebar_tree::{FuzzyShootMatch, SidebarRowKind, SidebarTarget, SidebarTreeRow};
 
 const ZOOM_PAN_STEP: f32 = 0.08;
@@ -178,6 +178,8 @@ pub enum WidgetEvent {
     UnfocusSidebar,
     GridClickPhoto(usize),
     GridOpenSingle,
+    SelectShootView,
+    SelectGallery(String),
     SetStraightenDragging(bool),
     CloseCropToolbar,
     ToggleHistogramMode,
@@ -355,6 +357,9 @@ pub struct UiSession {
     drives: Vec<LibraryDriveState>,
     detected_sources: Vec<DetectedIngestSource>,
     shoot: Option<Shoot>,
+    galleries: Vec<ReadOnlyGallery>,
+    active_gallery: Option<String>,
+    gallery_active_indices: HashMap<String, usize>,
     offline_shoot_notice: Option<OfflineShootNotice>,
     offline_drive_banner: Option<OfflineDriveBanner>,
     active_idx: Option<usize>,
@@ -398,6 +403,9 @@ impl UiSession {
             drives,
             detected_sources: Vec::new(),
             shoot: None,
+            galleries: Vec::new(),
+            active_gallery: None,
+            gallery_active_indices: HashMap::new(),
             offline_shoot_notice: None,
             offline_drive_banner: None,
             active_idx: None,
@@ -466,9 +474,32 @@ impl UiSession {
         self.library_scanning
     }
 
+    pub fn galleries(&self) -> &[ReadOnlyGallery] {
+        &self.galleries
+    }
+
+    pub fn active_gallery(&self) -> Option<&ReadOnlyGallery> {
+        let rel = self.active_gallery.as_deref()?;
+        self.galleries.iter().find(|g| g.rel_path == rel)
+    }
+
+    pub fn active_gallery_rel_path(&self) -> Option<&str> {
+        self.active_gallery.as_deref()
+    }
+
+    pub fn is_gallery_open(&self) -> bool {
+        self.ingest.is_none() && self.active_gallery().is_some()
+    }
+
+    pub fn is_view_read_only(&self) -> bool {
+        self.is_offline_read_only() || self.is_gallery_open()
+    }
+
     pub fn active_photos(&self) -> Option<&[PhotoItem]> {
         if let Some(ing) = &self.ingest {
             Some(ing.photos.as_slice())
+        } else if let Some(gallery) = self.active_gallery() {
+            Some(gallery.photos.as_slice())
         } else {
             self.shoot.as_ref().map(|s| s.photos.as_slice())
         }
@@ -489,6 +520,17 @@ impl UiSession {
     pub fn active_idx(&self) -> Option<usize> {
         if let Some(ing) = &self.ingest {
             ing.active_idx
+        } else if let Some(gallery) = self.active_gallery() {
+            if gallery.photos.is_empty() {
+                None
+            } else {
+                let saved = self
+                    .gallery_active_indices
+                    .get(&gallery.rel_path)
+                    .copied()
+                    .unwrap_or(0);
+                Some(saved.min(gallery.photos.len() - 1))
+            }
         } else {
             self.active_idx
         }
@@ -912,7 +954,7 @@ impl UiSession {
             }
             Action::EnterCrop => {
                 self.help_open = false;
-                if let Some(msg) = self.offline_readonly_status("edit") {
+                if let Some(msg) = self.readonly_status("edit") {
                     self.mode = Mode::Normal;
                     self.key_router.clear_pending_input();
                     self.straighten_dragging = false;
@@ -1006,17 +1048,34 @@ impl UiSession {
                 self.help_open = !self.help_open;
             }
             Action::SetFilter(filter) => {
-                self.apply_filter(filter, &mut effects);
+                if self.is_gallery_open() {
+                    self.set_status(
+                        "Filters apply only to Shoot view — switch to Shoot (<leader>g)",
+                        ctx.now,
+                    );
+                } else {
+                    self.apply_filter(filter, &mut effects);
+                }
             }
             Action::CycleFilter => {
-                let next = match self.filter {
-                    Filter::All => Filter::Unhandled,
-                    Filter::Unhandled => Filter::Kept,
-                    Filter::Kept => Filter::Rejected,
-                    Filter::Rejected => Filter::Trash,
-                    Filter::Trash => Filter::All,
-                };
-                self.apply_filter(next, &mut effects);
+                if self.is_gallery_open() {
+                    self.set_status(
+                        "Filters apply only to Shoot view — switch to Shoot (<leader>g)",
+                        ctx.now,
+                    );
+                } else {
+                    let next = match self.filter {
+                        Filter::All => Filter::Unhandled,
+                        Filter::Unhandled => Filter::Kept,
+                        Filter::Kept => Filter::Rejected,
+                        Filter::Rejected => Filter::Trash,
+                        Filter::Trash => Filter::All,
+                    };
+                    self.apply_filter(next, &mut effects);
+                }
+            }
+            Action::SwitchGallery(target) => {
+                self.switch_gallery(target, ctx.now, &mut effects);
             }
             Action::Execute => {
                 self.request_execute(ctx.now, &mut effects);
@@ -1412,7 +1471,7 @@ impl UiSession {
                     self.exit_crop_if_uneditable();
                     effects.cache.decode_window = true;
                 } else {
-                    self.active_idx = Some(idx);
+                    self.set_active_idx_raw(Some(idx));
                     self.exit_crop_if_uneditable();
                     if !self.is_offline_read_only() {
                         effects.cache.active_exif = true;
@@ -1423,6 +1482,12 @@ impl UiSession {
             WidgetEvent::GridOpenSingle => {
                 self.grid_view = false;
                 effects.set_viewport(ViewportEffect::Reset);
+            }
+            WidgetEvent::SelectShootView => {
+                self.switch_gallery(GalleryTarget::Shoot, now, &mut effects);
+            }
+            WidgetEvent::SelectGallery(rel) => {
+                self.switch_gallery(GalleryTarget::Named(rel), now, &mut effects);
             }
             WidgetEvent::SetStraightenDragging(dragging) => {
                 self.straighten_dragging = dragging;
