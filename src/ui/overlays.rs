@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use chrono::NaiveDateTime;
 use egui::{
     Align, Align2, Area, Button, Color32, CornerRadius, Frame, Grid, Id, Label, Margin, Mesh,
-    Order, Panel, Pos2, ProgressBar, Rect, RichText, Sense, Shape, Sides, Slider, Stroke, Window,
-    pos2, vec2,
+    Order, Panel, Pos2, ProgressBar, Rect, RichText, ScrollArea, Sense, Shape, Sides, Slider,
+    Stroke, Window, pos2, vec2,
 };
 
 use super::jobs::{JobId, JobSnapshot};
@@ -22,7 +22,7 @@ use crate::model::{
     AspectPreset, EditParams, ExifSummary, apply_aspect_preset, clamp_crop_to_rotated_bounds,
     rotated_aspect,
 };
-use crate::shoot::PhotoItem;
+use crate::shoot::{PhotoItem, ReadOnlyGallery};
 use crate::ui::keymap::{Filter, KeyRouter, Mode};
 
 /// Crate version prefixed with `v`, sourced directly from `Cargo.toml`.
@@ -570,6 +570,105 @@ pub fn show_offline_shoot_banner(ui: &mut egui::Ui, drive_name: &str, root_path:
                 );
             });
         });
+}
+
+/// Action triggered by clicking a pill in the conditional top **Read-Only Gallery** bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GalleryBarAction {
+    None,
+    SelectShoot,
+    SelectGallery(String),
+}
+
+/// Renders a slim conditional top bar switching between the active **Shoot** and its discovered
+/// **Read-Only Galleries** (`delivered/` and `exported/`).
+pub fn show_gallery_bar(
+    ui: &mut egui::Ui,
+    shoot_photo_count: usize,
+    galleries: &[ReadOnlyGallery],
+    active_gallery: Option<&str>,
+) -> GalleryBarAction {
+    let mut action = GalleryBarAction::None;
+    Panel::top("gallery_bar")
+        .frame(
+            Frame::NONE
+                .fill(BAR_BG)
+                .stroke(Stroke::new(1.0, BAR_BORDER))
+                .inner_margin(Margin::symmetric(10, 4)),
+        )
+        .show(ui, |ui| {
+            Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ScrollArea::horizontal()
+                        .id_salt("gallery_bar_scroll")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let shoot_active = active_gallery.is_none();
+                                let (shoot_fill, shoot_fg) = if shoot_active {
+                                    (PILL_ACTIVE_BG, Color32::WHITE)
+                                } else {
+                                    (BAR_BORDER, TEXT_LIGHT_210)
+                                };
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(format!("Shoot ({shoot_photo_count})"))
+                                                .size(11.0)
+                                                .color(shoot_fg),
+                                        )
+                                        .fill(shoot_fill)
+                                        .small(),
+                                    )
+                                    .on_hover_text("Switch to culling Shoot (:gallery shoot)")
+                                    .clicked()
+                                {
+                                    action = GalleryBarAction::SelectShoot;
+                                }
+
+                                for g in galleries {
+                                    let is_active = active_gallery == Some(g.rel_path.as_str());
+                                    let (fill, fg) = if is_active {
+                                        (PILL_ACTIVE_BG, Color32::WHITE)
+                                    } else {
+                                        (BAR_BORDER, TEXT_LIGHT_210)
+                                    };
+                                    let label = format!("{} ({})", g.rel_path, g.photos.len());
+                                    if ui
+                                        .add(
+                                            Button::new(RichText::new(label).size(11.0).color(fg))
+                                                .fill(fill)
+                                                .small(),
+                                        )
+                                        .on_hover_text("Read-only gallery (<leader>g / <leader>G)")
+                                        .clicked()
+                                    {
+                                        action =
+                                            GalleryBarAction::SelectGallery(g.rel_path.clone());
+                                    }
+                                }
+                            });
+                        });
+                },
+                |ui| {
+                    if active_gallery.is_some() {
+                        Frame::NONE
+                            .fill(AMBER_DEEP)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("READ-ONLY")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                    }
+                },
+            );
+        });
+    action
 }
 
 /// Renders live `execute` progress or completion summary toast in the top-right corner.
@@ -1157,6 +1256,7 @@ pub struct StatusBarState<'a> {
     pub status_message: Option<&'a str>,
     pub peeking_original: bool,
     pub read_only: bool,
+    pub gallery_label: Option<&'a str>,
 }
 
 /// Renders the slim bottom status bar or active `:` command prompt.
@@ -1179,6 +1279,7 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
         status_message,
         peeking_original,
         read_only,
+        gallery_label,
     } = *state;
     let mut action = StatusBarAction::None;
 
@@ -1264,13 +1365,31 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
                             );
                         });
 
-                    let filter_label = match filter {
-                        Filter::All => None,
-                        Filter::Unhandled => Some("UNHANDLED"),
-                        Filter::Kept => Some("KEPT"),
-                        Filter::Rejected => Some("REJECTED"),
-                        Filter::Trash => Some("TRASH"),
+                    let filter_label = if gallery_label.is_some() {
+                        None
+                    } else {
+                        match filter {
+                            Filter::All => None,
+                            Filter::Unhandled => Some("UNHANDLED"),
+                            Filter::Kept => Some("KEPT"),
+                            Filter::Rejected => Some("REJECTED"),
+                            Filter::Trash => Some("TRASH"),
+                        }
                     };
+                    if gallery_label.is_some() {
+                        Frame::NONE
+                            .fill(AMBER_DEEP)
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("READ-ONLY")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                    }
                     if let Some(fl) = filter_label
                         && ui
                             .add(
@@ -1320,19 +1439,21 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
                                 .color(Color32::WHITE),
                         );
 
-                        let (mark_text, mark_bg) = mark_badge_style(photo.mark);
-                        Frame::NONE
-                            .fill(mark_bg)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(mark_text)
-                                        .strong()
-                                        .size(10.5)
-                                        .color(Color32::WHITE),
-                                );
-                            });
+                        if gallery_label.is_none() {
+                            let (mark_text, mark_bg) = mark_badge_style(photo.mark);
+                            Frame::NONE
+                                .fill(mark_bg)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(mark_text)
+                                            .strong()
+                                            .size(10.5)
+                                            .color(Color32::WHITE),
+                                    );
+                                });
+                        }
 
                         if peeking_original {
                             Frame::NONE
@@ -1468,7 +1589,9 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
                             exec_btn,
                         )
                         .on_hover_text("Run file moves and exports (<leader>x / :w)")
-                        .on_disabled_hover_text(if read_only {
+                        .on_disabled_hover_text(if gallery_label.is_some() {
+                            "Read-only gallery — switch to Shoot (<leader>g)"
+                        } else if read_only {
                             "Offline shoot is read-only"
                         } else {
                             "No pending moves or exports"
@@ -1488,7 +1611,9 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
                                 Button::new(RichText::new("Crop").size(11.0)).small(),
                             )
                             .on_hover_text("Enter Crop & Straighten mode (c)")
-                            .on_disabled_hover_text(if read_only {
+                            .on_disabled_hover_text(if gallery_label.is_some() {
+                                "Read-only gallery — switch to Shoot (<leader>g)"
+                            } else if read_only {
                                 "Offline shoot is read-only"
                             } else {
                                 "RAW-only photo: cropping disabled"
@@ -1890,6 +2015,7 @@ mod tests {
                         status_message: None,
                         peeking_original: false,
                         read_only: false,
+                        gallery_label: None,
                     },
                 );
                 let _ = show_help_modal(ui.ctx(), &router);
@@ -1966,6 +2092,7 @@ mod tests {
                             status_message: None,
                             peeking_original: peeking,
                             read_only: false,
+                            gallery_label: None,
                         },
                     );
                 });
@@ -2052,5 +2179,48 @@ mod tests {
         assert!(joined.contains("OFFLINE (READ-ONLY)"), "texts={joined}");
         assert!(joined.contains("TravelSSD"), "texts={joined}");
         assert!(joined.contains("/mnt/travel"), "texts={joined}");
+    }
+
+    #[test]
+    fn gallery_bar_renders_shoot_and_galleries_with_read_only_badge() {
+        use crate::shoot::GalleryKind;
+
+        let galleries = vec![
+            ReadOnlyGallery {
+                kind: GalleryKind::Delivered,
+                rel_path: "delivered/juliana".into(),
+                abs_path: PathBuf::from("/shoot/delivered/juliana"),
+                photos: Vec::new(),
+            },
+            ReadOnlyGallery {
+                kind: GalleryKind::Exported,
+                rel_path: "exported/social".into(),
+                abs_path: PathBuf::from("/shoot/exported/social"),
+                photos: Vec::new(),
+            },
+        ];
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_gallery_bar(ui, 5, &galleries, Some("delivered/juliana"));
+            },
+        );
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_shape_texts(&clipped.shape, &mut texts);
+        }
+        out.textures_delta.clear();
+        let joined = texts.join(" | ");
+        assert!(joined.contains("Shoot (5)"), "texts={joined}");
+        assert!(joined.contains("delivered/juliana (0)"), "texts={joined}");
+        assert!(joined.contains("exported/social (0)"), "texts={joined}");
+        assert!(joined.contains("READ-ONLY"), "texts={joined}");
     }
 }

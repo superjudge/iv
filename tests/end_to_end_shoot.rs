@@ -1108,3 +1108,189 @@ fn execute_moves_companion_sidecars_and_leaves_unrelated_files() {
     assert!(root.join("notes.txt").is_file());
     assert!(root.join("DSCF0002.xmp").is_file());
 }
+
+#[test]
+fn headless_iv_app_browses_delivered_and_exported_read_only_galleries() {
+    use iv::ui::keymap::{Action, GalleryTarget};
+
+    let dir = TempDir::new().unwrap();
+    let lib = dir.path().join("lib");
+    let shoot_dir = lib.join("2025/2025-08-02-wedding");
+    std::fs::create_dir_all(shoot_dir.join("delivered/edited-by-juliana/HIGHRES")).unwrap();
+    std::fs::create_dir_all(shoot_dir.join("delivered/edited-by-juliana/lowres")).unwrap();
+    std::fs::write(
+        shoot_dir.join("OWN_01.JPG"),
+        make_simple_rgb_jpeg(32, 24, "2025:08:02 10:00:00"),
+    )
+    .unwrap();
+    std::fs::write(
+        shoot_dir.join("delivered/edited-by-juliana/HIGHRES/001.JPG"),
+        make_simple_rgb_jpeg(32, 24, "2025:08:02 12:00:00"),
+    )
+    .unwrap();
+    std::fs::write(
+        shoot_dir.join("delivered/edited-by-juliana/HIGHRES/002.JPG"),
+        make_simple_rgb_jpeg(32, 24, "2025:08:02 12:01:00"),
+    )
+    .unwrap();
+    std::fs::write(
+        shoot_dir.join("delivered/edited-by-juliana/HIGHRES/gallery.zip"),
+        b"ZIP",
+    )
+    .unwrap();
+    std::fs::write(
+        shoot_dir.join("delivered/edited-by-juliana/lowres/001.JPG"),
+        make_simple_rgb_jpeg(16, 12, "2025:08:02 12:00:00"),
+    )
+    .unwrap();
+
+    let cache_path = dir.path().join("library_cache.json");
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".into(),
+            path: lib.clone(),
+            ingest_default: false,
+        }],
+        presets: test_presets(),
+        ..Default::default()
+    };
+
+    // Library scanner discovers ONLY the parent Shoot (never delivered/...).
+    let drives = scan_library(&cfg.library_roots, &cache_path);
+    assert_eq!(drives[0].shoots.len(), 1);
+    assert_eq!(drives[0].shoots[0].rel_path, "2025/2025-08-02-wedding");
+    assert_eq!(drives[0].shoots[0].counts.total, 1);
+
+    // Opening and browsing a fresh shoot's delivered gallery writes ZERO .iv.json.
+    let mut app = IvApp::new_headless(Some(shoot_dir.clone()), cfg, None, cache_path);
+    assert_eq!(app.galleries().len(), 2);
+    assert!(app.active_gallery_rel_path().is_none());
+
+    app.handle_key_event(key(" "));
+    app.handle_key_event(key("g"));
+    assert_eq!(
+        app.active_gallery_rel_path(),
+        Some("delivered/edited-by-juliana/HIGHRES")
+    );
+    assert!(app.is_view_read_only());
+    app.apply_action(Action::MoveNext(1));
+    assert_eq!(app.active_photo().unwrap().key, "002.jpg");
+    app.apply_action(Action::SetMark(Mark::Keep));
+    app.apply_action(Action::EnterCrop);
+    app.apply_action(Action::AdjustExposure(0.5));
+    app.flush_if_dirty();
+    assert!(!shoot_dir.join(MANIFEST_FILENAME).exists());
+
+    // Render frame with gallery bar visible, grid, and histogram open.
+    app.apply_action(Action::ToggleHistogram);
+    app.apply_action(Action::ToggleGrid);
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    out.textures_delta.clear();
+    app.apply_action(Action::ToggleGrid);
+
+    // Switch back to Shoot, mark Keep, execute -> newly exported galleries appear immediately.
+    app.apply_action(Action::SwitchGallery(GalleryTarget::Shoot));
+    app.apply_action(Action::SetMark(Mark::Keep));
+    app.apply_action(Action::Execute);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if !app.has_active_background_jobs() && app.galleries().len() == 4 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for execute gallery refresh (galleries={:?})",
+            app.galleries()
+                .iter()
+                .map(|g| &g.rel_path)
+                .collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let rels: Vec<&str> = app
+        .galleries()
+        .iter()
+        .map(|g| g.rel_path.as_str())
+        .collect();
+    assert_eq!(
+        rels,
+        vec![
+            "delivered/edited-by-juliana/HIGHRES",
+            "delivered/edited-by-juliana/lowres",
+            "exported/social",
+            "exported/web",
+        ]
+    );
+
+    // Remembered position inside HIGHRES is still 002.jpg.
+    app.apply_action(Action::SwitchGallery(GalleryTarget::Named(
+        "HIGHRES".into(),
+    )));
+    assert_eq!(app.active_photo().unwrap().key, "002.jpg");
+}
+
+#[test]
+fn headless_iv_app_opens_delivered_only_shoot_and_direct_gallery_path() {
+    use iv::ui::keymap::{Action, GalleryTarget};
+
+    let dir = TempDir::new().unwrap();
+    let lib = dir.path().join("lib");
+    let del_shoot = lib.join("2026/2026-06-01-collab");
+    let highres = del_shoot.join("delivered/edited-by-anna/HIGHRES");
+    std::fs::create_dir_all(&highres).unwrap();
+    std::fs::write(
+        highres.join("001.JPG"),
+        make_simple_rgb_jpeg(24, 16, "2026:06:01 10:00:00"),
+    )
+    .unwrap();
+    std::fs::write(
+        highres.join("002.JPG"),
+        make_simple_rgb_jpeg(24, 16, "2026:06:01 10:05:00"),
+    )
+    .unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".into(),
+            path: lib.clone(),
+            ingest_default: false,
+        }],
+        ..Default::default()
+    };
+
+    // Delivered-only shoot is discovered by scan_library and auto-opens first delivered gallery.
+    let drives = scan_library(&cfg.library_roots, &cache_path);
+    assert_eq!(drives[0].shoots.len(), 1);
+    assert_eq!(drives[0].shoots[0].rel_path, "2026/2026-06-01-collab");
+
+    let app_auto = IvApp::new_headless(
+        Some(del_shoot.clone()),
+        cfg.clone(),
+        None,
+        cache_path.clone(),
+    );
+    assert_eq!(
+        app_auto.active_gallery_rel_path(),
+        Some("delivered/edited-by-anna/HIGHRES")
+    );
+    assert_eq!(app_auto.active_photo().unwrap().key, "001.jpg");
+
+    // Opening a specific file inside delivered/ resolves to parent Shoot and selects that file.
+    let target_file = highres.join("002.JPG");
+    let mut app_direct = IvApp::new_headless(Some(target_file), cfg, None, cache_path);
+    assert_eq!(app_direct.shoot().unwrap().root, del_shoot);
+    assert_eq!(
+        app_direct.active_gallery_rel_path(),
+        Some("delivered/edited-by-anna/HIGHRES")
+    );
+    assert_eq!(app_direct.active_photo().unwrap().key, "002.jpg");
+    assert!(!del_shoot.join(MANIFEST_FILENAME).exists());
+
+    app_direct.apply_action(Action::SwitchGallery(GalleryTarget::Shoot));
+    assert!(app_direct.active_gallery_rel_path().is_none());
+}

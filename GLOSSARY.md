@@ -53,3 +53,7 @@ _Avoid_: Download queue, import list
 **Offline Cache**:
 Disposable local storage holding shoot summaries, photo metadata, and previews so disconnected **Library Roots** remain visually browsable read-only.
 _Avoid_: Catalog, database
+
+**Read-Only Gallery**:
+An online-only, non-cullable image folder discovered under a **Shoot**'s `delivered/` (co-photographer or external deliveries) or `exported/` (preset or legacy exports) subtree.
+_Avoid_: Protected folder, sub-shoot, virtual album

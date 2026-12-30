@@ -46,7 +46,10 @@ use crate::shoot::offline_cache::{
     offline_cache_dir_for_library_cache, prune_offline_cache_manual, prune_online_drives,
     sync_shoot_metadata_to_offline_cache,
 };
-use crate::shoot::{PhotoItem, Shoot, open_shoot_fast, reconcile_shoot_in_place};
+use crate::shoot::{
+    PhotoItem, ReadOnlyGallery, Shoot, discover_shoot_galleries, open_shoot_fast,
+    reconcile_shoot_in_place, resolve_gallery_target,
+};
 
 use self::grid::{GridState, show_grid_view_with_selection};
 use self::ingest_view::{
@@ -56,9 +59,10 @@ use self::input::egui_key_to_ascii_char;
 use self::jobs::{BackgroundJobs, JobEvent, JobKind, JobOutcome, JobSpec};
 use self::keymap::{Action, Filter, KeyEvent, Mode};
 use self::overlays::{
-    APP_VERSION, BackgroundHudAction, BackgroundHudInput, HistogramOverlayOutput, StatusBarAction,
-    StatusBarState, show_background_jobs_hud, show_config_error_banner, show_crop_toolbar,
-    show_help_modal, show_histogram_overlay, show_offline_shoot_banner, show_status_bar,
+    APP_VERSION, BackgroundHudAction, BackgroundHudInput, GalleryBarAction, HistogramOverlayOutput,
+    StatusBarAction, StatusBarState, show_background_jobs_hud, show_config_error_banner,
+    show_crop_toolbar, show_gallery_bar, show_help_modal, show_histogram_overlay,
+    show_offline_shoot_banner, show_status_bar,
 };
 use self::session::{
     KeyRetentionQuery, OfflineShootNotice, SessionCommand, SessionCtx, SessionEffects, UiSession,
@@ -348,6 +352,18 @@ impl IvApp {
 
     pub fn is_offline_read_only(&self) -> bool {
         self.session.is_offline_read_only()
+    }
+
+    pub fn galleries(&self) -> &[ReadOnlyGallery] {
+        self.session.galleries()
+    }
+
+    pub fn active_gallery_rel_path(&self) -> Option<&str> {
+        self.session.active_gallery_rel_path()
+    }
+
+    pub fn is_view_read_only(&self) -> bool {
+        self.session.is_view_read_only()
     }
 
     pub fn offline_cache_dir(&self) -> &Path {
@@ -804,6 +820,13 @@ impl IvApp {
                                 completion,
                                 Instant::now(),
                             ));
+                            if !self.session.is_offline_read_only()
+                                && let Some(shoot_root) =
+                                    self.session.shoot().map(|s| s.root.clone())
+                            {
+                                let galleries = discover_shoot_galleries(&shoot_root);
+                                effects.merge(self.session.refresh_shoot_galleries(galleries));
+                            }
                             self.sync_active_shoot_offline_metadata();
                         }
                         JobOutcome::DriveCache { result, .. } => {
@@ -894,49 +917,69 @@ impl IvApp {
     }
 
     fn open_target_with_sidebar(&mut self, target: &Path, hide_sidebar: bool) -> bool {
-        let (shoot_dir, target_file): (&Path, Option<&Path>) = if target.is_file() {
-            let parent = target
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            (parent, Some(target))
-        } else {
-            (target, None)
-        };
+        let gallery_target = resolve_gallery_target(target);
+        let (shoot_dir, target_file): (PathBuf, Option<PathBuf>) =
+            if let Some((parent_shoot, _, file)) = &gallery_target {
+                (parent_shoot.clone(), file.clone())
+            } else if target.is_file() {
+                let parent = target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                (parent.to_path_buf(), Some(target.to_path_buf()))
+            } else {
+                (target.to_path_buf(), None)
+            };
 
-        if let Some(kind) = self.session.busy_shoot_kind(shoot_dir) {
+        if let Some(kind) = self.session.busy_shoot_kind(&shoot_dir) {
             self.session.report_busy_shoot(kind, Instant::now());
             return false;
         }
         self.flush_if_dirty();
 
-        match open_shoot_fast(shoot_dir) {
+        match open_shoot_fast(&shoot_dir) {
             Ok((shoot, pending_exif)) => {
-                let target_canon = target_file.and_then(|p| std::fs::canonicalize(p).ok());
-                let selected_idx = target_file
-                    .and_then(|file| {
-                        let file_name = file.file_name();
-                        shoot.photos.iter().position(|p| {
-                            let matches_path = |candidate: Option<&PathBuf>| {
-                                candidate.is_some_and(|c| {
-                                    c == file
-                                        || target_canon.as_ref().is_some_and(|tc| {
-                                            std::fs::canonicalize(c).ok().as_ref() == Some(tc)
-                                        })
-                                        || c.file_name() == file_name
-                                })
-                            };
-                            matches_path(p.jpeg_path.as_ref()) || matches_path(p.raw_path.as_ref())
+                let selected_idx = if gallery_target.is_some() {
+                    (!shoot.photos.is_empty()).then_some(0)
+                } else {
+                    let target_canon = target_file
+                        .as_deref()
+                        .and_then(|p| std::fs::canonicalize(p).ok());
+                    target_file
+                        .as_deref()
+                        .and_then(|file| {
+                            let file_name = file.file_name();
+                            shoot.photos.iter().position(|p| {
+                                let matches_path = |candidate: Option<&PathBuf>| {
+                                    candidate.is_some_and(|c| {
+                                        c == file
+                                            || target_canon.as_ref().is_some_and(|tc| {
+                                                std::fs::canonicalize(c).ok().as_ref() == Some(tc)
+                                            })
+                                            || c.file_name() == file_name
+                                    })
+                                };
+                                matches_path(p.jpeg_path.as_ref())
+                                    || matches_path(p.raw_path.as_ref())
+                            })
                         })
-                    })
-                    .or_else(|| (!shoot.photos.is_empty()).then_some(0));
+                        .or_else(|| (!shoot.photos.is_empty()).then_some(0))
+                };
 
                 let shoot_root_clone = shoot.root.clone();
                 let shoot_for_cache = shoot.clone();
+                let galleries = discover_shoot_galleries(&shoot.root);
                 let effects = self
                     .session
                     .adopt_opened_shoot(shoot, selected_idx, hide_sidebar);
                 self.run_effects(effects);
+                let gallery_fx = match &gallery_target {
+                    Some((_, rel, file)) => self
+                        .session
+                        .adopt_shoot_galleries(galleries, Some((rel.as_str(), file.as_deref()))),
+                    None => self.session.adopt_shoot_galleries(galleries, None),
+                };
+                self.run_effects(gallery_fx);
                 self.start_passive_offline_cache(&shoot_for_cache);
 
                 let my_gen = self.exif_scan_generation.load(Ordering::Relaxed);
@@ -1059,9 +1102,15 @@ impl IvApp {
                     .map_err(|err| err.to_string())
             })
         };
-        let effects =
+        let mut effects =
             self.session
                 .apply_reload_result(reloaded_config, reloaded_shoot, Instant::now());
+        if !self.session.is_offline_read_only()
+            && let Some(shoot_root) = self.session.shoot().map(|s| s.root.clone())
+        {
+            let galleries = discover_shoot_galleries(&shoot_root);
+            effects.merge(self.session.refresh_shoot_galleries(galleries));
+        }
         self.run_effects(effects);
     }
 
@@ -1282,15 +1331,31 @@ impl IvApp {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("iv");
-            let prefix = if self.session.is_offline_read_only() {
-                "iv [Offline]"
+            if let Some(gallery) = self.session.active_gallery() {
+                if let Some(photo) = self.active_photo() {
+                    let filename = photo
+                        .display_path()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&photo.stem);
+                    format!(
+                        "iv [Read-Only] — {folder} / {} — {filename}",
+                        gallery.rel_path
+                    )
+                } else {
+                    format!("iv [Read-Only] — {folder} / {}", gallery.rel_path)
+                }
             } else {
-                "iv"
-            };
-            if let Some(photo) = self.active_photo() {
-                format!("{prefix} — {folder} — {}", photo.stem)
-            } else {
-                format!("{prefix} — {folder}")
+                let prefix = if self.session.is_offline_read_only() {
+                    "iv [Offline]"
+                } else {
+                    "iv"
+                };
+                if let Some(photo) = self.active_photo() {
+                    format!("{prefix} — {folder} — {}", photo.stem)
+                } else {
+                    format!("{prefix} — {folder}")
+                }
             }
         } else {
             "iv".to_string()
@@ -1393,6 +1458,26 @@ impl IvApp {
         if let Some(banner) = self.session.offline_drive_banner() {
             show_offline_shoot_banner(ui, &banner.drive_name, &banner.root_path);
         }
+        if !self.session.ingest_open()
+            && !self.session.is_offline_read_only()
+            && !self.session.galleries().is_empty()
+        {
+            let shoot_count = self.session.shoot().map_or(0, |s| s.photos.len());
+            match show_gallery_bar(
+                ui,
+                shoot_count,
+                self.session.galleries(),
+                self.session.active_gallery_rel_path(),
+            ) {
+                GalleryBarAction::None => {}
+                GalleryBarAction::SelectShoot => {
+                    self.apply_widget(WidgetEvent::SelectShootView);
+                }
+                GalleryBarAction::SelectGallery(rel) => {
+                    self.apply_widget(WidgetEvent::SelectGallery(rel));
+                }
+            }
+        }
 
         let backslash_down = ctx.input(|i| i.key_down(Key::Backslash));
         let peeking_original = self
@@ -1429,7 +1514,8 @@ impl IvApp {
                 execute_in_flight,
                 status_message: status_msg,
                 peeking_original,
-                read_only: self.session.is_offline_read_only(),
+                read_only: self.session.is_view_read_only(),
+                gallery_label: self.session.active_gallery_rel_path(),
             },
         );
         match bar_action {
@@ -1551,7 +1637,7 @@ impl IvApp {
                     .map_or_else(EditParams::default, |p| p.edit)
             };
             let active_histogram = self.active_histogram(&hist_edit);
-            let editable_edit = if peeking_original || self.session.is_offline_read_only() {
+            let editable_edit = if peeking_original || self.session.is_view_read_only() {
                 None
             } else {
                 self.session
@@ -1833,7 +1919,7 @@ impl IvApp {
                     },
                     &mut draft_edit,
                 );
-                if changed && !peeking_original {
+                if changed && !peeking_original && !self.session.is_view_read_only() {
                     self.apply_widget(WidgetEvent::SetEdit(draft_edit));
                 }
             } else {
