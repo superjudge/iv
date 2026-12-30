@@ -17,6 +17,66 @@ release:
 install:
     cargo install --path .
 
+# Install release binary, desktop entry, and icon under ~/.local
+[group('build')]
+install-local: release
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin_dir="${HOME}/.local/bin"
+    data_dir="${XDG_DATA_HOME:-${HOME}/.local/share}"
+    app_dir="${data_dir}/applications"
+    icon_svg_dir="${data_dir}/icons/hicolor/scalable/apps"
+    icon_png_dir="${data_dir}/icons/hicolor/256x256/apps"
+    install -Dm755 target/release/iv "${bin_dir}/iv"
+    install -Dm644 assets/iv.svg "${icon_svg_dir}/iv.svg"
+    if command -v rsvg-convert >/dev/null 2>&1; then
+        mkdir -p "${icon_png_dir}"
+        rsvg-convert -w 256 -h 256 assets/iv.svg -o "${icon_png_dir}/iv.png"
+    fi
+    mkdir -p "${app_dir}"
+    sed \
+        -e "s|^TryExec=.*|TryExec=${bin_dir}/iv|" \
+        -e "s|^Exec=.*|Exec=${bin_dir}/iv -f %f|" \
+        assets/iv.desktop > "${app_dir}/iv.desktop"
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "${app_dir}" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "${data_dir}/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+    echo "Installed:"
+    echo "  binary:  ${bin_dir}/iv"
+    echo "  desktop: ${app_dir}/iv.desktop"
+    echo "  icon:    ${icon_svg_dir}/iv.svg"
+    if [[ -f "${icon_png_dir}/iv.png" ]]; then
+        echo "  icon:    ${icon_png_dir}/iv.png"
+    fi
+    case ":${PATH}:" in
+        *":${bin_dir}:"*) ;;
+        *) echo "Note: ${bin_dir} is not currently in your PATH." ;;
+    esac
+
+# Remove locally installed binary, desktop entry, and icons under ~/.local
+[group('build')]
+uninstall-local:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin_dir="${HOME}/.local/bin"
+    data_dir="${XDG_DATA_HOME:-${HOME}/.local/share}"
+    app_dir="${data_dir}/applications"
+    rm -f \
+        "${bin_dir}/iv" \
+        "${app_dir}/iv.desktop" \
+        "${data_dir}/icons/hicolor/scalable/apps/iv.svg" \
+        "${data_dir}/icons/hicolor/256x256/apps/iv.png"
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "${app_dir}" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "${data_dir}/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+    echo "Removed local iv installation from ${bin_dir} and ${data_dir}."
+
 # Type-check all targets (bin, lib, tests) without linking
 [group('build')]
 check:

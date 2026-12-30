@@ -80,6 +80,10 @@ cargo test
 
 # Optional: install onto PATH (~/.cargo/bin/iv)
 cargo install --path .
+
+# Optional: install binary, icon, and desktop entry under ~/.local (requires `just`)
+just install-local
+just uninstall-local
 ```
 
 ### CLI Usage

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=iv
+GenericName=Photo Culling & Finishing
+Comment=Fast, minimalist, keyboard-first photo culling and light non-destructive finishing
+TryExec=iv
+Exec=iv -f %f
+Icon=iv
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+Keywords=photo;image;cull;raw;jpeg;gallery;viewer;
+MimeType=image/jpeg;image/webp;image/x-fuji-raf;image/x-adobe-dng;image/x-sony-arw;image/x-canon-cr2;image/x-canon-cr3;image/x-nikon-nef;image/x-olympus-orf;image/x-panasonic-rw2;image/x-pentax-pef;image/x-samsung-srw;
+StartupNotify=false
+StartupWMClass=iv
