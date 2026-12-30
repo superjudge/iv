@@ -48,7 +48,7 @@ use crate::shoot::offline_cache::{
 };
 use crate::shoot::{
     PhotoItem, ReadOnlyGallery, Shoot, discover_shoot_galleries, open_shoot_fast,
-    reconcile_shoot_in_place, resolve_gallery_target,
+    reconcile_shoot_in_place, resolve_gallery_target, variant_group_badge,
 };
 
 use self::grid::{GridState, show_grid_view_with_selection};
@@ -1352,7 +1352,8 @@ impl IvApp {
                     "iv"
                 };
                 if let Some(photo) = self.active_photo() {
-                    format!("{prefix} — {folder} — {}", photo.stem)
+                    let suffix = photo.variant_suffix().unwrap_or_default();
+                    format!("{prefix} — {folder} — {}{suffix}", photo.stem)
                 } else {
                     format!("{prefix} — {folder}")
                 }
@@ -1494,6 +1495,20 @@ impl IvApp {
         let pending_exec = self.session.execute_pending_count();
         let execute_in_flight = self.session.active_shoot_executing();
         let status_msg = self.session.status_message();
+        let variant_badge = if !self.session.ingest_open() && !self.session.is_gallery_open() {
+            if let (Some(photos), Some(idx)) =
+                (self.session.active_photos(), self.session.active_idx())
+            {
+                variant_group_badge(photos, idx).map(|(pos, total, vid)| match vid {
+                    Some(id) => format!("{pos}/{total} · _{id:02}"),
+                    None => format!("{pos}/{total}"),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let bar_action = show_status_bar(
             ui,
@@ -1516,6 +1531,7 @@ impl IvApp {
                 peeking_original,
                 read_only: self.session.is_view_read_only(),
                 gallery_label: self.session.active_gallery_rel_path(),
+                variant_badge: variant_badge.as_deref(),
             },
         );
         match bar_action {

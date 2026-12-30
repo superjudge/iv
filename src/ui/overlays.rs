@@ -1257,6 +1257,7 @@ pub struct StatusBarState<'a> {
     pub peeking_original: bool,
     pub read_only: bool,
     pub gallery_label: Option<&'a str>,
+    pub variant_badge: Option<&'a str>,
 }
 
 /// Renders the slim bottom status bar or active `:` command prompt.
@@ -1280,6 +1281,7 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
         peeking_original,
         read_only,
         gallery_label,
+        variant_badge,
     } = *state;
     let mut action = StatusBarAction::None;
 
@@ -1438,6 +1440,27 @@ pub fn show_status_bar(ui: &mut egui::Ui, state: &StatusBarState<'_>) -> StatusB
                                 .size(12.0)
                                 .color(Color32::WHITE),
                         );
+
+                        if gallery_label.is_none()
+                            && let Some(vb) = variant_badge
+                        {
+                            Frame::NONE
+                                .fill(PILL_ACTIVE_BG)
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(5, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(vb)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(Color32::WHITE),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Variant copy (<leader>vd duplicate · <leader>vo original · <leader>vx delete)",
+                                );
+                        }
 
                         if gallery_label.is_none() {
                             let (mark_text, mark_bg) = mark_badge_style(photo.mark);
@@ -2016,6 +2039,7 @@ mod tests {
                         peeking_original: false,
                         read_only: false,
                         gallery_label: None,
+                        variant_badge: None,
                     },
                 );
                 let _ = show_help_modal(ui.ctx(), &router);
@@ -2094,6 +2118,7 @@ mod tests {
                             peeking_original: peeking,
                             read_only: false,
                             gallery_label: None,
+                            variant_badge: Some("2/3 · _01"),
                         },
                     );
                 });
@@ -2112,6 +2137,10 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("+0.40 EV · B 8 / W 246")),
             "expected inline edit summary in status bar, got: {edited_texts:?}"
+        );
+        assert!(
+            edited_texts.iter().any(|t| t == "2/3 · _01"),
+            "expected variant badge in status bar, got: {edited_texts:?}"
         );
 
         let peek_texts = run_bar(true);

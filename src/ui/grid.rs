@@ -9,18 +9,58 @@ use super::theme::{
 };
 use crate::decode::DecodedImage;
 use crate::decode::cache::DecodeCache;
-use crate::model::rotated_dims;
-use crate::shoot::PhotoItem;
+use crate::model::{EditParams, rotated_dims};
+use crate::shoot::{PhotoItem, variant_group_badge};
 
 const TARGET_CELL_WIDTH: f32 = 220.0;
 const CELL_SPACING: f32 = 12.0;
 pub(crate) const THUMB_REQUEST_EDGE: u32 = 320;
 const CELL_FOOTER_HEIGHT: f32 = 26.0;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct GridThumbKey {
+    path: PathBuf,
+    rotate_90: u8,
+    straighten_bits: u32,
+    crop_bits: [u32; 4],
+    exposure_bits: u32,
+    black_bits: u32,
+    white_bits: u32,
+}
+
+impl GridThumbKey {
+    fn new(path: PathBuf, edit: &EditParams) -> Self {
+        Self {
+            path,
+            rotate_90: edit.rotate_90 % 4,
+            straighten_bits: edit.straighten_deg.to_bits(),
+            crop_bits: [
+                edit.crop.cx.to_bits(),
+                edit.crop.cy.to_bits(),
+                edit.crop.w.to_bits(),
+                edit.crop.h.to_bits(),
+            ],
+            exposure_bits: edit.exposure_ev.to_bits(),
+            black_bits: edit.black_point.to_bits(),
+            white_bits: edit.white_point.to_bits(),
+        }
+    }
+}
+
+/// Renders a decoded grid thumbnail with `edit` applied (fast path when `edit` is identity).
+pub(crate) fn render_grid_thumbnail(thumb: &DecodedImage, edit: &EditParams) -> egui::ColorImage {
+    if edit.is_identity() {
+        decoded_to_color_image(thumb, 0)
+    } else {
+        let rendered = crate::export::render_to_rgba(thumb, edit, THUMB_REQUEST_EDGE);
+        decoded_to_color_image(&rendered, 0)
+    }
+}
+
 /// Cached egui texture handles for grid thumbnails.
 #[derive(Default)]
 pub struct GridState {
-    textures: HashMap<(PathBuf, u8), TextureHandle>,
+    textures: HashMap<GridThumbKey, TextureHandle>,
 }
 
 impl GridState {
@@ -221,15 +261,14 @@ pub fn show_grid_view_with_selection(
                                 vec2(cell_w - 8.0, thumb_h - 6.0),
                             );
 
-                            let rot = photo.edit.rotate_90 % 4;
                             if let Some(path) = photo.display_path() {
-                                let tex_key = (path.to_path_buf(), rot);
+                                let tex_key = GridThumbKey::new(path.to_path_buf(), &photo.edit);
                                 let mut thumb_failed = false;
                                 if !state.textures.contains_key(&tex_key) {
                                     if let Some(thumb) = decode_cache.get_thumbnail(path) {
-                                        let color_img = decoded_to_color_image(&thumb, rot);
+                                        let color_img = render_grid_thumbnail(&thumb, &photo.edit);
                                         let tex = ui.ctx().load_texture(
-                                            format!("thumb:{}:{}", path.display(), rot),
+                                            format!("thumb:{}:{}", path.display(), photo.key),
                                             color_img,
                                             egui::TextureOptions::LINEAR,
                                         );
@@ -317,12 +356,21 @@ pub fn show_grid_view_with_selection(
                                 ui.painter().circle_filled(dot_center, 5.0, dot_color);
                             }
 
-                            // Footer: stem + RAW/edited indicator
+                            // Footer: stem + optional variant badge + RAW/edited indicator
                             let footer_y = thumb_box.bottom() + 11.0;
+                            let footer_label = match variant_group_badge(photos, photo_idx) {
+                                Some((pos, total, Some(vid))) => {
+                                    format!("{} _{vid:02} [{pos}/{total}]", photo.stem)
+                                }
+                                Some((pos, total, None)) => {
+                                    format!("{} [{pos}/{total}]", photo.stem)
+                                }
+                                None => photo.stem.clone(),
+                            };
                             ui.painter().text(
                                 pos2(cell_rect.left() + 8.0, footer_y),
                                 Align2::LEFT_CENTER,
-                                &photo.stem,
+                                footer_label,
                                 egui::FontId::monospace(11.5),
                                 if is_active {
                                     Color32::WHITE
@@ -399,5 +447,41 @@ mod tests {
             rotated.pixels[1],
             Color32::from_rgba_unmultiplied(0, 0, 255, 255)
         );
+    }
+
+    #[test]
+    fn render_grid_thumbnail_applies_crop_and_exposure_for_variants() {
+        let mut rgba = Vec::with_capacity(40 * 20 * 4);
+        for _y in 0..20 {
+            for x in 0..40 {
+                if x < 20 {
+                    rgba.extend_from_slice(&[200, 40, 40, 255]);
+                } else {
+                    rgba.extend_from_slice(&[40, 40, 200, 255]);
+                }
+            }
+        }
+        let img = DecodedImage {
+            width: 40,
+            height: 20,
+            rgba,
+        };
+        let identity = render_grid_thumbnail(&img, &EditParams::default());
+        assert_eq!(identity.size, [40, 20]);
+
+        let cropped_edit = EditParams {
+            crop: crate::model::CropRect {
+                cx: 0.25,
+                cy: 0.5,
+                w: 0.5,
+                h: 1.0,
+            },
+            ..Default::default()
+        };
+        let cropped = render_grid_thumbnail(&img, &cropped_edit);
+        assert_eq!(cropped.size, [20, 20]);
+        // Left-half crop should be mostly red.
+        let center = cropped.pixels[10 * 20 + 10];
+        assert!(center.r() > center.b(), "expected red crop, got {center:?}");
     }
 }

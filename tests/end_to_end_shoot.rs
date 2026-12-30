@@ -1294,3 +1294,136 @@ fn headless_iv_app_opens_delivered_only_shoot_and_direct_gallery_path() {
     app_direct.apply_action(Action::SwitchGallery(GalleryTarget::Shoot));
     assert!(app_direct.active_gallery_rel_path().is_none());
 }
+
+#[test]
+fn headless_iv_app_creates_edits_exports_caches_and_deletes_photo_variants() {
+    use iv::shoot::manifest::{MANIFEST_VERSION_VARIANTS, load_manifest};
+    use iv::shoot::offline_cache::load_offline_shoot;
+    use iv::ui::keymap::{Action, VariantAction};
+
+    let dir = TempDir::new().unwrap();
+    let lib = dir.path().join("lib");
+    let shoot_dir = lib.join("2026/2026-12-30-variants");
+    std::fs::create_dir_all(&shoot_dir).unwrap();
+    std::fs::write(
+        shoot_dir.join("A.JPG"),
+        make_simple_rgb_jpeg(64, 48, "2026:12:30 10:00:00"),
+    )
+    .unwrap();
+    std::fs::write(
+        shoot_dir.join("B.JPG"),
+        make_simple_rgb_jpeg(64, 48, "2026:12:30 10:05:00"),
+    )
+    .unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".into(),
+            path: lib.clone(),
+            ingest_default: false,
+        }],
+        presets: test_presets(),
+        ..Default::default()
+    };
+
+    let mut app = IvApp::new_headless(Some(shoot_dir.clone()), cfg, None, cache_path);
+    // Edit Primary A, create duplicated variant (<leader>vd) and original variant (<leader>vo).
+    app.apply_action(Action::AdjustExposure(0.4));
+    app.handle_key_event(key(" "));
+    app.handle_key_event(key("v"));
+    app.handle_key_event(key("d"));
+    assert_eq!(app.active_photo().unwrap().variant_id, Some(1));
+    assert!((app.active_photo().unwrap().edit.exposure_ev - 0.4).abs() < 1e-4);
+    app.apply_action(Action::SetAspect(AspectPreset::Ratio1x1));
+
+    app.handle_key_event(key(" "));
+    app.handle_key_event(key("v"));
+    app.handle_key_event(key("o"));
+    assert_eq!(app.active_photo().unwrap().variant_id, Some(2));
+    assert!(app.active_photo().unwrap().edit.is_identity());
+    app.apply_action(Action::SetAspect(AspectPreset::Ratio16x9));
+
+    assert_eq!(app.shoot().unwrap().photos.len(), 4);
+    assert_eq!(app.shoot().unwrap().counts().total, 2);
+
+    // Render Grid and Status Bar cleanly with variants.
+    app.apply_action(Action::ToggleGrid);
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    out.textures_delta.clear();
+    app.apply_action(Action::ToggleGrid);
+
+    // Jump to Primary A, mark Keep -> shared mark across all siblings, auto-advances to B.
+    app.apply_action(Action::JumpFirst);
+    app.apply_action(Action::SetMark(Mark::Keep));
+    assert_eq!(app.active_photo().unwrap().stem, "B");
+    assert!(
+        app.shoot().unwrap().photos[..3]
+            .iter()
+            .all(|p| p.mark == Mark::Keep)
+    );
+
+    // Execute -> moves A.JPG once, exports A, A_01, A_02 for both presets (6 exports), writes v2 manifest.
+    app.apply_action(Action::Execute);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if !app.has_active_background_jobs() && !app.job_summaries().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for execute");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(shoot_dir.join("selected/A.JPG").is_file());
+    for stem in ["A", "A_01", "A_02"] {
+        assert!(
+            shoot_dir
+                .join(format!("exported/social/{stem}.jpg"))
+                .is_file()
+        );
+        assert!(
+            shoot_dir
+                .join(format!("exported/web/{stem}.webp"))
+                .is_file()
+        );
+    }
+    let manifest = load_manifest(&shoot_dir).unwrap().unwrap();
+    assert_eq!(manifest.version, MANIFEST_VERSION_VARIANTS);
+
+    // Offline cache preserves all 3 items with distinct edits.
+    let offline = load_offline_shoot(app.offline_cache_dir(), &shoot_dir).unwrap();
+    assert_eq!(offline.photos.len(), 4);
+    assert_eq!(offline.photos[1].edit.aspect, AspectPreset::Ratio1x1);
+    assert_eq!(offline.photos[2].edit.aspect, AspectPreset::Ratio16x9);
+
+    // Primary delete is refused; deleting _01 (<leader>vx) cleans A_01 exports on next execute.
+    app.apply_action(Action::JumpFirst);
+    app.apply_action(Action::Variant(VariantAction::Delete));
+    assert_eq!(app.shoot().unwrap().photos.len(), 4);
+
+    app.apply_action(Action::MoveNext(1));
+    app.handle_key_event(key(" "));
+    app.handle_key_event(key("v"));
+    app.handle_key_event(key("x"));
+    assert_eq!(app.shoot().unwrap().photos.len(), 3);
+
+    app.apply_action(Action::Execute);
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if !app.has_active_background_jobs() && app.job_summaries().len() >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline2,
+            "timed out waiting for cleanup execute"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(shoot_dir.join("exported/social/A.jpg").is_file());
+    assert!(!shoot_dir.join("exported/social/A_01.jpg").exists());
+    assert!(!shoot_dir.join("exported/web/A_01.webp").exists());
+    assert!(shoot_dir.join("exported/social/A_02.jpg").is_file());
+}

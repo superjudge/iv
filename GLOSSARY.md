@@ -57,3 +57,13 @@ _Avoid_: Catalog, database
 **Read-Only Gallery**:
 An online-only, non-cullable image folder discovered under a **Shoot**'s `delivered/` (co-photographer or external deliveries) or `exported/` (preset or legacy exports) subtree.
 _Avoid_: Protected folder, sub-shoot, virtual album
+
+**Mark**:
+The staged culling state on a photo (`Unmarked`, `Keep`, `Reject`, `Trash`) that maps to its target **Slot** on `:execute`.
+
+**Primary**:
+The base photo entry in a **Shoot** (`<stem>.<ext>` on export). It can be edited, reset, or marked, and cannot be deleted as a **Variant**.
+
+**Variant**:
+An additional independent non-destructive edit copy of a photo (`_01`, `_02`, … on export), sharing the **Primary**'s source files, **Mark**, and physical **Slot**, with its own edits and tracked exports.
+_Avoid_: Virtual copy, duplicate file, clone
