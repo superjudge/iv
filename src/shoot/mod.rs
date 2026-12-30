@@ -23,8 +23,8 @@ use crate::decode::{ExifHeader, is_jpeg_ext, is_raw_ext, is_supported_ext, read_
 use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
 
 use self::manifest::{
-    ExportRecord, MANIFEST_FILENAME, MANIFEST_VERSION, Manifest, PhotoRecord, StaleExportRecord,
-    load_manifest, save_manifest_atomic,
+    ExportRecord, MANIFEST_FILENAME, MANIFEST_VERSION, MANIFEST_VERSION_VARIANTS, Manifest,
+    PhotoRecord, StaleExportRecord, VariantRecord, load_manifest, save_manifest_atomic,
 };
 
 const ALL_FOLDER_SLOTS: [FolderSlot; 4] = [
@@ -66,10 +66,12 @@ pub(crate) fn ensure_slot_dir_no_symlink(root: &Path, slot: FolderSlot) -> std::
 }
 
 /// Logical photo item formed by pairing case-insensitive stems across JPEG and RAW files.
+/// Additional edit **Variants** share the **Primary**'s source files, **Mark**, and **Slot**.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhotoItem {
     pub key: String,
     pub stem: String,
+    pub variant_id: Option<u32>,
     pub jpeg_path: Option<PathBuf>,
     pub raw_path: Option<PathBuf>,
     pub physical_folder: FolderSlot,
@@ -87,16 +89,56 @@ impl PhotoItem {
     pub fn display_path(&self) -> Option<&Path> {
         self.jpeg_path.as_deref().or(self.raw_path.as_deref())
     }
+
+    /// Returns `true` when this item is an additional **Variant** rather than the **Primary**.
+    pub fn is_variant(&self) -> bool {
+        self.variant_id.is_some()
+    }
+
+    /// Canonical lowercase stem key shared by a **Primary** and all of its **Variants**.
+    pub fn source_key(&self) -> &str {
+        if self.variant_id.is_some() {
+            self.key
+                .rsplit_once('#')
+                .map_or(self.key.as_str(), |(base, _)| base)
+        } else {
+            self.key.as_str()
+        }
+    }
+
+    /// Export filename suffix (`_01`, `_02`, …) for a **Variant**, or `None` for the **Primary**.
+    pub fn variant_suffix(&self) -> Option<String> {
+        self.variant_id.map(|id| format!("_{id:02}"))
+    }
+
+    /// Export filename stem (`<stem>` for **Primary**, `<stem>_{id:02}` for **Variant**).
+    pub fn export_stem(&self) -> String {
+        match self.variant_id {
+            None => self.stem.clone(),
+            Some(id) => format!("{}_{id:02}", self.stem),
+        }
+    }
 }
 
-/// Per-mark breakdown counts for a shoot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ShootCounts {
-    pub total: usize,
-    pub unhandled: usize,
-    pub kept: usize,
-    pub rejected: usize,
-    pub trashed: usize,
+/// Returns `(1_based_position, group_size, variant_id)` when `photos[idx]` belongs to a photo
+/// with at least one **Variant** (`group_size >= 2`), or `None` for single-copy photos.
+pub fn variant_group_badge(
+    photos: &[PhotoItem],
+    idx: usize,
+) -> Option<(usize, usize, Option<u32>)> {
+    let target = photos.get(idx)?;
+    let source = target.source_key();
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    for (i, p) in photos.iter().enumerate() {
+        if p.source_key() == source {
+            total += 1;
+            if i == idx {
+                pos = total;
+            }
+        }
+    }
+    (total >= 2).then_some((pos, total, target.variant_id))
 }
 
 /// Loaded and reconciled shoot directory with staged in-memory edits and marks.
@@ -107,6 +149,7 @@ pub struct Shoot {
     pub manifest_dirty: bool,
     pub had_manifest_on_disk: bool,
     pub stale_exports_to_clean: Vec<(String, String)>,
+    pub next_variant_ids: BTreeMap<String, u32>,
 }
 
 fn canonical_stem_key(stem: &str) -> String {
@@ -316,6 +359,16 @@ fn pick_candidate(
     files.into_iter().next()
 }
 
+/// Per-mark breakdown counts for a shoot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ShootCounts {
+    pub total: usize,
+    pub unhandled: usize,
+    pub kept: usize,
+    pub rejected: usize,
+    pub trashed: usize,
+}
+
 struct TrackedPhoto {
     had_jpeg: bool,
     current_folder: Option<FolderSlot>,
@@ -326,7 +379,16 @@ struct TrackedPhoto {
     exif: ExifSummary,
     edit: EditParams,
     exports: BTreeMap<String, ExportRecord>,
+    variants: Vec<VariantRecord>,
+    next_variant_id: u32,
     exif_checked: bool,
+}
+
+fn sanitize_variants(mut variants: Vec<VariantRecord>) -> Vec<VariantRecord> {
+    variants.retain(|v| v.id > 0);
+    variants.sort_by_key(|v| v.id);
+    variants.dedup_by_key(|v| v.id);
+    variants
 }
 
 fn tracked_from_manifest(manifest: Manifest) -> BTreeMap<String, TrackedPhoto> {
@@ -338,6 +400,9 @@ fn tracked_from_manifest(manifest: Manifest) -> BTreeMap<String, TrackedPhoto> {
             canonical_stem_key(&rec.stem)
         };
         if raw_key == key || !tracked.contains_key(&key) {
+            let variants = sanitize_variants(rec.variants);
+            let min_next = variants.last().map_or(1, |v| v.id.saturating_add(1));
+            let next_variant_id = rec.next_variant_id.max(min_next);
             tracked.insert(
                 key,
                 TrackedPhoto {
@@ -351,6 +416,8 @@ fn tracked_from_manifest(manifest: Manifest) -> BTreeMap<String, TrackedPhoto> {
                     exif: rec.exif,
                     edit: rec.edit,
                     exports: rec.exports,
+                    variants,
+                    next_variant_id,
                 },
             );
         }
@@ -358,24 +425,50 @@ fn tracked_from_manifest(manifest: Manifest) -> BTreeMap<String, TrackedPhoto> {
     tracked
 }
 
-fn tracked_from_shoot_photos(photos: Vec<PhotoItem>) -> BTreeMap<String, TrackedPhoto> {
-    let mut tracked = BTreeMap::new();
+fn tracked_from_shoot_photos(
+    photos: Vec<PhotoItem>,
+    next_variant_ids: &BTreeMap<String, u32>,
+) -> BTreeMap<String, TrackedPhoto> {
+    let mut tracked: BTreeMap<String, TrackedPhoto> = BTreeMap::new();
+    let mut pending_variants: BTreeMap<String, Vec<VariantRecord>> = BTreeMap::new();
     for item in photos {
-        tracked.insert(
-            item.key,
-            TrackedPhoto {
-                had_jpeg: item.jpeg_path.is_some(),
-                current_folder: Some(item.physical_folder),
-                mark: item.mark,
-                last_executed_folder: item.last_executed_folder,
-                mark_dirty: item.mark_dirty,
-                capture_time: item.capture_time,
-                exif: item.exif,
-                edit: item.edit,
-                exports: item.exports,
-                exif_checked: true,
-            },
-        );
+        if let Some(vid) = item.variant_id {
+            pending_variants
+                .entry(item.source_key().to_string())
+                .or_default()
+                .push(VariantRecord {
+                    id: vid,
+                    edit: item.edit,
+                    exports: item.exports,
+                });
+        } else {
+            let next_variant_id = next_variant_ids.get(&item.key).copied().unwrap_or(1);
+            tracked.insert(
+                item.key,
+                TrackedPhoto {
+                    had_jpeg: item.jpeg_path.is_some(),
+                    current_folder: Some(item.physical_folder),
+                    mark: item.mark,
+                    last_executed_folder: item.last_executed_folder,
+                    mark_dirty: item.mark_dirty,
+                    capture_time: item.capture_time,
+                    exif: item.exif,
+                    edit: item.edit,
+                    exports: item.exports,
+                    variants: Vec::new(),
+                    next_variant_id,
+                    exif_checked: true,
+                },
+            );
+        }
+    }
+    for (source_key, vars) in pending_variants {
+        if let Some(rec) = tracked.get_mut(&source_key) {
+            let clean = sanitize_variants(vars);
+            let min_next = clean.last().map_or(1, |v| v.id.saturating_add(1));
+            rec.next_variant_id = rec.next_variant_id.max(min_next);
+            rec.variants = clean;
+        }
     }
     tracked
 }
@@ -384,11 +477,16 @@ fn compare_photos(a: &PhotoItem, b: &PhotoItem) -> std::cmp::Ordering {
     match (a.capture_time, b.capture_time) {
         (Some(ta), Some(tb)) => ta
             .cmp(&tb)
-            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| a.source_key().cmp(b.source_key()))
+            .then_with(|| a.variant_id.cmp(&b.variant_id))
             .then_with(|| a.stem.cmp(&b.stem)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.key.cmp(&b.key).then_with(|| a.stem.cmp(&b.stem)),
+        (None, None) => a
+            .source_key()
+            .cmp(b.source_key())
+            .then_with(|| a.variant_id.cmp(&b.variant_id))
+            .then_with(|| a.stem.cmp(&b.stem)),
     }
 }
 
@@ -432,15 +530,30 @@ fn reconcile_tracked(
     discovered: BTreeMap<String, DiscoveredCandidates>,
     stale_exports_to_clean: &mut Vec<(String, String)>,
     mut pending_exif_out: Option<&mut Vec<(String, PathBuf)>>,
-) -> Vec<PhotoItem> {
+) -> (Vec<PhotoItem>, BTreeMap<String, u32>) {
     let mut photos = Vec::with_capacity(discovered.len());
-    let mut need_parallel_exif: Vec<(usize, PathBuf)> = Vec::new();
+    let mut next_variant_ids = BTreeMap::new();
+    let mut need_parallel_exif: Vec<(String, PathBuf)> = Vec::new();
 
     for (key, candidates) in discovered {
-        let item = if let Some(mut rec) = tracked.remove(&key) {
+        if let Some(mut rec) = tracked.remove(&key) {
             let Some((stem, physical_folder, jpeg_path, raw_path, mark)) =
                 resolve_pair_for_tracked(candidates, Some(&mut rec))
             else {
+                for (preset, export_rec) in rec.exports {
+                    let pair = (preset, export_rec.filename);
+                    if !stale_exports_to_clean.contains(&pair) {
+                        stale_exports_to_clean.push(pair);
+                    }
+                }
+                for var in rec.variants {
+                    for (preset, export_rec) in var.exports {
+                        let pair = (preset, export_rec.filename);
+                        if !stale_exports_to_clean.contains(&pair) {
+                            stale_exports_to_clean.push(pair);
+                        }
+                    }
+                }
                 continue;
             };
 
@@ -450,23 +563,45 @@ fn reconcile_tracked(
                 if let Some(pending) = pending_exif_out.as_deref_mut() {
                     pending.push((key.clone(), exif_path.to_path_buf()));
                 } else {
-                    need_parallel_exif.push((photos.len(), exif_path.to_path_buf()));
+                    need_parallel_exif.push((key.clone(), exif_path.to_path_buf()));
                 }
             }
 
-            PhotoItem {
-                key,
-                stem,
-                jpeg_path,
-                raw_path,
+            if rec.next_variant_id > 1 {
+                next_variant_ids.insert(key.clone(), rec.next_variant_id);
+            }
+
+            photos.push(PhotoItem {
+                key: key.clone(),
+                stem: stem.clone(),
+                variant_id: None,
+                jpeg_path: jpeg_path.clone(),
+                raw_path: raw_path.clone(),
                 physical_folder,
                 mark,
                 last_executed_folder: rec.last_executed_folder,
                 mark_dirty: rec.mark_dirty,
                 capture_time: rec.capture_time,
-                exif: rec.exif,
+                exif: rec.exif.clone(),
                 edit: rec.edit,
                 exports: rec.exports,
+            });
+            for var in rec.variants {
+                photos.push(PhotoItem {
+                    key: format!("{key}#{:02}", var.id),
+                    stem: stem.clone(),
+                    variant_id: Some(var.id),
+                    jpeg_path: jpeg_path.clone(),
+                    raw_path: raw_path.clone(),
+                    physical_folder,
+                    mark,
+                    last_executed_folder: rec.last_executed_folder,
+                    mark_dirty: rec.mark_dirty,
+                    capture_time: rec.capture_time,
+                    exif: rec.exif.clone(),
+                    edit: var.edit,
+                    exports: var.exports,
+                });
             }
         } else {
             let Some((stem, physical_folder, jpeg_path, raw_path, mark)) =
@@ -479,13 +614,14 @@ fn reconcile_tracked(
                 if let Some(pending) = pending_exif_out.as_deref_mut() {
                     pending.push((key.clone(), exif_path.to_path_buf()));
                 } else {
-                    need_parallel_exif.push((photos.len(), exif_path.to_path_buf()));
+                    need_parallel_exif.push((key.clone(), exif_path.to_path_buf()));
                 }
             }
 
-            PhotoItem {
+            photos.push(PhotoItem {
                 key,
                 stem,
+                variant_id: None,
                 jpeg_path,
                 raw_path,
                 physical_folder,
@@ -496,20 +632,19 @@ fn reconcile_tracked(
                 exif: ExifSummary::default(),
                 edit: EditParams::default(),
                 exports: BTreeMap::new(),
-            }
-        };
-        photos.push(item);
+            });
+        }
     }
 
     if !need_parallel_exif.is_empty() {
-        let headers: Vec<(usize, ExifHeader)> = need_parallel_exif
+        let headers: BTreeMap<String, ExifHeader> = need_parallel_exif
             .into_par_iter()
-            .map(|(idx, path)| (idx, read_exif_header(&path)))
+            .map(|(source_key, path)| (source_key, read_exif_header(&path)))
             .collect();
-        for (idx, header) in headers {
-            if let Some(item) = photos.get_mut(idx) {
+        for item in &mut photos {
+            if let Some(header) = headers.get(item.source_key()) {
                 item.capture_time = header.capture_time;
-                item.exif = header.summary;
+                item.exif = header.summary.clone();
             }
         }
     }
@@ -521,10 +656,18 @@ fn reconcile_tracked(
                 stale_exports_to_clean.push(pair);
             }
         }
+        for var in missing.variants {
+            for (preset, export_rec) in var.exports {
+                let pair = (preset, export_rec.filename);
+                if !stale_exports_to_clean.contains(&pair) {
+                    stale_exports_to_clean.push(pair);
+                }
+            }
+        }
     }
 
     photos.sort_by(compare_photos);
-    photos
+    (photos, next_variant_ids)
 }
 
 /// Computes `ShootCounts` quickly from directory entries and `.iv.json` without reading EXIF headers or writing disk state.
@@ -585,7 +728,8 @@ pub fn open_shoot(root: &Path) -> Result<Shoot, ShootError> {
         .unwrap_or_default();
     let tracked = manifest_opt.map(tracked_from_manifest).unwrap_or_default();
 
-    let photos = reconcile_tracked(tracked, discovered, &mut stale_exports_to_clean, None);
+    let (photos, next_variant_ids) =
+        reconcile_tracked(tracked, discovered, &mut stale_exports_to_clean, None);
 
     Ok(Shoot {
         root: root.to_path_buf(),
@@ -593,6 +737,7 @@ pub fn open_shoot(root: &Path) -> Result<Shoot, ShootError> {
         manifest_dirty: false,
         had_manifest_on_disk,
         stale_exports_to_clean,
+        next_variant_ids,
     })
 }
 
@@ -610,7 +755,7 @@ pub fn open_shoot_fast(root: &Path) -> Result<(Shoot, Vec<(String, PathBuf)>), S
     let tracked = manifest_opt.map(tracked_from_manifest).unwrap_or_default();
 
     let mut pending_exif = Vec::new();
-    let photos = reconcile_tracked(
+    let (photos, next_variant_ids) = reconcile_tracked(
         tracked,
         discovered,
         &mut stale_exports_to_clean,
@@ -624,6 +769,7 @@ pub fn open_shoot_fast(root: &Path) -> Result<(Shoot, Vec<(String, PathBuf)>), S
             manifest_dirty: false,
             had_manifest_on_disk,
             stale_exports_to_clean,
+            next_variant_ids,
         },
         pending_exif,
     ))
@@ -637,7 +783,7 @@ pub fn apply_hydrated_exif(shoot: &mut Shoot, headers: Vec<(String, ExifHeader)>
     let by_key: BTreeMap<String, ExifHeader> = headers.into_iter().collect();
     let mut updated = false;
     for photo in &mut shoot.photos {
-        let Some(header) = by_key.get(&photo.key) else {
+        let Some(header) = by_key.get(photo.source_key()) else {
             continue;
         };
         if photo.capture_time.is_none() && header.capture_time.is_some() {
@@ -660,16 +806,33 @@ pub fn apply_hydrated_exif(shoot: &mut Shoot, headers: Vec<(String, ExifHeader)>
 pub fn reconcile_shoot_in_place(shoot: &mut Shoot) -> Result<(), ShootError> {
     let discovered = scan_disk_photos(&shoot.root)?;
     let prev_photos = std::mem::take(&mut shoot.photos);
-    let tracked = tracked_from_shoot_photos(prev_photos);
-    shoot.photos = reconcile_tracked(tracked, discovered, &mut shoot.stale_exports_to_clean, None);
+    let tracked = tracked_from_shoot_photos(prev_photos, &shoot.next_variant_ids);
+    let (photos, next_variant_ids) =
+        reconcile_tracked(tracked, discovered, &mut shoot.stale_exports_to_clean, None);
+    shoot.photos = photos;
+    shoot.next_variant_ids = next_variant_ids;
     Ok(())
 }
 
 impl Shoot {
-    /// Serializes current in-memory shoot state into a `Manifest`.
+    /// Serializes current in-memory shoot state into a `Manifest` (`version: 1` when no photo has
+    /// **Variants** or variant counters, `version: 2` otherwise).
     pub fn to_manifest(&self) -> Manifest {
-        let mut photos = BTreeMap::new();
+        let mut photos: BTreeMap<String, PhotoRecord> = BTreeMap::new();
+        let mut has_variants_or_counter = false;
         for item in &self.photos {
+            if item.is_variant() {
+                continue;
+            }
+            let next_variant_id = self
+                .next_variant_ids
+                .get(&item.key)
+                .copied()
+                .filter(|&v| v > 1)
+                .unwrap_or(0);
+            if next_variant_id > 1 {
+                has_variants_or_counter = true;
+            }
             photos.insert(
                 item.key.clone(),
                 PhotoRecord {
@@ -681,8 +844,30 @@ impl Shoot {
                     exif: item.exif.clone(),
                     edit: item.edit,
                     exports: item.exports.clone(),
+                    variants: Vec::new(),
+                    next_variant_id,
                 },
             );
+        }
+        for item in &self.photos {
+            let Some(vid) = item.variant_id else {
+                continue;
+            };
+            if let Some(rec) = photos.get_mut(item.source_key()) {
+                has_variants_or_counter = true;
+                rec.variants.push(VariantRecord {
+                    id: vid,
+                    edit: item.edit,
+                    exports: item.exports.clone(),
+                });
+                let min_next = vid.saturating_add(1);
+                if rec.next_variant_id < min_next {
+                    rec.next_variant_id = min_next;
+                }
+            }
+        }
+        for rec in photos.values_mut() {
+            rec.variants.sort_by_key(|v| v.id);
         }
         let stale_exports = self
             .stale_exports_to_clean
@@ -692,20 +877,26 @@ impl Shoot {
                 filename: filename.clone(),
             })
             .collect();
+        let version = if has_variants_or_counter {
+            MANIFEST_VERSION_VARIANTS
+        } else {
+            MANIFEST_VERSION
+        };
         Manifest {
-            version: MANIFEST_VERSION,
+            version,
             photos,
             stale_exports,
         }
     }
 
-    /// Computes effective photo counts across culling marks.
+    /// Computes effective photo counts across physical photos (**Primaries** only).
     pub fn counts(&self) -> ShootCounts {
-        let mut counts = ShootCounts {
-            total: self.photos.len(),
-            ..Default::default()
-        };
+        let mut counts = ShootCounts::default();
         for photo in &self.photos {
+            if photo.is_variant() {
+                continue;
+            }
+            counts.total += 1;
             match photo.mark {
                 Mark::Unmarked => counts.unhandled += 1,
                 Mark::Keep => counts.kept += 1,
@@ -722,29 +913,105 @@ impl Shoot {
         plan::ShootPlan::summarize(self, presets).pending_count()
     }
 
-    /// Stages a culling mark change at `index`.
+    /// Stages a culling **Mark** change at `index` and mirrors it across the **Primary** and all
+    /// sibling **Variants**.
     pub fn set_mark(&mut self, index: usize, mark: Mark) {
-        let Some(photo) = self.photos.get_mut(index) else {
+        let Some(base) = self.photos.get(index) else {
             return;
         };
-        if photo.mark == mark {
+        if base.mark == mark {
             return;
         }
-        photo.mark = mark;
+        let source_key = base.source_key().to_string();
         let target = mark.target_folder();
-        let jpeg_dirty = photo
+        let jpeg_dirty = base
             .jpeg_path
             .as_deref()
             .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
-        let raw_dirty = photo
+        let raw_dirty = base
             .raw_path
             .as_deref()
             .is_some_and(|p| path_folder_slot(&self.root, p) != Some(target));
-        photo.mark_dirty = jpeg_dirty
+        let mark_dirty = jpeg_dirty
             || raw_dirty
-            || photo.physical_folder != target
-            || photo.last_executed_folder != Some(target);
+            || base.physical_folder != target
+            || base.last_executed_folder != Some(target);
+        for photo in &mut self.photos {
+            if photo.source_key() == source_key {
+                photo.mark = mark;
+                photo.mark_dirty = mark_dirty;
+            }
+        }
         self.manifest_dirty = true;
+    }
+
+    /// Creates a new **Variant** for the photo at `index`, cloning edits when `clone_edits` is
+    /// `true` or starting from identity edits when `false`. Returns the new item's index.
+    pub fn create_variant(&mut self, index: usize, clone_edits: bool) -> Option<usize> {
+        let base = self.photos.get(index)?;
+        base.jpeg_path.as_ref()?;
+        let source_key = base.source_key().to_string();
+        let max_existing = self
+            .photos
+            .iter()
+            .filter(|p| p.source_key() == source_key)
+            .filter_map(|p| p.variant_id)
+            .max()
+            .unwrap_or(0);
+        let counter = self.next_variant_ids.entry(source_key.clone()).or_insert(1);
+        let next_id = (*counter).max(max_existing.saturating_add(1));
+        *counter = next_id.saturating_add(1);
+
+        let variant = PhotoItem {
+            key: format!("{source_key}#{next_id:02}"),
+            stem: base.stem.clone(),
+            variant_id: Some(next_id),
+            jpeg_path: base.jpeg_path.clone(),
+            raw_path: base.raw_path.clone(),
+            physical_folder: base.physical_folder,
+            mark: base.mark,
+            last_executed_folder: base.last_executed_folder,
+            mark_dirty: base.mark_dirty,
+            capture_time: base.capture_time,
+            exif: base.exif.clone(),
+            edit: if clone_edits {
+                base.edit
+            } else {
+                EditParams::default()
+            },
+            exports: BTreeMap::new(),
+        };
+
+        let insert_at = self
+            .photos
+            .iter()
+            .rposition(|p| p.source_key() == source_key)
+            .map_or(self.photos.len(), |pos| pos + 1);
+        self.photos.insert(insert_at, variant);
+        self.manifest_dirty = true;
+        Some(insert_at)
+    }
+
+    /// Deletes the **Variant** at `index` and queues its tracked exports for stale cleanup.
+    /// Refuses deleting a **Primary**. Returns the fallback index to focus.
+    pub fn delete_variant(&mut self, index: usize) -> Result<usize, &'static str> {
+        let Some(item) = self.photos.get(index) else {
+            return Err("No photo selected");
+        };
+        if !item.is_variant() {
+            return Err("Primary photo cannot be deleted as a variant — use :reset or d to trash");
+        }
+        let removed = self.photos.remove(index);
+        for (preset, rec) in removed.exports {
+            let pair = (preset, rec.filename);
+            if !self.stale_exports_to_clean.contains(&pair) {
+                self.stale_exports_to_clean.push(pair);
+            }
+        }
+        self.manifest_dirty = true;
+        Ok(index
+            .saturating_sub(1)
+            .min(self.photos.len().saturating_sub(1)))
     }
 
     /// Stages non-destructive edits at `index`.
@@ -1525,5 +1792,117 @@ mod tests {
         shoot.photos[0].mark = Mark::Keep;
         shoot.set_mark(0, Mark::Unmarked);
         assert!(shoot.photos[0].mark_dirty);
+    }
+
+    #[test]
+    fn variants_create_delete_monotonic_ids_shared_mark_counts_and_manifest_version() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_jpeg(&root.join("DSCF0001_1.JPG"), None);
+
+        let mut shoot = open_shoot(root).unwrap();
+        assert_eq!(shoot.to_manifest().version, MANIFEST_VERSION);
+
+        shoot.set_edit(
+            0,
+            EditParams {
+                exposure_ev: 0.5,
+                ..Default::default()
+            },
+        );
+        // Primary delete is refused.
+        assert!(shoot.delete_variant(0).is_err());
+
+        // Duplicate clones edits; original starts unedited.
+        let v1_idx = shoot.create_variant(0, true).unwrap();
+        assert_eq!(v1_idx, 1);
+        assert_eq!(shoot.photos[v1_idx].variant_id, Some(1));
+        assert_eq!(shoot.photos[v1_idx].export_stem(), "DSCF0001_1_01");
+        assert_eq!(shoot.photos[v1_idx].edit.exposure_ev, 0.5);
+
+        let v2_idx = shoot.create_variant(0, false).unwrap();
+        assert_eq!(v2_idx, 2);
+        assert_eq!(shoot.photos[v2_idx].variant_id, Some(2));
+        assert!(shoot.photos[v2_idx].edit.is_identity());
+        assert_eq!(variant_group_badge(&shoot.photos, 0), Some((1, 3, None)));
+        assert_eq!(variant_group_badge(&shoot.photos, 1), Some((2, 3, Some(1))));
+
+        // Counts reflect physical photos only.
+        assert_eq!(shoot.counts().total, 1);
+        assert_eq!(shoot.counts().unhandled, 1);
+
+        // Shared mark propagates to all siblings.
+        shoot.set_mark(v2_idx, Mark::Keep);
+        assert!(shoot.photos.iter().all(|p| p.mark == Mark::Keep));
+        assert_eq!(shoot.counts().kept, 1);
+
+        // Save produces version 2 and reload preserves variants.
+        shoot.save_if_dirty().unwrap();
+        assert_eq!(
+            load_manifest(root).unwrap().unwrap().version,
+            MANIFEST_VERSION_VARIANTS
+        );
+        let mut reloaded = open_shoot(root).unwrap();
+        assert_eq!(reloaded.photos.len(), 3);
+        assert_eq!(reloaded.photos[1].edit.exposure_ev, 0.5);
+        assert!(reloaded.photos[2].edit.is_identity());
+
+        // Deleting variant _01 queues its exports for cleanup and does NOT reuse ID 1.
+        reloaded.photos[1].exports.insert(
+            "social".into(),
+            ExportRecord {
+                filename: "DSCF0001_1_01.jpg".into(),
+                fingerprint: "fp".into(),
+            },
+        );
+        let fallback = reloaded.delete_variant(1).unwrap();
+        assert_eq!(fallback, 0);
+        assert!(
+            reloaded
+                .stale_exports_to_clean
+                .contains(&("social".into(), "DSCF0001_1_01.jpg".into()))
+        );
+        let v3_idx = reloaded.create_variant(0, false).unwrap();
+        assert_eq!(reloaded.photos[v3_idx].variant_id, Some(3));
+        assert_eq!(reloaded.photos[v3_idx].export_stem(), "DSCF0001_1_03");
+    }
+
+    #[test]
+    fn variant_exports_queued_as_stale_when_source_photo_deleted() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_jpeg(&root.join("A.JPG"), None);
+
+        let mut shoot = open_shoot(root).unwrap();
+        let v1 = shoot.create_variant(0, true).unwrap();
+        shoot.photos[0].exports.insert(
+            "social".into(),
+            ExportRecord {
+                filename: "A.jpg".into(),
+                fingerprint: "fp0".into(),
+            },
+        );
+        shoot.photos[v1].exports.insert(
+            "social".into(),
+            ExportRecord {
+                filename: "A_01.jpg".into(),
+                fingerprint: "fp1".into(),
+            },
+        );
+        shoot.save_if_dirty().unwrap();
+
+        std::fs::remove_file(root.join("A.JPG")).unwrap();
+        let reopened = open_shoot(root).unwrap();
+        assert!(reopened.photos.is_empty());
+        assert!(
+            reopened
+                .stale_exports_to_clean
+                .contains(&("social".into(), "A.jpg".into()))
+        );
+        assert!(
+            reopened
+                .stale_exports_to_clean
+                .contains(&("social".into(), "A_01.jpg".into()))
+        );
     }
 }

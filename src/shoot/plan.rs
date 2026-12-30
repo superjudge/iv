@@ -210,18 +210,57 @@ impl PlannedMove {
     }
 
     pub(crate) fn commit_moved(&self, shoot: &mut Shoot) {
-        let photo = &mut shoot.photos[self.photo.0];
-        for file in &self.files {
-            match file.role {
-                FileRole::Jpeg => photo.jpeg_path = Some(file.dst.clone()),
-                FileRole::Raw => photo.raw_path = Some(file.dst.clone()),
-                FileRole::Sidecar => {}
+        let (jpeg_path, raw_path, source_key) = {
+            let photo = &mut shoot.photos[self.photo.0];
+            for file in &self.files {
+                match file.role {
+                    FileRole::Jpeg => photo.jpeg_path = Some(file.dst.clone()),
+                    FileRole::Raw => photo.raw_path = Some(file.dst.clone()),
+                    FileRole::Sidecar => {}
+                }
+            }
+            photo.physical_folder = self.target;
+            photo.last_executed_folder = Some(self.target);
+            photo.mark_dirty = false;
+            (
+                photo.jpeg_path.clone(),
+                photo.raw_path.clone(),
+                photo.source_key().to_string(),
+            )
+        };
+        for sibling in &mut shoot.photos {
+            if sibling.is_variant() && sibling.source_key() == source_key {
+                sibling.jpeg_path = jpeg_path.clone();
+                sibling.raw_path = raw_path.clone();
+                sibling.physical_folder = self.target;
+                sibling.last_executed_folder = Some(self.target);
+                sibling.mark_dirty = false;
             }
         }
-        photo.physical_folder = self.target;
-        photo.last_executed_folder = Some(self.target);
-        photo.mark_dirty = false;
         shoot.manifest_dirty = true;
+    }
+
+    pub(crate) fn sync_variant_siblings(&self, shoot: &mut Shoot) {
+        let (source_key, jpeg_path, raw_path, physical_folder, last_executed_folder, mark_dirty) = {
+            let p = &shoot.photos[self.photo.0];
+            (
+                p.source_key().to_string(),
+                p.jpeg_path.clone(),
+                p.raw_path.clone(),
+                p.physical_folder,
+                p.last_executed_folder,
+                p.mark_dirty,
+            )
+        };
+        for sibling in &mut shoot.photos {
+            if sibling.is_variant() && sibling.source_key() == source_key {
+                sibling.jpeg_path = jpeg_path.clone();
+                sibling.raw_path = raw_path.clone();
+                sibling.physical_folder = physical_folder;
+                sibling.last_executed_folder = last_executed_folder;
+                sibling.mark_dirty = mark_dirty;
+            }
+        }
     }
 
     pub(crate) fn rollback_target_mut<'a>(
@@ -269,10 +308,20 @@ impl MovePlan {
         shoot: &mut Shoot,
     ) -> (Vec<PlannedMove>, Vec<MoveConflict>, Vec<PlanRefusal>) {
         for (photo_ref, target) in self.in_place {
-            let photo = &mut shoot.photos[photo_ref.0];
-            photo.physical_folder = target;
-            photo.last_executed_folder = Some(target);
-            photo.mark_dirty = false;
+            let source_key = {
+                let photo = &mut shoot.photos[photo_ref.0];
+                photo.physical_folder = target;
+                photo.last_executed_folder = Some(target);
+                photo.mark_dirty = false;
+                photo.source_key().to_string()
+            };
+            for sibling in &mut shoot.photos {
+                if sibling.is_variant() && sibling.source_key() == source_key {
+                    sibling.physical_folder = target;
+                    sibling.last_executed_folder = Some(target);
+                    sibling.mark_dirty = false;
+                }
+            }
             shoot.manifest_dirty = true;
         }
         (self.ops, self.conflicts, self.refusals)
@@ -383,6 +432,11 @@ pub(crate) enum PlanRefusal {
         preset_name: String,
         detail: String,
     },
+    ExportFilenameCollision {
+        stem: String,
+        preset_name: String,
+        filename: String,
+    },
 }
 
 impl fmt::Display for PlanRefusal {
@@ -445,6 +499,14 @@ impl fmt::Display for PlanRefusal {
             } => write!(
                 f,
                 "failed to fingerprint '{stem}' ({preset_name}): {detail}"
+            ),
+            Self::ExportFilenameCollision {
+                stem,
+                preset_name,
+                filename,
+            } => write!(
+                f,
+                "refusing variant export '{stem}' ({preset_name}): filename '{filename}' collides with another photo"
             ),
         }
     }
@@ -519,6 +581,9 @@ impl ShootPlan {
         let mut slot_indexes: HashMap<FolderSlot, SlotSidecarIndex> = HashMap::new();
         let mut plan = MovePlan::default();
         for (idx, photo) in shoot.photos.iter().enumerate() {
+            if photo.is_variant() {
+                continue;
+            }
             let target = photo.mark.target_folder();
             let target_dir = slot_dir(&shoot.root, target);
             let mut files = Vec::with_capacity(2);
@@ -741,6 +806,19 @@ impl ShootPlan {
             return Ok(plan);
         }
 
+        // Pre-claim kept JPEG Primary export filenames so a real photo's stem always wins over a
+        // colliding Variant suffix (e.g. real `DSCF0001_01.JPG` vs Variant `_01` of `DSCF0001.JPG`).
+        let mut claimed_targets: HashSet<(String, String)> = HashSet::new();
+        for photo in &shoot.photos {
+            if photo.is_variant() || photo.mark != Mark::Keep || photo.jpeg_path.is_none() {
+                continue;
+            }
+            for &preset in &enabled_presets {
+                let filename = export_filename(&photo.stem, preset.format);
+                claimed_targets.insert((preset.name.to_lowercase(), filename.to_lowercase()));
+            }
+        }
+
         for (idx, photo) in shoot.photos.iter().enumerate() {
             if photo.mark != Mark::Keep {
                 continue;
@@ -748,15 +826,27 @@ impl ShootPlan {
             let Some(src_jpeg) = photo.jpeg_path.as_deref() else {
                 continue;
             };
+            let export_stem = photo.export_stem();
 
             for &preset in &enabled_presets {
-                let expected_filename = export_filename(&photo.stem, preset.format);
+                let expected_filename = export_filename(&export_stem, preset.format);
+                if photo.is_variant()
+                    && !claimed_targets
+                        .insert((preset.name.to_lowercase(), expected_filename.to_lowercase()))
+                {
+                    plan.refusals.push(PlanRefusal::ExportFilenameCollision {
+                        stem: export_stem.clone(),
+                        preset_name: preset.name.clone(),
+                        filename: expected_filename,
+                    });
+                    continue;
+                }
                 let old_filename = photo.exports.get(&preset.name).and_then(|rec| {
                     (rec.filename != expected_filename).then(|| rec.filename.clone())
                 });
                 if let Some(refusal) = validate_export_target(
                     &shoot.root,
-                    Some(&photo.stem),
+                    Some(&export_stem),
                     &preset.name,
                     &expected_filename,
                     &mut symlink_check,
@@ -767,7 +857,7 @@ impl ShootPlan {
                 if let Some(ref old_name) = old_filename
                     && let Some(refusal) = validate_export_target(
                         &shoot.root,
-                        Some(&photo.stem),
+                        Some(&export_stem),
                         &preset.name,
                         old_name,
                         &mut symlink_check,
@@ -782,7 +872,7 @@ impl ShootPlan {
                     Err(err) if is_fatal_storage_error(&shoot.root, &err) => return Err(err),
                     Err(err) => {
                         plan.refusals.push(PlanRefusal::FingerprintError {
-                            stem: photo.stem.clone(),
+                            stem: export_stem.clone(),
                             preset_name: preset.name.clone(),
                             detail: err.to_string(),
                         });
@@ -809,7 +899,7 @@ impl ShootPlan {
                     edit: photo.edit,
                     preset: preset.clone(),
                     out_dir,
-                    stem: photo.stem.clone(),
+                    stem: export_stem.clone(),
                     fingerprint,
                     superseded_path,
                 });
@@ -1594,5 +1684,33 @@ mod tests {
                 "2026.01.01_shot.xmp",
             ]
         );
+    }
+
+    #[test]
+    fn plan_exports_refuses_variant_filename_colliding_with_real_primary_photo() {
+        use crate::test_fixtures::sample_presets;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_jpeg(&root.join("selected/A.JPG"));
+        write_jpeg(&root.join("selected/A_01.JPG"));
+
+        let mut presets = sample_presets();
+        presets[0].enabled = true; // social (jpeg)
+        presets[1].enabled = false;
+
+        let mut shoot = open_shoot(root).unwrap();
+        let a_idx = shoot.photos.iter().position(|p| p.stem == "A").unwrap();
+        let _ = shoot.create_variant(a_idx, false).unwrap();
+
+        let plan = ShootPlan::plan_exports(&shoot, &presets).unwrap();
+        let exported_stems: Vec<&str> = plan.ops.iter().map(|op| op.stem.as_str()).collect();
+        assert_eq!(exported_stems, vec!["A", "A_01"]);
+        assert_eq!(plan.refusals.len(), 1);
+        assert!(matches!(
+            &plan.refusals[0],
+            PlanRefusal::ExportFilenameCollision { stem, filename, .. }
+                if stem == "A_01" && filename == "A_01.jpg"
+        ));
     }
 }

@@ -539,6 +539,7 @@ impl UiSession {
                         PhotoItem {
                             key: item.id.clone(),
                             stem: item.stem.clone(),
+                            variant_id: None,
                             jpeg_path: item.jpeg.as_ref().map(|f| f.path.clone()),
                             raw_path: item.raw.as_ref().map(|f| f.path.clone()),
                             physical_folder: FolderSlot::Root,

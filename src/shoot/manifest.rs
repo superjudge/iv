@@ -8,14 +8,31 @@ use crate::model::{EditParams, ExifSummary, FolderSlot, Mark};
 
 use super::ShootError;
 
-/// Current `.iv.json` manifest schema version.
+/// Current `.iv.json` manifest schema version for shoots without variants.
 pub const MANIFEST_VERSION: u32 = 1;
+
+/// `.iv.json` manifest schema version written when a shoot contains **Variants** or variant counters.
+pub const MANIFEST_VERSION_VARIANTS: u32 = 2;
 
 /// Filename of the per-shoot hidden manifest in the shoot root directory.
 pub const MANIFEST_FILENAME: &str = ".iv.json";
 
 fn default_manifest_version() -> u32 {
     MANIFEST_VERSION
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Persisted metadata for an additional independent edit **Variant** of a photo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VariantRecord {
+    pub id: u32,
+    #[serde(default)]
+    pub edit: EditParams,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exports: BTreeMap<String, ExportRecord>,
 }
 
 /// Persisted metadata about a single rendered export file for a preset.
@@ -45,6 +62,10 @@ pub struct PhotoRecord {
     pub exif: ExifSummary,
     pub edit: EditParams,
     pub exports: BTreeMap<String, ExportRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<VariantRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub next_variant_id: u32,
 }
 
 /// Hidden per-shoot manifest stored at `<shoot_root>/.iv.json`.
@@ -78,7 +99,7 @@ pub fn load_manifest(shoot_root: &Path) -> Result<Option<Manifest>, ShootError> 
     };
 
     let manifest: Manifest = serde_json::from_str(&raw)?;
-    if manifest.version != MANIFEST_VERSION {
+    if manifest.version != MANIFEST_VERSION && manifest.version != MANIFEST_VERSION_VARIANTS {
         return Err(ShootError::UnsupportedManifestVersion(manifest.version));
     }
     Ok(Some(manifest))
@@ -157,6 +178,8 @@ mod tests {
                     ..Default::default()
                 },
                 exports,
+                variants: Vec::new(),
+                next_variant_id: 0,
             },
         );
         let manifest = Manifest {
@@ -202,5 +225,51 @@ mod tests {
         assert_eq!(rec.exif, ExifSummary::default());
         assert_eq!(rec.edit, EditParams::default());
         assert!(rec.exports.is_empty());
+        assert!(rec.variants.is_empty());
+        assert_eq!(rec.next_variant_id, 0);
+    }
+
+    #[test]
+    fn manifest_v2_roundtrips_variants_and_next_variant_id() {
+        let dir = TempDir::new().unwrap();
+        let mut photos = BTreeMap::new();
+        let mut var_exports = BTreeMap::new();
+        var_exports.insert(
+            "social".to_string(),
+            ExportRecord {
+                filename: "DSCF0001_01.jpg".to_string(),
+                fingerprint: "abc123".to_string(),
+            },
+        );
+        photos.insert(
+            "dscf0001".to_string(),
+            PhotoRecord {
+                stem: "DSCF0001".to_string(),
+                mark: Mark::Keep,
+                last_executed_folder: Some(FolderSlot::Selected),
+                variants: vec![VariantRecord {
+                    id: 1,
+                    edit: EditParams {
+                        exposure_ev: 0.75,
+                        ..Default::default()
+                    },
+                    exports: var_exports,
+                }],
+                next_variant_id: 2,
+                ..Default::default()
+            },
+        );
+        let manifest = Manifest {
+            version: MANIFEST_VERSION_VARIANTS,
+            photos,
+            stale_exports: Vec::new(),
+        };
+        save_manifest_atomic(dir.path(), &manifest).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(MANIFEST_FILENAME)).unwrap();
+        assert!(raw.contains("\"version\": 2"));
+        assert!(raw.contains("\"next_variant_id\": 2"));
+
+        let loaded = load_manifest(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded, manifest);
     }
 }

@@ -129,6 +129,7 @@ fn build_gallery_photo(path: PathBuf, name_str: &str) -> Option<PhotoItem> {
     Some(PhotoItem {
         key: name_str.to_lowercase(),
         stem,
+        variant_id: None,
         jpeg_path,
         raw_path,
         physical_folder: FolderSlot::Root,

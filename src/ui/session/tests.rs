@@ -43,6 +43,7 @@ fn make_photo(stem: &str, has_jpeg: bool, mark: Mark, edit: EditParams) -> Photo
     PhotoItem {
         key: stem.to_lowercase(),
         stem: stem.to_string(),
+        variant_id: None,
         jpeg_path: has_jpeg.then(|| PathBuf::from(format!("/shoot/{stem}.JPG"))),
         raw_path: Some(PathBuf::from(format!("/shoot/{stem}.RAF"))),
         physical_folder: FolderSlot::Root,
@@ -63,6 +64,7 @@ fn make_shoot(photos: Vec<PhotoItem>) -> Shoot {
         manifest_dirty: false,
         had_manifest_on_disk: false,
         stale_exports_to_clean: Vec::new(),
+        next_variant_ids: BTreeMap::new(),
     }
 }
 
@@ -1151,6 +1153,7 @@ fn adopt_execute_completion_enforces_cr0003_inv9_and_edge10_rules() {
                 manifest_dirty: false,
                 had_manifest_on_disk: false,
                 stale_exports_to_clean: Vec::new(),
+                next_variant_ids: BTreeMap::new(),
             },
             error: "panic".into(),
             root_accessible: true,
@@ -1267,6 +1270,7 @@ fn adopt_empty_shoot_from_crop_mode_resets_to_normal_mode() {
         manifest_dirty: false,
         had_manifest_on_disk: false,
         stale_exports_to_clean: Vec::new(),
+        next_variant_ids: BTreeMap::new(),
     };
     s.adopt_opened_shoot(empty, None, false);
     assert!(s.active_photo().is_none());

@@ -1170,6 +1170,7 @@ mod tests {
             manifest_dirty: false,
             had_manifest_on_disk: false,
             stale_exports_to_clean: Vec::new(),
+            next_variant_ids: std::collections::BTreeMap::new(),
         }
     }
 

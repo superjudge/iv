@@ -836,6 +836,7 @@ fn gpu_shader_renders_live_edits_on_cached_offline_webp_preview() {
         photos: vec![PhotoItem {
             key: "img".into(),
             stem: "IMG".into(),
+            variant_id: None,
             jpeg_path: Some(jpg_path),
             raw_path: None,
             physical_folder: FolderSlot::Selected,
@@ -850,6 +851,7 @@ fn gpu_shader_renders_live_edits_on_cached_offline_webp_preview() {
         manifest_dirty: false,
         had_manifest_on_disk: false,
         stale_exports_to_clean: Vec::new(),
+        next_variant_ids: BTreeMap::new(),
     };
 
     let stats = cache_shoot_previews(&cache_dir, Some(tmp.path()), &shoot, None);

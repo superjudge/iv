@@ -258,6 +258,7 @@ fn run_moves(
                         manifest_dirty,
                         move_file_no_overwrite,
                     );
+                    op.sync_variant_siblings(shoot);
                     summary.conflicts.push(ExecuteConflict {
                         stem: op.stem().to_owned(),
                         reason: format!("destination already exists: {}", item.dst.display()),
@@ -282,6 +283,7 @@ fn run_moves(
                             moved_file_tuples(&moved),
                             manifest_dirty,
                         );
+                        op.sync_variant_siblings(shoot);
                         return Err(err);
                     }
                     let rb_fatal = apply_pair_rollback(
@@ -292,6 +294,7 @@ fn run_moves(
                         manifest_dirty,
                         move_file_no_overwrite,
                     );
+                    op.sync_variant_siblings(shoot);
                     if let Some(fatal) = rb_fatal {
                         return Err(fatal);
                     }
@@ -1389,5 +1392,65 @@ mod tests {
         );
         assert!(shoot.photos[0].mark_dirty);
         assert!(shoot.manifest_dirty);
+    }
+
+    #[test]
+    fn execute_moves_primary_once_exports_variants_and_cleans_deleted_variant_export() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        write_test_jpeg(&root.join("A.JPG"), 120);
+        write_dummy_raw(&root.join("A.RAF"));
+
+        let presets = test_presets();
+        let mut shoot = open_shoot(root).unwrap();
+        shoot.set_edit(
+            0,
+            EditParams {
+                exposure_ev: 0.4,
+                ..Default::default()
+            },
+        );
+        let v1 = shoot.create_variant(0, true).unwrap();
+        let v2 = shoot.create_variant(0, false).unwrap();
+        shoot.set_edit(
+            v2,
+            EditParams {
+                rotate_90: 1,
+                ..Default::default()
+            },
+        );
+        shoot.set_mark(0, Mark::Keep);
+
+        let s1 = execute_shoot(&mut shoot, &presets, None).unwrap();
+        assert_eq!(s1.moved, 1);
+        assert_eq!(s1.exported, 3);
+        assert!(s1.conflicts.is_empty());
+        assert!(s1.errors.is_empty());
+        assert!(root.join("selected/A.JPG").is_file());
+        assert!(root.join("selected/A.RAF").is_file());
+        assert!(root.join("exported/social/A.jpg").is_file());
+        assert!(root.join("exported/social/A_01.jpg").is_file());
+        assert!(root.join("exported/social/A_02.jpg").is_file());
+        for p in &shoot.photos {
+            assert_eq!(p.physical_folder, FolderSlot::Selected);
+            assert_eq!(
+                p.jpeg_path.as_deref(),
+                Some(root.join("selected/A.JPG").as_path())
+            );
+        }
+
+        // Idempotent second run.
+        let s2 = execute_shoot(&mut shoot, &presets, None).unwrap();
+        assert_eq!(s2.moved, 0);
+        assert_eq!(s2.exported, 0);
+        assert_eq!(s2.skipped, 3);
+
+        // Delete variant _01 and re-execute -> removes only A_01.jpg.
+        shoot.delete_variant(v1).unwrap();
+        let s3 = execute_shoot(&mut shoot, &presets, None).unwrap();
+        assert_eq!(s3.removed_exports, 1);
+        assert!(root.join("exported/social/A.jpg").is_file());
+        assert!(!root.join("exported/social/A_01.jpg").exists());
+        assert!(root.join("exported/social/A_02.jpg").is_file());
     }
 }

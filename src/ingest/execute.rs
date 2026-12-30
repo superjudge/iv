@@ -271,6 +271,8 @@ pub fn execute_ingest_with_history(
                                         exif: item.exif.clone(),
                                         edit: item.edit,
                                         exports: BTreeMap::new(),
+                                        variants: Vec::new(),
+                                        next_variant_id: 0,
                                     },
                                 );
                             }

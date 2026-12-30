@@ -579,6 +579,7 @@ pub fn load_offline_shoot(cache_dir: &Path, shoot_root: &Path) -> Option<Shoot> 
         photos.push(PhotoItem {
             key: entry.key,
             stem: entry.stem,
+            variant_id: None,
             jpeg_path,
             raw_path,
             physical_folder: entry.physical_folder,
@@ -602,6 +603,7 @@ pub fn load_offline_shoot(cache_dir: &Path, shoot_root: &Path) -> Option<Shoot> 
         manifest_dirty: false,
         had_manifest_on_disk: false,
         stale_exports_to_clean: Vec::new(),
+        next_variant_ids: BTreeMap::new(),
     })
 }
 
@@ -877,6 +879,7 @@ mod tests {
                 PhotoItem {
                     key: "big".into(),
                     stem: "BIG".into(),
+                    variant_id: None,
                     jpeg_path: Some(jpg_path),
                     raw_path: None,
                     physical_folder: FolderSlot::Selected,
@@ -898,6 +901,7 @@ mod tests {
                 PhotoItem {
                     key: "rawonly".into(),
                     stem: "RAWONLY".into(),
+                    variant_id: None,
                     jpeg_path: None,
                     raw_path: Some(raf_path),
                     physical_folder: FolderSlot::Root,
@@ -913,6 +917,7 @@ mod tests {
             manifest_dirty: false,
             had_manifest_on_disk: false,
             stale_exports_to_clean: Vec::new(),
+            next_variant_ids: BTreeMap::new(),
         };
 
         let stats1 = cache_shoot_previews(&cache_dir, Some(tmp.path()), &shoot, None);

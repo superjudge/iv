@@ -2048,6 +2048,7 @@ mod tests {
         let photo = PhotoItem {
             key: "IMG_1".to_string(),
             stem: "IMG_1".to_string(),
+            variant_id: None,
             jpeg_path: Some(PathBuf::from("IMG_1.JPG")),
             raw_path: None,
             physical_folder: FolderSlot::Root,
