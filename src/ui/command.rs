@@ -37,6 +37,14 @@ pub enum GalleryTarget {
     Named(String),
 }
 
+/// Action on an independent edit **Variant** of the active photo inside a **Shoot**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariantAction {
+    Duplicate,
+    NewFromOriginal,
+    Delete,
+}
+
 /// High-level semantic action shared by keybindings, `:` commands, and UI buttons.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -69,6 +77,7 @@ pub enum Action {
     SetFilter(Filter),
     CycleFilter,
     SwitchGallery(GalleryTarget),
+    Variant(VariantAction),
     RotateCw,
     RotateCcw,
     AdjustExposure(f32),
@@ -147,6 +156,9 @@ impl Action {
             Action::SwitchGallery(GalleryTarget::Next) => ":gallery next".to_string(),
             Action::SwitchGallery(GalleryTarget::Prev) => ":gallery prev".to_string(),
             Action::SwitchGallery(GalleryTarget::Named(name)) => format!(":gallery {name}"),
+            Action::Variant(VariantAction::Duplicate) => ":variant duplicate".to_string(),
+            Action::Variant(VariantAction::NewFromOriginal) => ":variant original".to_string(),
+            Action::Variant(VariantAction::Delete) => ":variant delete".to_string(),
             Action::RotateCw => ":rotate cw".to_string(),
             Action::RotateCcw => ":rotate ccw".to_string(),
             Action::AdjustExposure(ev) => format!(":exposure {ev:+.1}"),
@@ -229,6 +241,11 @@ impl Action {
             Action::SetFilter(Filter::Trash) => "Show trashed photos",
             Action::CycleFilter => "Cycle gallery filter",
             Action::SwitchGallery(_) => "Switch between Shoot and Read-Only Galleries",
+            Action::Variant(VariantAction::Duplicate) => "Duplicate active edit as a new Variant",
+            Action::Variant(VariantAction::NewFromOriginal) => {
+                "Create a new unedited Variant from the original"
+            }
+            Action::Variant(VariantAction::Delete) => "Delete the active Variant (keeps Primary)",
             Action::RotateCw => "Rotate 90° clockwise",
             Action::RotateCcw => "Rotate 90° counter-clockwise",
             Action::AdjustExposure(ev) if *ev >= 0.0 => "Increase exposure",
@@ -531,6 +548,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &["gal"],
         usage: ":gallery [shoot|next|prev|<name>]",
         description: "Switch between Shoot and Read-Only Galleries",
+    },
+    CommandSpec {
+        name: "variant",
+        aliases: &["var"],
+        usage: ":variant [duplicate|original|delete]",
+        description: "Duplicate, create from original, or delete an edit Variant",
     },
     CommandSpec {
         name: "select",
@@ -887,6 +910,30 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
                 )))
             }
         }
+        "variant" | "var" => {
+            if rest.is_empty()
+                || rest.eq_ignore_ascii_case("duplicate")
+                || rest.eq_ignore_ascii_case("dup")
+                || rest.eq_ignore_ascii_case("clone")
+                || rest.eq_ignore_ascii_case("copy")
+            {
+                Ok(Action::Variant(VariantAction::Duplicate))
+            } else if rest.eq_ignore_ascii_case("original")
+                || rest.eq_ignore_ascii_case("orig")
+                || rest.eq_ignore_ascii_case("new")
+                || rest.eq_ignore_ascii_case("blank")
+            {
+                Ok(Action::Variant(VariantAction::NewFromOriginal))
+            } else if rest.eq_ignore_ascii_case("delete")
+                || rest.eq_ignore_ascii_case("del")
+                || rest.eq_ignore_ascii_case("rm")
+                || rest.eq_ignore_ascii_case("remove")
+            {
+                Ok(Action::Variant(VariantAction::Delete))
+            } else {
+                Err("Usage: variant [duplicate|original|delete]".to_string())
+            }
+        }
         "select" => {
             if rest.is_empty() || rest.eq_ignore_ascii_case("toggle") {
                 Ok(Action::ToggleSelect)
@@ -966,6 +1013,7 @@ pub fn complete_command(prefix: &str) -> Vec<String> {
             ),
             "open-selected" | "open_selected" => ("open-selected", &["keep-sidebar"]),
             "gallery" | "gal" => ("gallery", &["next", "prev", "shoot"]),
+            "variant" | "var" => ("variant", &["delete", "duplicate", "original"]),
             "select" => ("select", &["all", "clear", "range", "toggle"]),
             "named-shoot" | "named_shoot" => ("named-shoot", &["clear"]),
             _ => return Vec::new(),
@@ -1159,6 +1207,27 @@ mod tests {
             vec!["gallery next", "gallery prev", "gallery shoot"]
         );
         assert_eq!(
+            complete_command("variant "),
+            vec!["variant delete", "variant duplicate", "variant original"]
+        );
+        assert_eq!(
+            parse_command("variant"),
+            Ok(Action::Variant(VariantAction::Duplicate))
+        );
+        assert_eq!(
+            parse_command("var clone"),
+            Ok(Action::Variant(VariantAction::Duplicate))
+        );
+        assert_eq!(
+            parse_command("var blank"),
+            Ok(Action::Variant(VariantAction::NewFromOriginal))
+        );
+        assert_eq!(
+            parse_command("variant rm"),
+            Ok(Action::Variant(VariantAction::Delete))
+        );
+        assert!(parse_command("variant bogus").is_err());
+        assert_eq!(
             parse_command("gallery"),
             Ok(Action::SwitchGallery(GalleryTarget::Next))
         );
@@ -1263,6 +1332,9 @@ mod tests {
             Action::SwitchGallery(GalleryTarget::Next),
             Action::SwitchGallery(GalleryTarget::Prev),
             Action::SwitchGallery(GalleryTarget::Named("delivered/juliana".into())),
+            Action::Variant(VariantAction::Duplicate),
+            Action::Variant(VariantAction::NewFromOriginal),
+            Action::Variant(VariantAction::Delete),
             Action::RotateCw,
             Action::RotateCcw,
             Action::AdjustExposure(0.1),

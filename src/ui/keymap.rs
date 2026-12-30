@@ -4,8 +4,8 @@ use crate::config::UxConfig;
 use crate::model::Mark;
 
 pub use crate::ui::command::{
-    Action, COMMANDS, CommandSpec, Filter, GalleryTarget, command_requires_arg, complete_command,
-    parse_command,
+    Action, COMMANDS, CommandSpec, Filter, GalleryTarget, VariantAction, command_requires_arg,
+    complete_command, parse_command,
 };
 
 /// Active modal interaction state.
@@ -542,6 +542,15 @@ fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<Stri
         bind(&[leader, "r"], Action::Reload);
         bind(&[leader, "g"], Action::SwitchGallery(GalleryTarget::Next));
         bind(&[leader, "G"], Action::SwitchGallery(GalleryTarget::Prev));
+        bind(
+            &[leader, "v", "d"],
+            Action::Variant(VariantAction::Duplicate),
+        );
+        bind(
+            &[leader, "v", "o"],
+            Action::Variant(VariantAction::NewFromOriginal),
+        );
+        bind(&[leader, "v", "x"], Action::Variant(VariantAction::Delete));
         bind(&[leader, "f", "a"], Action::SetFilter(Filter::All));
         bind(&[leader, "f", "u"], Action::SetFilter(Filter::Unhandled));
         bind(&[leader, "f", "k"], Action::SetFilter(Filter::Kept));
@@ -1397,6 +1406,29 @@ s = "aspect 1:1"
                 }
             ),
             vec![Action::SwitchGallery(GalleryTarget::Prev)]
+        );
+    }
+
+    #[test]
+    fn leader_v_chords_drive_variant_actions() {
+        let mut r = KeyRouter::new(&UxConfig::default());
+        assert_eq!(r.handle_key(Mode::Normal, key(" ")), Vec::new());
+        assert_eq!(r.handle_key(Mode::Normal, key("v")), Vec::new());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("d")),
+            vec![Action::Variant(VariantAction::Duplicate)]
+        );
+        assert_eq!(r.handle_key(Mode::Normal, key(" ")), Vec::new());
+        assert_eq!(r.handle_key(Mode::Normal, key("v")), Vec::new());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("o")),
+            vec![Action::Variant(VariantAction::NewFromOriginal)]
+        );
+        assert_eq!(r.handle_key(Mode::Normal, key(" ")), Vec::new());
+        assert_eq!(r.handle_key(Mode::Normal, key("v")), Vec::new());
+        assert_eq!(
+            r.handle_key(Mode::Normal, key("x")),
+            vec![Action::Variant(VariantAction::Delete)]
         );
     }
 }

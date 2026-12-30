@@ -1077,6 +1077,9 @@ impl UiSession {
             Action::SwitchGallery(target) => {
                 self.switch_gallery(target, ctx.now, &mut effects);
             }
+            Action::Variant(variant_action) => {
+                self.handle_variant_action(variant_action, ctx.now, &mut effects);
+            }
             Action::Execute => {
                 self.request_execute(ctx.now, &mut effects);
             }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::super::jobs::{IngestItemQueueState, ShootCacheSummary};
-use super::super::keymap::{Action, Filter, KeyEvent, Mode};
+use super::super::keymap::{Action, Filter, KeyEvent, Mode, VariantAction};
 use super::super::sidebar_tree::SidebarTarget;
 use super::*;
 use crate::config::Config;
@@ -3195,4 +3195,104 @@ fn gallery_auto_opens_delivered_only_shoot_and_refreshes_cleanly() {
         Some("delivered/juliana/HIGHRES")
     );
     assert_eq!(s.active_photo().unwrap().key, "002.jpg");
+}
+
+#[test]
+fn variant_commands_shared_mark_auto_advance_and_guards() {
+    let shoot = make_shoot(vec![
+        make_photo(
+            "A",
+            true,
+            Mark::Unmarked,
+            EditParams {
+                exposure_ev: 0.4,
+                ..Default::default()
+            },
+        ),
+        make_photo("B", false, Mark::Unmarked, EditParams::default()),
+    ]);
+    let mut cfg = Config::default();
+    cfg.ux.auto_advance_on_mark = true;
+    let mut s = UiSession::with_shoot(cfg, shoot);
+    let ctx = t0();
+
+    // Duplicate clones edits and focuses _01.
+    let _ = s.apply_action(Action::Variant(VariantAction::Duplicate), ctx);
+    assert_eq!(s.active_idx(), Some(1));
+    assert_eq!(s.active_photo().unwrap().variant_id, Some(1));
+    assert!((s.active_photo().unwrap().edit.exposure_ev - 0.4).abs() < 1e-4);
+
+    // Editing _01 does not change Primary A.
+    let _ = s.apply_action(Action::AdjustExposure(0.3), ctx);
+    assert!((s.shoot().unwrap().photos[0].edit.exposure_ev - 0.4).abs() < 1e-4);
+    assert!((s.shoot().unwrap().photos[1].edit.exposure_ev - 0.7).abs() < 1e-4);
+
+    // Original starts unedited and focuses _02.
+    let _ = s.apply_action(Action::Variant(VariantAction::NewFromOriginal), ctx);
+    assert_eq!(s.active_idx(), Some(2));
+    assert_eq!(s.active_photo().unwrap().variant_id, Some(2));
+    assert!(s.active_photo().unwrap().edit.is_identity());
+
+    // Marking Primary A propagates to all siblings and auto-advances past _01 and _02 straight to B!
+    let _ = s.apply_action(Action::JumpFirst, ctx);
+    assert_eq!(s.active_idx(), Some(0));
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    assert_eq!(s.shoot().unwrap().photos[0].mark, Mark::Keep);
+    assert_eq!(s.shoot().unwrap().photos[1].mark, Mark::Keep);
+    assert_eq!(s.shoot().unwrap().photos[2].mark, Mark::Keep);
+    assert_eq!(s.active_photo().unwrap().stem, "B");
+
+    // RAW-only photo B rejects variant creation.
+    let _ = s.apply_action(Action::Variant(VariantAction::Duplicate), ctx);
+    assert_eq!(s.shoot().unwrap().photos.len(), 4);
+    assert!(s.status_message().unwrap_or("").contains("RAW-only"));
+
+    // Primary delete is refused; Variant delete succeeds.
+    let _ = s.apply_action(Action::JumpFirst, ctx);
+    let _ = s.apply_action(Action::Variant(VariantAction::Delete), ctx);
+    assert_eq!(s.shoot().unwrap().photos.len(), 4);
+    assert!(
+        s.status_message()
+            .unwrap_or("")
+            .contains("Primary photo cannot be deleted")
+    );
+    let _ = s.apply_action(Action::MoveNext(1), ctx);
+    let _ = s.apply_action(Action::Variant(VariantAction::Delete), ctx);
+    assert_eq!(s.shoot().unwrap().photos.len(), 3);
+    assert_eq!(s.active_idx(), Some(0));
+
+    // Lazy EXIF on Primary propagates to sibling Variant without re-requesting.
+    let (exif_key, _path) = s.take_active_exif_request().unwrap();
+    assert_eq!(exif_key, "a");
+    s.apply_active_exif(
+        &exif_key,
+        ExifHeader {
+            orientation: 1,
+            capture_time: None,
+            gps: None,
+            summary: ExifSummary {
+                make: Some("FUJIFILM".into()),
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(
+        s.shoot().unwrap().photos[1].exif.make.as_deref(),
+        Some("FUJIFILM")
+    );
+    let _ = s.apply_action(Action::MoveNext(1), ctx);
+    assert!(s.take_active_exif_request().is_none());
+
+    // Read-Only Gallery blocks variant creation/deletion.
+    let _ = s.adopt_shoot_galleries(
+        vec![make_gallery(
+            crate::shoot::GalleryKind::Delivered,
+            "delivered/juliana",
+            &["001.jpg"],
+        )],
+        None,
+    );
+    let _ = s.apply_action(Action::SwitchGallery(GalleryTarget::Next), ctx);
+    let _ = s.apply_action(Action::Variant(VariantAction::Duplicate), ctx);
+    assert_eq!(s.shoot().unwrap().photos.len(), 3);
 }

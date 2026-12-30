@@ -7,7 +7,7 @@ use crate::model::{EditParams, Mark};
 use crate::shoot::manifest::Manifest;
 use crate::shoot::{GalleryKind, PhotoItem, ReadOnlyGallery, Shoot, apply_hydrated_exif};
 
-use super::super::keymap::{Filter, GalleryTarget, Mode};
+use super::super::keymap::{Filter, GalleryTarget, Mode, VariantAction};
 use super::{
     OfflineDriveBanner, OfflineShootNotice, SessionCommand, SessionCtx, SessionEffects, UiSession,
     ViewportEffect,
@@ -169,6 +169,14 @@ impl UiSession {
         let pos_before = filtered_before.iter().position(|&p| p == idx);
         let auto_advance = self.config.ux.auto_advance_on_mark;
         let grid_view = self.grid_view;
+        let marked_source_key = if self.ingest.is_none() && !self.is_gallery_open() {
+            self.shoot
+                .as_ref()
+                .and_then(|s| s.photos.get(idx))
+                .map(|p| p.source_key().to_string())
+        } else {
+            None
+        };
 
         if let Some(ing) = &mut self.ingest {
             let Some(photo) = ing.photos.get_mut(idx) else {
@@ -217,10 +225,21 @@ impl UiSession {
         } else if auto_advance
             && !grid_view
             && let Some(pos) = filtered_after.iter().position(|&p| p == idx)
-            && pos + 1 < filtered_after.len()
         {
-            self.set_active_idx_raw(Some(filtered_after[pos + 1]));
-            effects.set_viewport(ViewportEffect::Reset);
+            let next_target = if let (Some(src_key), Some(shoot)) =
+                (marked_source_key.as_deref(), self.shoot.as_ref())
+            {
+                filtered_after[pos + 1..]
+                    .iter()
+                    .copied()
+                    .find(|&cand| shoot.photos[cand].source_key() != src_key)
+            } else {
+                filtered_after.get(pos + 1).copied()
+            };
+            if let Some(next_idx) = next_target {
+                self.set_active_idx_raw(Some(next_idx));
+                effects.set_viewport(ViewportEffect::Reset);
+            }
         }
 
         if self.ingest.is_none() {
@@ -871,17 +890,18 @@ impl UiSession {
         }
         let idx = self.active_idx?;
         let photo = self.shoot.as_ref()?.photos.get(idx)?;
+        let source_key = photo.source_key().to_string();
         if (!photo.exif.is_empty() && photo.capture_time.is_some())
-            || !self.lazy_exif_checked.insert(photo.key.clone())
+            || !self.lazy_exif_checked.insert(source_key.clone())
         {
             return None;
         }
         let path = photo.display_path()?.to_path_buf();
-        Some((photo.key.clone(), path))
+        Some((source_key, path))
     }
 
-    /// Applies lazily read EXIF header fields to the matching photo in the active **Shoot** or
-    /// **Read-Only Gallery** (never dirtying `.iv.json`).
+    /// Applies lazily read EXIF header fields to the matching photo in the active **Shoot** (and
+    /// sibling **Variants**) or **Read-Only Gallery** (never dirtying `.iv.json`).
     pub fn apply_active_exif(&mut self, key: &str, header: ExifHeader) {
         if let Some(rest) = key.strip_prefix("gallery:")
             && let Some((rel, photo_key)) = rest.split_once('\0')
@@ -903,14 +923,104 @@ impl UiSession {
         let Some(shoot) = &mut self.shoot else {
             return;
         };
-        let Some(photo) = shoot.photos.iter_mut().find(|p| p.key == key) else {
+        for photo in shoot.photos.iter_mut().filter(|p| p.source_key() == key) {
+            if photo.capture_time.is_none() && header.capture_time.is_some() {
+                photo.capture_time = header.capture_time;
+            }
+            if photo.exif.is_empty() && !header.summary.is_empty() {
+                photo.exif = header.summary.clone();
+            }
+        }
+    }
+
+    pub(super) fn handle_variant_action(
+        &mut self,
+        action: VariantAction,
+        now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        if self.ingest.is_some() {
+            self.set_status("Variants are only available inside a Shoot", now);
+            return;
+        }
+        if let Some(msg) = self.readonly_status("manage variants") {
+            self.set_status(msg, now);
+            return;
+        }
+        if self.active_shoot_executing() {
+            self.set_status(
+                "Execute in progress; wait for completion before modifying variants",
+                now,
+            );
+            return;
+        }
+        let Some(idx) = self.active_idx() else {
+            self.set_status("No photo selected", now);
             return;
         };
-        if photo.capture_time.is_none() && header.capture_time.is_some() {
-            photo.capture_time = header.capture_time;
-        }
-        if photo.exif.is_empty() && !header.summary.is_empty() {
-            photo.exif = header.summary;
+        match action {
+            VariantAction::Duplicate | VariantAction::NewFromOriginal => {
+                let Some(photo) = self.shoot.as_ref().and_then(|s| s.photos.get(idx)) else {
+                    return;
+                };
+                if photo.jpeg_path.is_none() {
+                    self.exit_crop_mode();
+                    self.set_status("RAW-only photo: variants disabled (no JPEG)", now);
+                    return;
+                }
+                let clone_edits = action == VariantAction::Duplicate;
+                let Some(new_idx) = self
+                    .shoot
+                    .as_mut()
+                    .and_then(|s| s.create_variant(idx, clone_edits))
+                else {
+                    return;
+                };
+                let suffix = self
+                    .shoot
+                    .as_ref()
+                    .and_then(|s| s.photos.get(new_idx))
+                    .and_then(PhotoItem::variant_suffix)
+                    .unwrap_or_default();
+                self.active_idx = Some(new_idx);
+                self.last_edit_at = Some(now);
+                self.recompute_pending_count();
+                self.scroll_grid_to_active = true;
+                effects.set_viewport(ViewportEffect::Reset);
+                effects.cache.clear_grid_textures = true;
+                effects.cache.decode_window = true;
+                effects.repaint = true;
+                let msg = if clone_edits {
+                    format!("Created variant {suffix}")
+                } else {
+                    format!("Created unedited variant {suffix}")
+                };
+                self.set_status(msg, now);
+            }
+            VariantAction::Delete => {
+                let Some(res) = self.shoot.as_mut().map(|s| s.delete_variant(idx)) else {
+                    return;
+                };
+                match res {
+                    Ok(fallback_idx) => {
+                        self.active_idx =
+                            (!self.shoot.as_ref().is_some_and(|s| s.photos.is_empty()))
+                                .then_some(fallback_idx);
+                        self.ensure_active_in_filter();
+                        self.last_edit_at = Some(now);
+                        self.recompute_pending_count();
+                        self.scroll_grid_to_active = true;
+                        effects.set_viewport(ViewportEffect::Reset);
+                        effects.cache.clear_grid_textures = true;
+                        effects.cache.decode_window = true;
+                        effects.repaint = true;
+                        self.set_status("Deleted variant", now);
+                    }
+                    Err(msg) => {
+                        self.set_status(msg, now);
+                    }
+                }
+            }
         }
     }
 
