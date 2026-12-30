@@ -3296,3 +3296,382 @@ fn variant_commands_shared_mark_auto_advance_and_guards() {
     let _ = s.apply_action(Action::Variant(VariantAction::Duplicate), ctx);
     assert_eq!(s.shoot().unwrap().photos.len(), 3);
 }
+
+#[test]
+fn undo_redo_marks_shared_variants_filter_relaxation_and_counts() {
+    let t0 = Instant::now();
+    let ctx = SessionCtx::at(t0);
+    let shoot = make_shoot(vec![
+        make_photo("DSCF0001", true, Mark::Unmarked, EditParams::default()),
+        make_photo("DSCF0002", true, Mark::Unmarked, EditParams::default()),
+        make_photo("DSCF0003", true, Mark::Unmarked, EditParams::default()),
+    ]);
+    let mut cfg = Config::default();
+    cfg.ux.auto_advance_on_mark = true;
+    let mut s = UiSession::with_shoot(cfg, shoot);
+
+    // Duplicate DSCF0001 so it has a Variant (_01) sharing its Mark.
+    let _ = s.apply_action(Action::Variant(VariantAction::Duplicate), ctx);
+    assert_eq!(s.shoot().unwrap().photos.len(), 4);
+    assert!(s.can_undo());
+    assert!(!s.can_redo());
+
+    // Mark Primary DSCF0001 Keep (propagates to _01 and auto-advances to DSCF0002).
+    let _ = s.apply_action(Action::JumpFirst, ctx);
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    assert_eq!(s.shoot().unwrap().photos[0].mark, Mark::Keep);
+    assert_eq!(s.shoot().unwrap().photos[1].mark, Mark::Keep);
+    assert_eq!(s.active_photo().unwrap().stem, "DSCF0002");
+
+    // Filter to Kept (DSCF0001 + _01 visible, DSCF0002 hidden -> jumps to DSCF0001).
+    let _ = s.apply_action(Action::SetFilter(Filter::Kept), ctx);
+    assert_eq!(s.active_photo().unwrap().stem, "DSCF0001");
+
+    // Undoing Mark Keep restores Unmarked on both Primary & Variant and relaxes Kept -> All!
+    let _ = s.apply_action(Action::Undo(1), ctx);
+    assert_eq!(s.shoot().unwrap().photos[0].mark, Mark::Unmarked);
+    assert_eq!(s.shoot().unwrap().photos[1].mark, Mark::Unmarked);
+    assert_eq!(s.active_photo().unwrap().stem, "DSCF0001");
+    assert_eq!(s.filter(), Filter::All);
+    assert!(
+        s.status_message()
+            .unwrap_or("")
+            .contains("Undid: Mark Keep (DSCF0001)")
+    );
+
+    // Keep Filter when restored item still matches it (All stays All, or Unhandled stays Unhandled).
+    let _ = s.apply_action(Action::SetFilter(Filter::Unhandled), ctx);
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    let _ = s.apply_action(Action::SetFilter(Filter::Kept), ctx);
+    let _ = s.apply_action(Action::Undo(1), ctx);
+    assert_eq!(s.filter(), Filter::All);
+
+    // Redo restores Keep and focuses DSCF0001.
+    let _ = s.apply_action(Action::Redo(1), ctx);
+    assert_eq!(s.shoot().unwrap().photos[0].mark, Mark::Keep);
+    assert_eq!(s.shoot().unwrap().photos[1].mark, Mark::Keep);
+    assert!(
+        s.status_message()
+            .unwrap_or("")
+            .contains("Redid: Mark Keep (DSCF0001)")
+    );
+
+    // Filter to Kept, undo Variant duplicate? First mark DSCF0002 Keep so Kept keeps DSCF0002 too.
+    let _ = s.apply_action(Action::MoveNext(1), ctx);
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    let _ = s.apply_action(Action::SetMark(Mark::Reject), ctx);
+    let _ = s.apply_action(Action::Undo(2), ctx);
+    assert_eq!(s.shoot().unwrap().photos[2].mark, Mark::Unmarked);
+    assert!(
+        s.status_message()
+            .unwrap_or("")
+            .contains("Undid 2 changes (last:")
+    );
+    let _ = s.apply_action(Action::Redo(2), ctx);
+    assert_eq!(s.shoot().unwrap().photos[2].mark, Mark::Reject);
+    assert!(
+        s.status_message()
+            .unwrap_or("")
+            .contains("Redid 2 changes (last:")
+    );
+
+    // Empty redo reports concise message.
+    let _ = s.apply_action(Action::Redo(1), ctx);
+    assert_eq!(s.status_message(), Some("Nothing to redo"));
+}
+
+#[test]
+fn undo_redo_edit_coalescing_drag_seal_fingerprints_and_crop_mode() {
+    use crate::shoot::manifest::ExportRecord;
+
+    let t0 = Instant::now();
+    let mut p = make_photo("IMG1", true, Mark::Keep, EditParams::default());
+    p.physical_folder = FolderSlot::Selected;
+    p.last_executed_folder = Some(FolderSlot::Selected);
+    p.exports.insert(
+        "social".to_string(),
+        ExportRecord {
+            filename: "IMG1.jpg".to_string(),
+            fingerprint: "fp-orig".to_string(),
+        },
+    );
+    let p2 = make_photo("IMG2", true, Mark::Unmarked, EditParams::default());
+    let mut s = UiSession::with_shoot(Config::default(), make_shoot(vec![p, p2]));
+
+    // Rapid exposure tweaks within 500 ms coalesce into 1 entry.
+    let _ = s.apply_action(Action::AdjustExposure(0.1), SessionCtx::at(t0));
+    let _ = s.apply_action(
+        Action::AdjustExposure(0.2),
+        SessionCtx::at(t0 + Duration::from_millis(200)),
+    );
+    assert!((s.active_photo().unwrap().edit.exposure_ev - 0.3).abs() < 1e-4);
+    assert_eq!(s.active_photo().unwrap().exports["social"].fingerprint, "");
+
+    // After 600 ms, another exposure tweak starts a new entry.
+    let _ = s.apply_action(
+        Action::AdjustExposure(0.2),
+        SessionCtx::at(t0 + Duration::from_millis(800)),
+    );
+    // Simulate auto-save flushing .iv.json; undo history must survive and re-dirty manifest!
+    let _ = s.take_dirty_manifest().unwrap();
+    let root = s.shoot().unwrap().root.clone();
+    s.record_manifest_save_result(&root, Ok(()), t0 + Duration::from_millis(1200));
+    assert!(!s.shoot().unwrap().manifest_dirty);
+
+    let _ = s.apply_action(
+        Action::Undo(1),
+        SessionCtx::at(t0 + Duration::from_millis(1300)),
+    );
+    assert!(s.shoot().unwrap().manifest_dirty);
+    assert!((s.active_photo().unwrap().edit.exposure_ev - 0.3).abs() < 1e-4);
+
+    // Undoing the first coalesced entry restores 0.0 AND original export fingerprint!
+    let _ = s.apply_action(
+        Action::Undo(1),
+        SessionCtx::at(t0 + Duration::from_millis(1400)),
+    );
+    assert!((s.active_photo().unwrap().edit.exposure_ev - 0.0).abs() < 1e-4);
+    assert_eq!(
+        s.active_photo().unwrap().exports["social"].fingerprint,
+        "fp-orig"
+    );
+
+    // Drag edits coalesce across >500ms until EndEditDrag seals them.
+    let e1 = EditParams {
+        straighten_deg: 1.0,
+        ..Default::default()
+    };
+    let mut e2 = e1;
+    e2.straighten_deg = 2.5;
+    let _ = s.apply_widget(WidgetEvent::SetEdit(e1), t0 + Duration::from_secs(2));
+    let _ = s.apply_widget(WidgetEvent::SetEdit(e2), t0 + Duration::from_secs(4));
+    let _ = s.apply_widget(WidgetEvent::EndEditDrag, t0 + Duration::from_secs(4));
+
+    // Dragging back to identity pops no-op entry cleanly.
+    let mut e3 = e2;
+    e3.straighten_deg = 4.0;
+    let _ = s.apply_widget(WidgetEvent::SetEdit(e3), t0 + Duration::from_secs(5));
+    let _ = s.apply_widget(WidgetEvent::SetEdit(e2), t0 + Duration::from_secs(5));
+    let _ = s.apply_widget(WidgetEvent::EndEditDrag, t0 + Duration::from_secs(5));
+    let _ = s.apply_action(Action::Undo(1), SessionCtx::at(t0 + Duration::from_secs(5)));
+    assert!((s.active_photo().unwrap().edit.straighten_deg - 0.0).abs() < 1e-4);
+
+    // Discrete edits (RotateCw) never coalesce.
+    let _ = s.apply_action(
+        Action::RotateCw,
+        SessionCtx::at(t0 + Duration::from_secs(6)),
+    );
+    let _ = s.apply_action(
+        Action::RotateCw,
+        SessionCtx::at(t0 + Duration::from_secs(6)),
+    );
+    let _ = s.apply_action(Action::Undo(1), SessionCtx::at(t0 + Duration::from_secs(6)));
+    assert_eq!(s.active_photo().unwrap().edit.rotate_90, 1);
+
+    // Crop mode stays active when undoing/redoing an edit on the same photo,
+    // and exits when undo jumps to another photo.
+    let _ = s.apply_action(
+        Action::MoveNext(1),
+        SessionCtx::at(t0 + Duration::from_secs(7)),
+    );
+    let _ = s.apply_action(
+        Action::EnterCrop,
+        SessionCtx::at(t0 + Duration::from_secs(7)),
+    );
+    assert_eq!(s.mode(), Mode::Crop);
+    let _ = s.apply_action(
+        Action::AdjustStraighten(1.5),
+        SessionCtx::at(t0 + Duration::from_secs(7)),
+    );
+    let _ = s.apply_action(Action::Undo(1), SessionCtx::at(t0 + Duration::from_secs(7)));
+    assert_eq!(s.mode(), Mode::Crop);
+    let _ = s.apply_action(Action::Undo(1), SessionCtx::at(t0 + Duration::from_secs(7)));
+    assert_eq!(s.active_photo().unwrap().stem, "IMG1");
+    assert_eq!(s.mode(), Mode::Normal);
+}
+
+#[test]
+fn undo_redo_variant_delete_restores_position_and_only_new_stale_exports() {
+    use crate::shoot::manifest::ExportRecord;
+
+    let t0 = Instant::now();
+    let ctx = SessionCtx::at(t0);
+    let mut shoot = make_shoot(vec![
+        make_photo("IMG1", true, Mark::Keep, EditParams::default()),
+        make_photo("IMG2", true, Mark::Unmarked, EditParams::default()),
+    ]);
+    shoot
+        .stale_exports_to_clean
+        .push(("social".to_string(), "PRE_EXISTING.jpg".to_string()));
+    let mut s = UiSession::with_shoot(Config::default(), shoot);
+
+    // Create a variant and give it a tracked export.
+    let _ = s.apply_action(Action::Variant(VariantAction::Duplicate), ctx);
+    assert_eq!(s.active_idx(), Some(1));
+    s.shoot.as_mut().unwrap().photos[1].exports.insert(
+        "social".to_string(),
+        ExportRecord {
+            filename: "IMG1_01.jpg".to_string(),
+            fingerprint: "fp1".to_string(),
+        },
+    );
+
+    // Delete the variant -> queues IMG1_01.jpg while preserving PRE_EXISTING.jpg.
+    let _ = s.apply_action(Action::Variant(VariantAction::Delete), ctx);
+    assert_eq!(s.shoot().unwrap().photos.len(), 2);
+    assert_eq!(
+        s.shoot().unwrap().stale_exports_to_clean,
+        vec![
+            ("social".to_string(), "PRE_EXISTING.jpg".to_string()),
+            ("social".to_string(), "IMG1_01.jpg".to_string()),
+        ]
+    );
+
+    // Undo Delete -> reinserts IMG1_01 at index 1 and removes only IMG1_01.jpg from stale queue!
+    let _ = s.apply_action(Action::Undo(1), ctx);
+    assert_eq!(s.shoot().unwrap().photos.len(), 3);
+    assert_eq!(s.shoot().unwrap().photos[1].variant_id, Some(1));
+    assert_eq!(s.active_idx(), Some(1));
+    assert_eq!(
+        s.shoot().unwrap().stale_exports_to_clean,
+        vec![("social".to_string(), "PRE_EXISTING.jpg".to_string())]
+    );
+
+    // Redo Delete -> removes it again and re-queues IMG1_01.jpg.
+    let _ = s.apply_action(Action::Redo(1), ctx);
+    assert_eq!(s.shoot().unwrap().photos.len(), 2);
+    assert_eq!(
+        s.shoot().unwrap().stale_exports_to_clean,
+        vec![
+            ("social".to_string(), "PRE_EXISTING.jpg".to_string()),
+            ("social".to_string(), "IMG1_01.jpg".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn undo_redo_boundaries_guards_and_ingest_history() {
+    use crate::ingest::history::IngestDisposition;
+
+    let t0 = Instant::now();
+    let ctx = SessionCtx::at(t0);
+    let shoot = make_shoot(vec![make_photo(
+        "IMG1",
+        true,
+        Mark::Unmarked,
+        EditParams::default(),
+    )]);
+    let mut s = UiSession::with_shoot(Config::default(), shoot.clone());
+
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    assert!(s.can_undo());
+
+    // Reload clears history when shoot_reloaded is true.
+    let _ = s.apply_reload_result(None, Some(Ok(shoot.clone())), t0);
+    assert!(!s.can_undo());
+
+    // Execute completion clears history.
+    let _ = s.apply_action(Action::SetMark(Mark::Reject), ctx);
+    assert!(s.can_undo());
+    let _ = s.adopt_execute_job_completion(
+        None,
+        ExecuteCompletion::Succeeded {
+            shoot: shoot.clone(),
+            summary: ExecuteSummary::default(),
+        },
+        t0,
+    );
+    assert!(!s.can_undo());
+
+    // Opening another shoot clears history.
+    let _ = s.apply_action(Action::SetMark(Mark::Trash), ctx);
+    assert!(s.can_undo());
+    let _ = s.adopt_opened_shoot(shoot.clone(), Some(0), false);
+    assert!(!s.can_undo());
+
+    // In-flight execute blocks undo/redo.
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    s.record_execute_job_enqueued(42, shoot.root.clone());
+    assert!(!s.can_undo());
+    let _ = s.apply_action(Action::Undo(1), ctx);
+    assert_eq!(s.active_photo().unwrap().mark, Mark::Keep);
+    let _ = s.adopt_execute_job_completion(
+        Some(42),
+        ExecuteCompletion::Failed {
+            shoot: shoot.clone(),
+            error: "unmounted".into(),
+            root_accessible: false,
+        },
+        t0,
+    );
+    assert!(s.can_undo());
+
+    // Reconciled execute failure replacing active Shoot clears history cleanly.
+    s.record_execute_job_enqueued(43, shoot.root.clone());
+    let _ = s.adopt_execute_job_completion(
+        Some(43),
+        ExecuteCompletion::Failed {
+            shoot: shoot.clone(),
+            error: "boom".into(),
+            root_accessible: true,
+        },
+        t0,
+    );
+    assert!(!s.can_undo());
+
+    // Ingest undo/redo restores prev_ingest_disposition and clears on close.
+    use crate::ingest::{IngestDateSource, IngestFileRef, IngestItem};
+
+    let card = PathBuf::from("/card");
+    let _ = s.apply_action(Action::OpenIngest(Some(card.clone())), ctx);
+    let scan = IngestScan {
+        source_root: Some(card.clone()),
+        source_label: "CARD".into(),
+        items: vec![IngestItem {
+            id: "dcim/100/card1".into(),
+            rel_dir: PathBuf::from("DCIM/100"),
+            stem: "CARD1".into(),
+            jpeg: Some(IngestFileRef {
+                path: card.join("DCIM/100/CARD1.JPG"),
+                file_name: "CARD1.JPG".into(),
+                size_bytes: 10,
+                mtime: None,
+            }),
+            raw: None,
+            capture_time: None,
+            date_source: IngestDateSource::FileMtime,
+            exif: ExifSummary::default(),
+            total_bytes: 10,
+            fingerprint: "fp-card1".into(),
+        }],
+        video_count: 0,
+        video_examples: Vec::new(),
+    };
+    let mut handled = BTreeMap::new();
+    handled.insert("dcim/100/card1".into(), IngestDisposition::Copied);
+    let _ = s.adopt_ingest_scan(&card, Ok(scan), Vec::new(), handled, t0);
+    let _ = s.apply_widget(WidgetEvent::IngestToggleShowHandled, t0);
+    assert_eq!(s.active_idx(), Some(0));
+
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    assert_eq!(s.active_photo().unwrap().mark, Mark::Keep);
+    assert!(
+        !s.ingest()
+            .unwrap()
+            .handled_dispositions
+            .contains_key("dcim/100/card1")
+    );
+    let _ = s.apply_action(Action::Undo(1), ctx);
+    assert_eq!(s.active_photo().unwrap().mark, Mark::Unmarked);
+    assert_eq!(
+        s.ingest()
+            .unwrap()
+            .handled_dispositions
+            .get("dcim/100/card1")
+            .copied(),
+        Some(IngestDisposition::Copied)
+    );
+    let _ = s.apply_widget(WidgetEvent::IngestClose, t0);
+    assert!(!s.ingest_open());
+    assert_eq!(s.ingest_history.undo_len(), 0);
+}

@@ -426,6 +426,7 @@ impl UiSession {
         }
         self.grid_view = false;
         self.ingest = Some(IngestSessionState::new(path.clone()));
+        self.ingest_history.clear();
         effects.push_command(SessionCommand::OpenIngest { path });
         effects.repaint = true;
     }
@@ -483,6 +484,10 @@ impl UiSession {
         if ing.source_path.as_deref() != Some(source_path) {
             return effects;
         }
+        self.ingest_history.clear();
+        let Some(ing) = &mut self.ingest else {
+            return effects;
+        };
         ing.scanning = false;
         ing.online_roots = online_roots;
         ing.selected_root_idx = default_ingest_root_index(&ing.online_roots);

@@ -1,6 +1,6 @@
 # 02: Undo history engine and UI Session integration
 
-Status: ready-for-agent
+Status: done
 
 ## Scope
 

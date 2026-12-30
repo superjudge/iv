@@ -1,3 +1,4 @@
+mod history;
 mod ingest;
 mod jobs;
 mod shoot;
@@ -23,6 +24,7 @@ use crate::shoot::library::LibraryDriveState;
 use crate::shoot::offline_cache::CachePruneMode;
 use crate::shoot::{PhotoItem, ReadOnlyGallery, Shoot, ShootCounts};
 
+use self::history::{CoalesceKey, UndoHistory};
 use self::ingest::PendingIngestBatch;
 pub use self::ingest::{IngestSessionState, PendingIngestDiscard};
 use self::jobs::ExecuteUiState;
@@ -186,6 +188,7 @@ pub enum WidgetEvent {
     RequestAutoLevels,
     CloseHistogram,
     SetEdit(EditParams),
+    EndEditDrag,
     IngestSelectRoot(usize),
     IngestOpenPlanModal,
     IngestConfirmExecute,
@@ -380,6 +383,8 @@ pub struct UiSession {
     status_message: Option<(String, Instant)>,
     execute: ExecuteUiState,
     ingest: Option<IngestSessionState>,
+    shoot_history: UndoHistory,
+    ingest_history: UndoHistory,
     library_scanning: bool,
     drive_cache_in_flight: Option<PathBuf>,
     pending_ingest_batches: BTreeMap<JobId, PendingIngestBatch>,
@@ -437,6 +442,8 @@ impl UiSession {
             status_message: None,
             execute: ExecuteUiState::default(),
             ingest: None,
+            shoot_history: UndoHistory::new(),
+            ingest_history: UndoHistory::new(),
             library_scanning: false,
             drive_cache_in_flight: None,
             pending_ingest_batches: BTreeMap::new(),
@@ -495,6 +502,36 @@ impl UiSession {
 
     pub fn is_view_read_only(&self) -> bool {
         self.is_offline_read_only() || self.is_gallery_open()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        if self.is_view_read_only() || self.active_shoot_executing() {
+            return false;
+        }
+        self.active_history().undo_len() > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        if self.is_view_read_only() || self.active_shoot_executing() {
+            return false;
+        }
+        self.active_history().redo_len() > 0
+    }
+
+    fn active_history(&self) -> &UndoHistory {
+        if self.ingest.is_some() {
+            &self.ingest_history
+        } else {
+            &self.shoot_history
+        }
+    }
+
+    fn active_history_mut(&mut self) -> &mut UndoHistory {
+        if self.ingest.is_some() {
+            &mut self.ingest_history
+        } else {
+            &mut self.shoot_history
+        }
     }
 
     pub fn active_photos(&self) -> Option<&[PhotoItem]> {
@@ -1082,7 +1119,12 @@ impl UiSession {
             Action::Variant(variant_action) => {
                 self.handle_variant_action(variant_action, ctx.now, &mut effects);
             }
-            Action::Undo(_) | Action::Redo(_) => {}
+            Action::Undo(n) => {
+                self.perform_undo(n, ctx.now, &mut effects);
+            }
+            Action::Redo(n) => {
+                self.perform_redo(n, ctx.now, &mut effects);
+            }
             Action::Execute => {
                 self.request_execute(ctx.now, &mut effects);
             }
@@ -1196,66 +1238,98 @@ impl UiSession {
             }
             Action::RotateCw => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, dims| {
+                    self.mutate_active_edit(ctx, "Rotate CW", None, |edit, dims| {
                         apply_rotate_90_step(edit, 1, dims);
                     });
                 }
             }
             Action::RotateCcw => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, dims| {
+                    self.mutate_active_edit(ctx, "Rotate CCW", None, |edit, dims| {
                         apply_rotate_90_step(edit, 3, dims);
                     });
                 }
             }
             Action::AdjustExposure(delta) => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, _| {
-                        edit.exposure_ev = round_ev(edit.exposure_ev + delta);
-                    });
+                    self.mutate_active_edit(
+                        ctx,
+                        "Exposure",
+                        Some(CoalesceKey::Exposure),
+                        |edit, _| {
+                            edit.exposure_ev = round_ev(edit.exposure_ev + delta);
+                        },
+                    );
                 }
             }
             Action::AdjustStraighten(delta) => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, dims| {
-                        edit.straighten_deg = ((edit.straighten_deg + delta) * 10.0)
-                            .round()
-                            .clamp(-150.0, 150.0)
-                            / 10.0;
-                        let rot_a = rotated_aspect(dims, edit.rotate_90);
-                        edit.crop =
-                            clamp_crop_to_rotated_bounds(edit.crop, rot_a, edit.straighten_deg);
-                    });
+                    self.mutate_active_edit(
+                        ctx,
+                        "Straighten",
+                        Some(CoalesceKey::Straighten),
+                        |edit, dims| {
+                            edit.straighten_deg = ((edit.straighten_deg + delta) * 10.0)
+                                .round()
+                                .clamp(-150.0, 150.0)
+                                / 10.0;
+                            let rot_a = rotated_aspect(dims, edit.rotate_90);
+                            edit.crop =
+                                clamp_crop_to_rotated_bounds(edit.crop, rot_a, edit.straighten_deg);
+                        },
+                    );
                 }
             }
             Action::AdjustBlackPoint(delta) => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, _| {
-                        let next = (i16::from(edit.black_level_u8()) + delta).clamp(0, 254) as u8;
-                        edit.set_black_level_u8(next);
-                    });
+                    self.mutate_active_edit(
+                        ctx,
+                        "Black point",
+                        Some(CoalesceKey::BlackPoint),
+                        |edit, _| {
+                            let next =
+                                (i16::from(edit.black_level_u8()) + delta).clamp(0, 254) as u8;
+                            edit.set_black_level_u8(next);
+                        },
+                    );
                 }
             }
             Action::SetBlackPoint(val) => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, _| {
-                        edit.set_black_level_u8(val);
-                    });
+                    self.mutate_active_edit(
+                        ctx,
+                        "Black point",
+                        Some(CoalesceKey::BlackPoint),
+                        |edit, _| {
+                            edit.set_black_level_u8(val);
+                        },
+                    );
                 }
             }
             Action::AdjustWhitePoint(delta) => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, _| {
-                        let next = (i16::from(edit.white_level_u8()) + delta).clamp(1, 255) as u8;
-                        edit.set_white_level_u8(next);
-                    });
+                    self.mutate_active_edit(
+                        ctx,
+                        "White point",
+                        Some(CoalesceKey::WhitePoint),
+                        |edit, _| {
+                            let next =
+                                (i16::from(edit.white_level_u8()) + delta).clamp(1, 255) as u8;
+                            edit.set_white_level_u8(next);
+                        },
+                    );
                 }
             }
             Action::SetWhitePoint(val) => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, _| {
-                        edit.set_white_level_u8(val);
-                    });
+                    self.mutate_active_edit(
+                        ctx,
+                        "White point",
+                        Some(CoalesceKey::WhitePoint),
+                        |edit, _| {
+                            edit.set_white_level_u8(val);
+                        },
+                    );
                 }
             }
             Action::AutoLevels => {
@@ -1265,14 +1339,14 @@ impl UiSession {
             }
             Action::ResetLevels => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, _| {
+                    self.mutate_active_edit(ctx, "Reset levels", None, |edit, _| {
                         edit.reset_levels();
                     });
                 }
             }
             Action::SetAspect(preset) => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, dims| {
+                    self.mutate_active_edit(ctx, "Aspect", None, |edit, dims| {
                         edit.aspect = preset;
                         let rot_a = rotated_aspect(dims, edit.rotate_90);
                         edit.crop = apply_aspect_preset(
@@ -1290,7 +1364,7 @@ impl UiSession {
                     && let Some(photo) = self.active_photo()
                 {
                     let next = photo.edit.aspect.next();
-                    self.mutate_active_edit(ctx, |edit, dims| {
+                    self.mutate_active_edit(ctx, "Aspect", None, |edit, dims| {
                         edit.aspect = next;
                         let rot_a = rotated_aspect(dims, edit.rotate_90);
                         edit.crop = apply_aspect_preset(
@@ -1305,7 +1379,7 @@ impl UiSession {
             }
             Action::FlipAspect => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, dims| {
+                    self.mutate_active_edit(ctx, "Flip aspect", None, |edit, dims| {
                         edit.aspect_portrait = !edit.aspect_portrait;
                         let rot_a = rotated_aspect(dims, edit.rotate_90);
                         edit.crop = apply_aspect_preset(
@@ -1320,12 +1394,12 @@ impl UiSession {
             }
             Action::ResetCrop => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, _| edit.reset_crop());
+                    self.mutate_active_edit(ctx, "Reset crop", None, |edit, _| edit.reset_crop());
                 }
             }
             Action::ResetEdits => {
                 if focus != FocusOwner::Sidebar {
-                    self.mutate_active_edit(ctx, |edit, _| edit.reset());
+                    self.mutate_active_edit(ctx, "Reset edits", None, |edit, _| edit.reset());
                 }
             }
         }
@@ -1470,6 +1544,7 @@ impl UiSession {
                 self.clear_sidebar_filter();
             }
             WidgetEvent::GridClickPhoto(idx) => {
+                self.active_history_mut().seal_top();
                 self.sidebar.focused = false;
                 if let Some(ing) = &mut self.ingest {
                     ing.active_idx = Some(idx);
@@ -1497,6 +1572,9 @@ impl UiSession {
             }
             WidgetEvent::SetStraightenDragging(dragging) => {
                 self.straighten_dragging = dragging;
+                if !dragging {
+                    self.active_history_mut().seal_top();
+                }
             }
             WidgetEvent::CloseCropToolbar => {
                 self.exit_crop_mode();
@@ -1512,6 +1590,9 @@ impl UiSession {
             }
             WidgetEvent::SetEdit(edit) => {
                 self.set_active_edit_direct(edit, now);
+            }
+            WidgetEvent::EndEditDrag => {
+                self.active_history_mut().seal_top();
             }
             WidgetEvent::IngestSelectRoot(idx) => {
                 if let Some(ing) = &mut self.ingest
@@ -1579,6 +1660,7 @@ impl UiSession {
                     enqueued = true;
                 }
                 if enqueued {
+                    self.ingest_history.clear();
                     self.dismiss_ingest_summaries();
                     self.ensure_active_in_filter();
                     effects.set_viewport(ViewportEffect::Reset);
@@ -1604,6 +1686,7 @@ impl UiSession {
                     self.prompt_ingest_discard(PendingIngestDiscard::CloseIngest);
                 } else {
                     self.ingest = None;
+                    self.ingest_history.clear();
                     self.exit_crop_mode();
                     self.grid_view = false;
                     effects.cache.clear_grid_textures = true;
@@ -1622,6 +1705,7 @@ impl UiSession {
                     match pending {
                         PendingIngestDiscard::CloseIngest => {
                             self.ingest = None;
+                            self.ingest_history.clear();
                             self.exit_crop_mode();
                             self.grid_view = false;
                             effects.cache.clear_grid_textures = true;
