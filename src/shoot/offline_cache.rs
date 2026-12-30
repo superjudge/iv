@@ -64,6 +64,8 @@ fn shoot_previews_dir(cache_dir: &Path, shoot_root: &Path) -> PathBuf {
 pub struct OfflinePhotoEntry {
     pub key: String,
     pub stem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<u32>,
     pub has_jpeg: bool,
     pub has_raw: bool,
     pub physical_folder: FolderSlot,
@@ -340,6 +342,7 @@ fn make_entry(
     OfflinePhotoEntry {
         key: photo.key.clone(),
         stem: photo.stem.clone(),
+        variant_id: photo.variant_id,
         has_jpeg: photo.jpeg_path.is_some(),
         has_raw: photo.raw_path.is_some(),
         physical_folder: photo.physical_folder,
@@ -372,14 +375,29 @@ pub fn cache_shoot_previews_with_progress(
     cancel: Option<&AtomicBool>,
     progress_tx: Option<&crossbeam_channel::Sender<ShootCacheProgress>>,
 ) -> OfflineCacheStats {
-    let existing_map: BTreeMap<String, OfflinePhotoEntry> =
+    let existing_by_source: BTreeMap<String, OfflinePhotoEntry> =
         load_shoot_index(cache_dir, &shoot.root)
-            .map(|idx| idx.photos.into_iter().map(|e| (e.key.clone(), e)).collect())
+            .map(|idx| {
+                let mut map = BTreeMap::new();
+                for e in idx.photos {
+                    let src_key = if e.variant_id.is_some() {
+                        e.key
+                            .rsplit_once('#')
+                            .map_or(e.key.as_str(), |(base, _)| base)
+                            .to_string()
+                    } else {
+                        e.key.clone()
+                    };
+                    map.entry(src_key).or_insert(e);
+                }
+                map
+            })
             .unwrap_or_default();
 
     let previews_dir = shoot_previews_dir(cache_dir, &shoot.root);
     let mut stats = OfflineCacheStats::default();
     let mut entries = Vec::with_capacity(shoot.photos.len());
+    let mut source_preview_cache: BTreeMap<String, (u64, i64, String)> = BTreeMap::new();
     let total = shoot.photos.len();
     let mut completed = 0usize;
 
@@ -397,6 +415,26 @@ pub fn cache_shoot_previews_with_progress(
     for photo in &shoot.photos {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
+        }
+        let source_key = photo.source_key();
+        if let Some((src_size, src_mtime, preview_file)) = source_preview_cache.get(source_key) {
+            stats.reused += 1;
+            entries.push(make_entry(
+                photo,
+                *src_size,
+                *src_mtime,
+                preview_file.clone(),
+            ));
+            completed += 1;
+            if let Some(tx) = progress_tx {
+                let _ = tx.send(ShootCacheProgress {
+                    shoot_root: shoot.root.clone(),
+                    completed,
+                    total,
+                    stage: format!("Caching {}", photo.stem),
+                });
+            }
+            continue;
         }
         let Some(src_path) = photo.display_path() else {
             stats.failed += 1;
@@ -425,9 +463,9 @@ pub fn cache_shoot_previews_with_progress(
             continue;
         };
 
-        let preview_file = photo_preview_filename(&photo.key);
+        let preview_file = photo_preview_filename(source_key);
         let dest_webp = previews_dir.join(&preview_file);
-        let reusable = existing_map.get(&photo.key).is_some_and(|prev| {
+        let reusable = existing_by_source.get(source_key).is_some_and(|prev| {
             prev.source_size == src_size
                 && prev.source_mtime_secs == src_mtime
                 && prev.preview_file == preview_file
@@ -436,6 +474,10 @@ pub fn cache_shoot_previews_with_progress(
 
         if reusable {
             stats.reused += 1;
+            source_preview_cache.insert(
+                source_key.to_string(),
+                (src_size, src_mtime, preview_file.clone()),
+            );
             entries.push(make_entry(photo, src_size, src_mtime, preview_file));
             completed += 1;
             if let Some(tx) = progress_tx {
@@ -452,6 +494,10 @@ pub fn cache_shoot_previews_with_progress(
         match generate_webp_preview(src_path, &dest_webp) {
             Ok(()) => {
                 stats.generated += 1;
+                source_preview_cache.insert(
+                    source_key.to_string(),
+                    (src_size, src_mtime, preview_file.clone()),
+                );
                 entries.push(make_entry(photo, src_size, src_mtime, preview_file));
             }
             Err(err) => {
@@ -512,15 +558,25 @@ pub fn sync_shoot_metadata_to_offline_cache(
     let Some(existing) = load_shoot_index(cache_dir, &shoot.root) else {
         return;
     };
-    let prev_by_key: BTreeMap<String, OfflinePhotoEntry> = existing
-        .photos
-        .into_iter()
-        .map(|e| (e.key.clone(), e))
-        .collect();
+    let prev_by_source: BTreeMap<String, OfflinePhotoEntry> = {
+        let mut map = BTreeMap::new();
+        for e in existing.photos {
+            let src_key = if e.variant_id.is_some() {
+                e.key
+                    .rsplit_once('#')
+                    .map_or(e.key.as_str(), |(base, _)| base)
+                    .to_string()
+            } else {
+                e.key.clone()
+            };
+            map.entry(src_key).or_insert(e);
+        }
+        map
+    };
 
     let mut updated = Vec::with_capacity(shoot.photos.len());
     for photo in &shoot.photos {
-        let (src_size, src_mtime, preview_file) = match prev_by_key.get(&photo.key) {
+        let (src_size, src_mtime, preview_file) = match prev_by_source.get(photo.source_key()) {
             Some(prev) => (
                 prev.source_size,
                 prev.source_mtime_secs,
@@ -566,6 +622,7 @@ pub fn load_offline_shoot(cache_dir: &Path, shoot_root: &Path) -> Option<Shoot> 
     let previews_dir = shoot_previews_dir(cache_dir, shoot_root);
     let mut usable_previews = 0usize;
     let mut photos = Vec::with_capacity(index.photos.len());
+    let mut next_variant_ids = BTreeMap::new();
 
     for entry in index.photos {
         let preview_path = previews_dir.join(&entry.preview_file);
@@ -576,10 +633,10 @@ pub fn load_offline_shoot(cache_dir: &Path, shoot_root: &Path) -> Option<Shoot> 
         let jpeg_path = (preview_exists && entry.has_jpeg).then(|| preview_path.clone());
         let raw_path = (preview_exists && entry.has_raw).then_some(preview_path);
 
-        photos.push(PhotoItem {
+        let item = PhotoItem {
             key: entry.key,
             stem: entry.stem,
-            variant_id: None,
+            variant_id: entry.variant_id,
             jpeg_path,
             raw_path,
             physical_folder: entry.physical_folder,
@@ -590,7 +647,14 @@ pub fn load_offline_shoot(cache_dir: &Path, shoot_root: &Path) -> Option<Shoot> 
             exif: entry.exif,
             edit: entry.edit,
             exports: BTreeMap::new(),
-        });
+        };
+        if let Some(vid) = item.variant_id {
+            let slot = next_variant_ids
+                .entry(item.source_key().to_string())
+                .or_insert(1);
+            *slot = (*slot).max(vid.saturating_add(1));
+        }
+        photos.push(item);
     }
 
     if usable_previews == 0 {
@@ -603,7 +667,7 @@ pub fn load_offline_shoot(cache_dir: &Path, shoot_root: &Path) -> Option<Shoot> 
         manifest_dirty: false,
         had_manifest_on_disk: false,
         stale_exports_to_clean: Vec::new(),
-        next_variant_ids: BTreeMap::new(),
+        next_variant_ids,
     })
 }
 
@@ -1130,5 +1194,74 @@ mod tests {
         // Only the initial 0/3 event is sent before loop sees cancel=true and exits.
         assert_eq!(cancelled_events.len(), 1);
         assert_eq!(cancelled_events[0].completed, 0);
+    }
+
+    #[test]
+    fn offline_cache_reuses_single_webp_preview_across_variants_and_preserves_edits() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("offline_cache");
+        let shoot_root = tmp.path().join("shoot");
+        std::fs::create_dir_all(&shoot_root).unwrap();
+        std::fs::write(
+            shoot_root.join("IMG.JPG"),
+            encode_solid_rgb_jpeg(64, 48, [80, 140, 200], 85),
+        )
+        .unwrap();
+
+        let mut shoot = open_shoot(&shoot_root).unwrap();
+        shoot.set_edit(
+            0,
+            EditParams {
+                exposure_ev: 0.2,
+                ..Default::default()
+            },
+        );
+        let v1 = shoot.create_variant(0, true).unwrap();
+        shoot.set_edit(
+            v1,
+            EditParams {
+                exposure_ev: 0.8,
+                rotate_90: 1,
+                ..Default::default()
+            },
+        );
+        let v2 = shoot.create_variant(0, false).unwrap();
+        assert_eq!(shoot.photos.len(), 3);
+
+        let stats = cache_shoot_previews(&cache_dir, None, &shoot, None);
+        assert_eq!(stats.generated, 1);
+        assert_eq!(stats.reused, 2);
+        let webp_count = std::fs::read_dir(shoot_previews_dir(&cache_dir, &shoot_root))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "webp"))
+            .count();
+        assert_eq!(webp_count, 1);
+
+        let loaded = load_offline_shoot(&cache_dir, &shoot_root).unwrap();
+        assert_eq!(loaded.photos.len(), 3);
+        assert_eq!(loaded.photos[0].variant_id, None);
+        assert_eq!(loaded.photos[1].variant_id, Some(1));
+        assert_eq!(loaded.photos[2].variant_id, Some(2));
+        assert!((loaded.photos[0].edit.exposure_ev - 0.2).abs() < 1e-4);
+        assert!((loaded.photos[1].edit.exposure_ev - 0.8).abs() < 1e-4);
+        assert_eq!(loaded.photos[1].edit.rotate_90, 1);
+        assert!(loaded.photos[2].edit.is_identity());
+        assert_eq!(loaded.next_variant_ids.get("img").copied(), Some(3));
+
+        // Sync metadata after deleting variant _01 and editing variant _02.
+        shoot.delete_variant(v1).unwrap();
+        shoot.set_edit(
+            v2 - 1,
+            EditParams {
+                exposure_ev: -0.5,
+                ..Default::default()
+            },
+        );
+        sync_shoot_metadata_to_offline_cache(&cache_dir, None, &shoot);
+        let reloaded = load_offline_shoot(&cache_dir, &shoot_root).unwrap();
+        assert_eq!(reloaded.photos.len(), 2);
+        assert_eq!(reloaded.photos[1].variant_id, Some(2));
+        assert!((reloaded.photos[1].edit.exposure_ev + 0.5).abs() < 1e-4);
     }
 }
