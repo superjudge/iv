@@ -7,7 +7,7 @@ use crate::config::LibraryRoot;
 use crate::shoot::{ShootCounts, count_shoot_fast, is_dir_entry_dir, is_shoot_dir};
 
 const LIBRARY_CACHE_VERSION: u32 = 1;
-const WORKFLOW_SUBDIRS: [&str; 4] = ["selected", "rejected", "trash", "exported"];
+const WORKFLOW_SUBDIRS: [&str; 5] = ["selected", "rejected", "trash", "exported", "delivered"];
 
 /// Availability status of a configured library root during scanning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,5 +367,39 @@ mod tests {
             path.file_name().and_then(|n| n.to_str()),
             Some("library_cache.json")
         );
+    }
+
+    #[test]
+    fn scan_library_ignores_delivered_subdirs_and_discovers_delivered_only_shoot_once() {
+        let cache_dir = TempDir::new().unwrap();
+        let cache_path = cache_dir.path().join("library_cache.json");
+        let root_dir = TempDir::new().unwrap();
+        let lib = root_dir.path().join("Photos");
+
+        // Regular shoot with nested delivered/ gallery.
+        write_tiny_jpeg(&lib.join("2025/2025-08-02-wedding/RAW_1.JPG"));
+        write_tiny_jpeg(&lib.join("2025/2025-08-02-wedding/delivered/juliana/01.JPG"));
+        // Delivered-only shoot (no own originals).
+        write_tiny_jpeg(&lib.join("2026/2026-06-01-collab/delivered/anna/HIGHRES/01.JPG"));
+        // Exported-only directory must NOT be discovered.
+        write_tiny_jpeg(&lib.join("2026/2026-06-02-stray/exported/social/01.JPG"));
+
+        let roots = vec![LibraryRoot {
+            name: "Main".to_string(),
+            path: lib.clone(),
+            ingest_default: false,
+        }];
+        let states = scan_library(&roots, &cache_path);
+        let rels: Vec<&str> = states[0]
+            .shoots
+            .iter()
+            .map(|s| s.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            rels,
+            vec!["2025/2025-08-02-wedding", "2026/2026-06-01-collab"]
+        );
+        assert_eq!(states[0].shoots[0].counts.total, 1);
+        assert_eq!(states[0].shoots[1].counts.total, 0);
     }
 }

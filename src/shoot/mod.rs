@@ -1,8 +1,13 @@
 pub mod execute;
+pub mod gallery;
 pub mod library;
 pub mod manifest;
 pub mod offline_cache;
 pub(crate) mod plan;
+
+pub use self::gallery::{
+    GalleryKind, ReadOnlyGallery, discover_shoot_galleries, resolve_gallery_target,
+};
 
 use std::collections::BTreeMap;
 use std::fs::DirEntry;
@@ -122,7 +127,7 @@ pub(crate) fn path_folder_slot(root: &Path, file_path: &Path) -> Option<FolderSl
         .find(|&slot| parent == slot_dir(root, slot))
 }
 
-fn is_dir_entry_file(entry: &DirEntry) -> bool {
+pub(crate) fn is_dir_entry_file(entry: &DirEntry) -> bool {
     entry.file_type().is_ok_and(|ft| {
         if ft.is_symlink() {
             entry.path().is_file()
@@ -177,6 +182,12 @@ pub fn is_shoot_dir(dir: &Path) -> bool {
             return true;
         }
         if (name_str == "selected" || name_str == "rejected") && is_dir_entry_dir(&entry) {
+            return true;
+        }
+        if name_str == "delivered"
+            && is_dir_entry_dir(&entry)
+            && gallery::dir_tree_has_viewable_image(&entry.path())
+        {
             return true;
         }
         if is_visible_photo_entry(&entry) {
