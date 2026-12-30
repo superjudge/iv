@@ -1427,3 +1427,131 @@ fn headless_iv_app_creates_edits_exports_caches_and_deletes_photo_variants() {
     assert!(!shoot_dir.join("exported/web/A_01.webp").exists());
     assert!(shoot_dir.join("exported/social/A_02.jpg").is_file());
 }
+
+#[test]
+fn headless_iv_app_undo_redo_across_marks_edits_variants_and_execute_boundary() {
+    use iv::ui::keymap::Action;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    let shoot_dir = lib.join("2026/2026-12-30");
+    std::fs::create_dir_all(&shoot_dir).unwrap();
+    std::fs::write(
+        shoot_dir.join("A.JPG"),
+        make_simple_rgb_jpeg(64, 48, "2026:12:30 10:00:00"),
+    )
+    .unwrap();
+    std::fs::write(
+        shoot_dir.join("B.JPG"),
+        make_simple_rgb_jpeg(64, 48, "2026:12:30 10:05:00"),
+    )
+    .unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".into(),
+            path: lib,
+            ingest_default: false,
+        }],
+        presets: test_presets(),
+        ..Default::default()
+    };
+
+    let ctrl_key = |k: &str| KeyEvent {
+        key: k.to_string(),
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+    let ctrl_shift_key = |k: &str| KeyEvent {
+        key: k.to_string(),
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+    let shift_key = |k: &str| KeyEvent {
+        key: k.to_string(),
+        ctrl: false,
+        shift: true,
+        alt: false,
+    };
+
+    let mut app = IvApp::new_headless(Some(shoot_dir.clone()), cfg, None, cache_path);
+    assert!(!app.can_undo());
+    assert!(!app.can_redo());
+
+    // Mark Keep with 'a', undo with 'u', redo with 'C-r', unmark with 'U', undo 'C-z', redo 'C-S-z'.
+    app.handle_key_event(key("a"));
+    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Keep);
+    assert!(app.can_undo());
+
+    app.handle_key_event(key("u"));
+    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Unmarked);
+    assert!(app.can_redo());
+
+    app.handle_key_event(ctrl_key("r"));
+    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Keep);
+
+    app.handle_key_event(shift_key("U"));
+    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Unmarked);
+
+    app.handle_key_event(ctrl_key("z"));
+    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Keep);
+
+    app.handle_key_event(ctrl_shift_key("z"));
+    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Unmarked);
+
+    // Edit in Crop mode: C-z and C-S-z undo/redo while staying in Crop mode.
+    app.handle_key_event(key("c"));
+    assert_eq!(app.mode(), Mode::Crop);
+    app.handle_key_event(key("+"));
+    assert!((app.active_photo().unwrap().edit.exposure_ev - 0.1).abs() < 1e-4);
+    app.handle_key_event(ctrl_key("z"));
+    assert_eq!(app.mode(), Mode::Crop);
+    assert!((app.active_photo().unwrap().edit.exposure_ev - 0.0).abs() < 1e-4);
+    app.handle_key_event(ctrl_shift_key("z"));
+    assert_eq!(app.mode(), Mode::Crop);
+    assert!((app.active_photo().unwrap().edit.exposure_ev - 0.1).abs() < 1e-4);
+    app.handle_key_event(key("Escape"));
+    assert_eq!(app.mode(), Mode::Normal);
+
+    // Variant create & delete via commands, then :undo 2 and :redo 2.
+    app.apply_action(iv::ui::keymap::parse_command(":variant duplicate").unwrap());
+    assert_eq!(app.shoot().unwrap().photos.len(), 3);
+    app.apply_action(iv::ui::keymap::parse_command(":variant delete").unwrap());
+    assert_eq!(app.shoot().unwrap().photos.len(), 2);
+
+    app.apply_action(iv::ui::keymap::parse_command(":undo 2").unwrap());
+    assert_eq!(app.shoot().unwrap().photos.len(), 2);
+    assert_eq!(app.active_photo().unwrap().stem, "A");
+
+    app.apply_action(iv::ui::keymap::parse_command(":redo 1").unwrap());
+    assert_eq!(app.shoot().unwrap().photos.len(), 3);
+
+    // History survives flushing .iv.json, and undo re-dirties the manifest.
+    app.apply_action(Action::JumpFirst);
+    app.handle_key_event(key("a"));
+    app.flush_if_dirty();
+    assert!(!app.shoot().unwrap().manifest_dirty);
+    assert!(app.can_undo());
+    app.handle_key_event(key("u"));
+    assert!(app.shoot().unwrap().manifest_dirty);
+    app.handle_key_event(ctrl_key("r"));
+    assert_eq!(app.shoot().unwrap().photos[0].mark, Mark::Keep);
+
+    // Executing the shoot is a hard boundary clearing undo & redo history.
+    app.apply_action(Action::Execute);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if !app.has_active_background_jobs() && !app.job_summaries().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for execute");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.can_undo());
+    assert!(!app.can_redo());
+    assert!(shoot_dir.join("selected/A.JPG").is_file());
+}

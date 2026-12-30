@@ -45,6 +45,7 @@ pub enum StatusBarAction {
 #[derive(Debug, Clone, Default)]
 pub struct HistogramOverlayOutput {
     pub updated_edit: Option<EditParams>,
+    pub drag_finished: bool,
     pub mode_toggled: bool,
     pub auto_levels_requested: bool,
     pub close_requested: bool,
@@ -55,12 +56,14 @@ pub struct HistogramOverlayOutput {
 pub struct CropToolbarOutput {
     pub updated_edit: Option<EditParams>,
     pub straighten_dragging: bool,
+    pub drag_finished: bool,
     pub close_requested: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct HistogramWidgetResult {
     levels_changed: bool,
+    drag_finished: bool,
     mode_toggled: bool,
     close_requested: bool,
 }
@@ -293,10 +296,12 @@ fn draw_histogram_widget(
                 if edit.black_level_u8() != 0 {
                     edit.black_point = 0.0;
                     res.levels_changed = true;
+                    res.drag_finished = true;
                 }
             } else if edit.white_level_u8() != 255 {
                 edit.white_point = 1.0;
                 res.levels_changed = true;
+                res.drag_finished = true;
             }
             active_handle = 0;
         } else {
@@ -330,6 +335,9 @@ fn draw_histogram_widget(
                 }
             }
 
+            if track_resp.drag_stopped() {
+                res.drag_finished = true;
+            }
             if track_resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
                 active_handle = 0;
             }
@@ -415,6 +423,9 @@ pub fn show_histogram_overlay(
                     if wres.levels_changed {
                         levels_changed = true;
                     }
+                    if wres.drag_finished {
+                        out.drag_finished = true;
+                    }
 
                     if let Some(draft) = draft_opt.as_mut() {
                         ui.add_space(2.0);
@@ -462,6 +473,7 @@ pub fn show_histogram_overlay(
                                 {
                                     draft.reset_levels();
                                     levels_changed = true;
+                                    out.drag_finished = true;
                                 }
                             });
                         });
@@ -1165,6 +1177,7 @@ pub fn show_crop_toolbar(
                                     draft.straighten_deg,
                                 );
                                 changed = true;
+                                out.drag_finished = true;
                             }
                         }
 
@@ -1187,6 +1200,7 @@ pub fn show_crop_toolbar(
                                 draft.straighten_deg,
                             );
                             changed = true;
+                            out.drag_finished = true;
                         }
 
                         ui.separator();
@@ -1198,6 +1212,7 @@ pub fn show_crop_toolbar(
                                 .suffix("°"),
                         );
                         out.straighten_dragging = straight_resp.dragged();
+                        out.drag_finished |= straight_resp.drag_stopped();
                         if straight_resp.changed() {
                             draft.crop = clamp_crop_to_rotated_bounds(
                                 draft.crop,
@@ -1218,6 +1233,7 @@ pub fn show_crop_toolbar(
                         {
                             draft.reset_crop();
                             changed = true;
+                            out.drag_finished = true;
                         }
 
                         if ui

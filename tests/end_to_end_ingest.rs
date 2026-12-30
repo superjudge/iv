@@ -907,3 +907,75 @@ fn headless_iv_app_fifo_multi_batch_ingest_hud_continue_browsing_and_decoupled_c
     app.apply_action(Action::ExitToNormal);
     assert!(app.job_summaries().is_empty());
 }
+
+#[test]
+fn headless_iv_app_ingest_undo_redo_and_enqueue_boundary() {
+    use iv::model::Mark;
+    use iv::ui::keymap::Action;
+
+    let dir = tempfile::tempdir().unwrap();
+    let card = dir.path().join("CARD");
+    let lib = dir.path().join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let jpg_a = make_exif_jpeg(16, 16, "2026:12:22 08:00:00");
+    let jpg_b = make_exif_jpeg(24, 16, "2026:12:22 09:00:00");
+    write_file(&card.join("DCIM/100_FUJI/DSCF0001.JPG"), &jpg_a);
+    write_file(&card.join("DCIM/100_FUJI/DSCF0002.JPG"), &jpg_b);
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".into(),
+            path: lib,
+            ingest_default: true,
+        }],
+        ..Default::default()
+    };
+    let mut app = IvApp::new_headless(None, cfg, None, cache_path);
+    app.open_ingest(Some(card));
+    assert_eq!(app.ingest_state().unwrap().photos.len(), 2);
+    assert!(!app.can_undo());
+
+    let ctrl_r = KeyEvent {
+        key: "r".to_string(),
+        ctrl: true,
+        shift: false,
+        alt: false,
+    };
+
+    // Pre-ingest edit & mark support undo/redo via u and C-r.
+    app.handle_key_event(key("+"));
+    app.handle_key_event(key("a"));
+    assert!(app.can_undo());
+    assert_eq!(app.ingest_state().unwrap().photos[0].mark, Mark::Keep);
+    assert!((app.ingest_state().unwrap().photos[0].edit.exposure_ev - 0.1).abs() < 1e-4);
+
+    app.handle_key_event(key("u"));
+    assert_eq!(app.ingest_state().unwrap().photos[0].mark, Mark::Unmarked);
+    app.handle_key_event(key("u"));
+    assert!((app.ingest_state().unwrap().photos[0].edit.exposure_ev - 0.0).abs() < 1e-4);
+    assert!(app.can_redo());
+
+    app.handle_key_event(ctrl_r.clone());
+    app.handle_key_event(ctrl_r);
+    assert_eq!(app.ingest_state().unwrap().photos[0].mark, Mark::Keep);
+    assert!((app.ingest_state().unwrap().photos[0].edit.exposure_ev - 0.1).abs() < 1e-4);
+
+    // Enqueuing an ingest batch is a hard boundary clearing ingest undo/redo history.
+    app.apply_action(Action::Execute);
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+    assert!(!app.can_undo());
+    assert!(!app.can_redo());
+
+    // Drain background ingest + cache jobs cleanly before tempdir drop.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if !app.has_active_background_jobs() && !app.job_summaries().is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for ingest");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

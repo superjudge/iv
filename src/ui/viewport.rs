@@ -406,15 +406,20 @@ pub struct PhotoViewportInput<'a> {
     pub decode_error: Option<&'a str>,
 }
 
+/// Output from rendering [`show_photo_viewport`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewportOutput {
+    pub edit_changed: bool,
+    pub drag_finished: bool,
+}
+
 /// Renders the GPU-accelerated single-photo viewport with zoom/pan and Crop-mode handles.
-///
-/// Returns `true` if the user interactively modified `edit.crop`.
 pub fn show_photo_viewport(
     ui: &mut egui::Ui,
     state: &mut ViewportState,
     input: PhotoViewportInput<'_>,
     edit: &mut EditParams,
-) -> bool {
+) -> ViewportOutput {
     let PhotoViewportInput {
         photo_key,
         generation,
@@ -444,7 +449,7 @@ pub fn show_photo_viewport(
             egui::FontId::proportional(15.0),
             color,
         );
-        return false;
+        return ViewportOutput::default();
     };
 
     let ppp = ui.ctx().pixels_per_point();
@@ -456,6 +461,7 @@ pub fn show_photo_viewport(
     let mut tf = NormalizedTransform::from_edit(img.width, img.height, edit);
     let (out_w, out_h) = tf.output_size(img.width, img.height);
     let mut edit_changed = false;
+    let mut drag_finished = false;
 
     if crop_mode {
         state.hold_zoom = false;
@@ -513,6 +519,9 @@ pub fn show_photo_viewport(
             }
         }
 
+        if response.drag_stopped() {
+            drag_finished = true;
+        }
         if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             state.active_crop_drag = None;
         }
@@ -632,7 +641,10 @@ pub fn show_photo_viewport(
         ui.painter().add(callback);
     }
 
-    edit_changed
+    ViewportOutput {
+        edit_changed,
+        drag_finished,
+    }
 }
 
 #[cfg(test)]

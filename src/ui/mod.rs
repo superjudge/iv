@@ -410,6 +410,14 @@ impl IvApp {
         self.session.ingest()
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.session.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.session.can_redo()
+    }
+
     /// Opens the **Ingest** view for an optional mounted **Ingest Source** path.
     pub fn open_ingest(&mut self, path: Option<PathBuf>) {
         self.apply_action(Action::OpenIngest(path));
@@ -1633,6 +1641,9 @@ impl IvApp {
             if let Some(updated) = toolbar.updated_edit {
                 self.apply_widget(WidgetEvent::SetEdit(updated));
             }
+            if toolbar.drag_finished {
+                self.apply_widget(WidgetEvent::EndEditDrag);
+            }
             if toolbar.close_requested {
                 self.apply_widget(WidgetEvent::CloseCropToolbar);
             }
@@ -1663,6 +1674,7 @@ impl IvApp {
             };
             let HistogramOverlayOutput {
                 updated_edit,
+                drag_finished,
                 mode_toggled,
                 auto_levels_requested,
                 close_requested,
@@ -1680,6 +1692,9 @@ impl IvApp {
                 self.apply_widget(WidgetEvent::RequestAutoLevels);
             } else if let Some(updated) = updated_edit {
                 self.apply_widget(WidgetEvent::SetEdit(updated));
+            }
+            if drag_finished {
+                self.apply_widget(WidgetEvent::EndEditDrag);
             }
             if close_requested {
                 self.apply_widget(WidgetEvent::CloseHistogram);
@@ -1921,7 +1936,7 @@ impl IvApp {
                     && active.jpeg_path.is_some()
                     && !peeking_original;
 
-                let changed = show_photo_viewport(
+                let vp_out = show_photo_viewport(
                     ui,
                     &mut self.viewport,
                     PhotoViewportInput {
@@ -1935,8 +1950,11 @@ impl IvApp {
                     },
                     &mut draft_edit,
                 );
-                if changed && !peeking_original && !self.session.is_view_read_only() {
+                if vp_out.edit_changed && !peeking_original && !self.session.is_view_read_only() {
                     self.apply_widget(WidgetEvent::SetEdit(draft_edit));
+                }
+                if vp_out.drag_finished {
+                    self.apply_widget(WidgetEvent::EndEditDrag);
                 }
             } else {
                 let empty_msg = if let Some(ing) = self.session.ingest()

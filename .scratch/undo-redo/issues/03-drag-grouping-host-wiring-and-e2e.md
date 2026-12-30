@@ -1,6 +1,6 @@
 # 03: Interactive drag grouping, host wiring, and e2e tests
 
-Status: ready-for-agent
+Status: done
 
 ## Scope
 
