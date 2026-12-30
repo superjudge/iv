@@ -111,6 +111,16 @@ impl KeyRouter {
     /// Returns `true` if `mode` has a `C-<ch>` binding or prefix for `ch`.
     pub fn wants_ctrl_key(&self, mode: Mode, ch: char) -> bool {
         let token = format!("C-{}", ch.to_ascii_lowercase());
+        self.wants_key_token(mode, token)
+    }
+
+    /// Returns `true` if `mode` has a `C-S-<ch>` binding or prefix for `ch`.
+    pub fn wants_ctrl_shift_key(&self, mode: Mode, ch: char) -> bool {
+        let token = format!("C-S-{}", ch.to_ascii_lowercase());
+        self.wants_key_token(mode, token)
+    }
+
+    fn wants_key_token(&self, mode: Mode, token: String) -> bool {
         let table = match mode {
             Mode::Normal => &self.normal_bindings,
             Mode::Crop => &self.crop_bindings,
@@ -366,6 +376,8 @@ impl KeyRouter {
             Action::MovePrev(base) => Action::MovePrev(base.saturating_mul(count.max(1))),
             Action::MoveUp(base) => Action::MoveUp(base.saturating_mul(count.max(1))),
             Action::MoveDown(base) => Action::MoveDown(base.saturating_mul(count.max(1))),
+            Action::Undo(base) => Action::Undo(base.saturating_mul(count.max(1))),
+            Action::Redo(base) => Action::Redo(base.saturating_mul(count.max(1))),
             Action::EnterCommand => {
                 self.command_buffer.clear();
                 self.completion_candidates.clear();
@@ -446,7 +458,21 @@ pub fn parse_key_sequence(
                 "up" => "Up".to_string(),
                 "down" => "Down".to_string(),
                 _ => {
-                    if let Some(ctrl_arg) = lower
+                    if let Some(cs_arg) = lower
+                        .strip_prefix("c-s-")
+                        .or_else(|| lower.strip_prefix("ctrl-shift-"))
+                        .or_else(|| lower.strip_prefix("s-c-"))
+                        .or_else(|| lower.strip_prefix("shift-ctrl-"))
+                    {
+                        let mut chars = cs_arg.chars();
+                        let Some(ch) = chars.next() else {
+                            return Err(format!("Invalid Ctrl+Shift key token: <{inner}>"));
+                        };
+                        if chars.next().is_some() || !ch.is_ascii() || ch.is_whitespace() {
+                            return Err(format!("Invalid Ctrl+Shift key token: <{inner}>"));
+                        }
+                        format!("C-S-{}", ch.to_ascii_lowercase())
+                    } else if let Some(ctrl_arg) = lower
                         .strip_prefix("c-")
                         .or_else(|| lower.strip_prefix("ctrl-"))
                     {
@@ -465,6 +491,13 @@ pub fn parse_key_sequence(
             };
             out.push(token);
             rest = &after_lt[end + 1..];
+        } else if let Some(after_cs) = rest.strip_prefix("C-S-")
+            && let Some(ch) = after_cs.chars().next()
+            && ch.is_ascii()
+            && !ch.is_whitespace()
+        {
+            out.push(format!("C-S-{}", ch.to_ascii_lowercase()));
+            rest = &after_cs[ch.len_utf8()..];
         } else if let Some(after_c) = rest.strip_prefix("C-")
             && let Some(ch) = after_c.chars().next()
             && ch.is_ascii()
@@ -512,7 +545,11 @@ fn default_normal_bindings(leader: &str, localleader: &str) -> BTreeMap<Vec<Stri
     bind(&["p"], Action::SetMark(Mark::Keep));
     bind(&["x"], Action::SetMark(Mark::Reject));
     bind(&["d"], Action::SetMark(Mark::Trash));
-    bind(&["u"], Action::SetMark(Mark::Unmarked));
+    bind(&["U"], Action::SetMark(Mark::Unmarked));
+    bind(&["u"], Action::Undo(1));
+    bind(&["C-r"], Action::Redo(1));
+    bind(&["C-z"], Action::Undo(1));
+    bind(&["C-S-z"], Action::Redo(1));
     bind(&["m"], Action::ToggleSelect);
     bind(&["V"], Action::ToggleSelectRange);
     bind(&["M"], Action::ClearSelection);
@@ -588,6 +625,8 @@ fn default_crop_bindings() -> BTreeMap<Vec<String>, Action> {
     bind(&["W"], Action::AdjustWhitePoint(2));
     bind(&["A"], Action::AutoLevels);
     bind(&["H"], Action::ToggleHistogram);
+    bind(&["C-z"], Action::Undo(1));
+    bind(&["C-S-z"], Action::Redo(1));
     bind(&[":"], Action::EnterCommand);
     bind(&["?"], Action::ToggleHelp);
     bind(&["/"], Action::JumpShoot(None));
@@ -682,6 +721,8 @@ fn format_display_token(tok: &str, leader: &str, localleader: &str) -> String {
         "<localleader>".to_string()
     } else if tok == " " {
         "Space".to_string()
+    } else if let Some(ch) = tok.strip_prefix("C-S-") {
+        format!("Ctrl+Shift+{}", ch.to_ascii_uppercase())
     } else if let Some(ch) = tok.strip_prefix("C-") {
         format!("Ctrl+{ch}")
     } else {
@@ -731,8 +772,9 @@ fn normalize_event_key(ev: &KeyEvent) -> Option<String> {
         return None;
     }
     if ev.ctrl {
-        if !ev.shift && ev.key.len() == 1 {
-            return Some(format!("C-{}", ev.key.to_ascii_lowercase()));
+        if ev.key.len() == 1 {
+            let prefix = if ev.shift { "C-S-" } else { "C-" };
+            return Some(format!("{prefix}{}", ev.key.to_ascii_lowercase()));
         }
         return None;
     }
@@ -785,6 +827,15 @@ mod tests {
             key: k.to_string(),
             ctrl: true,
             shift: false,
+            alt: false,
+        }
+    }
+
+    fn ctrl_shift(k: &str) -> KeyEvent {
+        KeyEvent {
+            key: k.to_string(),
+            ctrl: true,
+            shift: true,
             alt: false,
         }
     }
@@ -1036,9 +1087,34 @@ mod tests {
             vec![Action::SetMark(Mark::Trash)]
         );
         assert_eq!(
-            r.handle_key(Mode::Normal, key("u")),
+            r.handle_key(Mode::Normal, shift("U")),
             vec![Action::SetMark(Mark::Unmarked)]
         );
+        assert_eq!(r.handle_key(Mode::Normal, key("u")), vec![Action::Undo(1)]);
+        assert_eq!(r.handle_key(Mode::Normal, ctrl("r")), vec![Action::Redo(1)]);
+        assert_eq!(r.handle_key(Mode::Normal, ctrl("z")), vec![Action::Undo(1)]);
+        assert_eq!(
+            r.handle_key(Mode::Normal, ctrl_shift("z")),
+            vec![Action::Redo(1)]
+        );
+        assert_eq!(r.handle_key(Mode::Crop, ctrl("z")), vec![Action::Undo(1)]);
+        assert_eq!(
+            r.handle_key(Mode::Crop, ctrl_shift("z")),
+            vec![Action::Redo(1)]
+        );
+        assert!(r.wants_ctrl_key(Mode::Normal, 'r'));
+        assert!(r.wants_ctrl_key(Mode::Normal, 'z'));
+        assert!(r.wants_ctrl_shift_key(Mode::Normal, 'z'));
+        assert!(r.wants_ctrl_key(Mode::Crop, 'z'));
+        assert!(r.wants_ctrl_shift_key(Mode::Crop, 'z'));
+        assert!(!r.wants_ctrl_shift_key(Mode::Normal, 'r'));
+        assert!(!r.wants_ctrl_shift_key(Mode::Command, 'z'));
+
+        // Vi counts multiply undo/redo
+        assert!(r.handle_key(Mode::Normal, key("3")).is_empty());
+        assert_eq!(r.handle_key(Mode::Normal, key("u")), vec![Action::Undo(3)]);
+        assert!(r.handle_key(Mode::Normal, key("2")).is_empty());
+        assert_eq!(r.handle_key(Mode::Normal, ctrl("r")), vec![Action::Redo(2)]);
         assert_eq!(
             r.handle_key(Mode::Normal, key("z")),
             vec![Action::ToggleZoom]
@@ -1211,6 +1287,18 @@ mod tests {
             Ok(vec!["C-d".to_string()])
         );
         assert_eq!(
+            parse_key_sequence("<C-S-z>", " ", ","),
+            Ok(vec!["C-S-z".to_string()])
+        );
+        assert_eq!(
+            parse_key_sequence("<Ctrl-Shift-Z>", " ", ","),
+            Ok(vec!["C-S-z".to_string()])
+        );
+        assert_eq!(
+            parse_key_sequence("C-S-z", " ", ","),
+            Ok(vec!["C-S-z".to_string()])
+        );
+        assert_eq!(
             parse_key_sequence("<ctrl-W>", " ", ","),
             Ok(vec!["C-w".to_string()])
         );
@@ -1243,6 +1331,8 @@ mod tests {
         ux.keymap
             .insert("<leader>q".to_string(), ":quit".to_string());
         ux.keymap.insert("<C-n>".to_string(), ":next 5".to_string());
+        ux.keymap
+            .insert("<C-S-y>".to_string(), ":undo 2".to_string());
         // Unbind default 'd' via "nop" and 'x' via ""
         ux.keymap.insert("d".to_string(), "nop".to_string());
         ux.keymap.insert("x".to_string(), "".to_string());
@@ -1271,6 +1361,11 @@ mod tests {
             vec![Action::MoveNext(5)]
         );
         assert!(r.wants_ctrl_key(Mode::Normal, 'n'));
+        assert_eq!(
+            r.handle_key(Mode::Normal, ctrl_shift("y")),
+            vec![Action::Undo(2)]
+        );
+        assert!(r.wants_ctrl_shift_key(Mode::Normal, 'y'));
         assert!(r.handle_key(Mode::Normal, key("d")).is_empty());
         assert!(r.handle_key(Mode::Normal, key("x")).is_empty());
 
@@ -1282,6 +1377,9 @@ mod tests {
                 .iter()
                 .any(|e| e.section == "Normal" && e.keys == "Ctrl+n" && e.command == ":next 5")
         );
+        assert!(sheet.iter().any(|e| {
+            e.section == "Normal" && e.keys == "Ctrl+Shift+Y" && e.command == ":undo 2"
+        }));
         assert!(
             !sheet
                 .iter()

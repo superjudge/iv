@@ -301,14 +301,16 @@ impl<'a> InputConsumption<'a> {
         if self.in_sidebar_filter {
             return false;
         }
-        if self.consume_ctrl
-            && query.ctrl
-            && !query.alt
-            && !query.shift
-            && query
+        let wants_ctrl = if query.shift {
+            query
+                .ascii_char
+                .is_some_and(|ch| self.key_router.wants_ctrl_shift_key(self.mode, ch))
+        } else {
+            query
                 .ascii_char
                 .is_some_and(|ch| self.key_router.wants_ctrl_key(self.mode, ch))
-        {
+        };
+        if self.consume_ctrl && query.ctrl && !query.alt && wants_ctrl {
             false
         } else if !self.was_in_command && (query.ctrl || query.alt || query.command) {
             true
@@ -1080,6 +1082,7 @@ impl UiSession {
             Action::Variant(variant_action) => {
                 self.handle_variant_action(variant_action, ctx.now, &mut effects);
             }
+            Action::Undo(_) | Action::Redo(_) => {}
             Action::Execute => {
                 self.request_execute(ctx.now, &mut effects);
             }

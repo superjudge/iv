@@ -92,6 +92,8 @@ pub enum Action {
     CycleAspect,
     FlipAspect,
     ResetEdits,
+    Undo(usize),
+    Redo(usize),
     Execute,
     Reload,
     OpenPath(PathBuf),
@@ -173,6 +175,10 @@ impl Action {
             Action::CycleAspect => ":aspect next".to_string(),
             Action::FlipAspect => ":aspect flip".to_string(),
             Action::ResetEdits => ":reset".to_string(),
+            Action::Undo(1) => ":undo".to_string(),
+            Action::Undo(n) => format!(":undo {n}"),
+            Action::Redo(1) => ":redo".to_string(),
+            Action::Redo(n) => format!(":redo {n}"),
             Action::Execute => ":execute".to_string(),
             Action::Reload => ":reload".to_string(),
             Action::OpenPath(p) => format!(":open {}", p.display()),
@@ -264,6 +270,8 @@ impl Action {
             Action::CycleAspect => "Cycle crop aspect ratio preset",
             Action::FlipAspect => "Flip crop aspect orientation",
             Action::ResetEdits => "Reset all edits",
+            Action::Undo(_) => "Undo last staged change",
+            Action::Redo(_) => "Redo last undone change",
             Action::Execute => "Execute file moves & exports",
             Action::Reload => "Reload current shoot & config",
             Action::OpenPath(_) => "Open shoot or image path",
@@ -500,6 +508,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &["reset-edits", "reset_edits"],
         usage: ":reset",
         description: "Reset all edits on the active photo",
+    },
+    CommandSpec {
+        name: "undo",
+        aliases: &[],
+        usage: ":undo [N]",
+        description: "Undo the last N staged changes",
+    },
+    CommandSpec {
+        name: "redo",
+        aliases: &[],
+        usage: ":redo [N]",
+        description: "Redo the last N undone changes",
     },
     CommandSpec {
         name: "execute",
@@ -859,6 +879,8 @@ pub fn parse_command(cmd: &str) -> Result<Action, String> {
             reject_extra_args(&verb, rest)?;
             Ok(Action::ResetEdits)
         }
+        "undo" => Ok(Action::Undo(parse_optional_count(&verb, rest)?)),
+        "redo" => Ok(Action::Redo(parse_optional_count(&verb, rest)?)),
         "w" | "exec" | "execute" => {
             reject_extra_args(raw_verb, rest)?;
             Ok(Action::Execute)
@@ -1137,6 +1159,10 @@ mod tests {
         assert_eq!(parse_command("aspect next"), Ok(Action::CycleAspect));
         assert_eq!(parse_command("aspect flip"), Ok(Action::FlipAspect));
         assert_eq!(parse_command("reset"), Ok(Action::ResetEdits));
+        assert_eq!(parse_command("undo"), Ok(Action::Undo(1)));
+        assert_eq!(parse_command(":undo 3"), Ok(Action::Undo(3)));
+        assert_eq!(parse_command("redo"), Ok(Action::Redo(1)));
+        assert_eq!(parse_command(":redo 2"), Ok(Action::Redo(2)));
 
         assert_eq!(parse_command("w"), Ok(Action::Execute));
         assert_eq!(parse_command("execute"), Ok(Action::Execute));
@@ -1174,6 +1200,10 @@ mod tests {
         assert!(parse_command("sidebar extra").is_err());
         assert!(parse_command("keep extra").is_err());
         assert!(parse_command("next 0").is_err());
+        assert!(parse_command("undo 0").is_err());
+        assert!(parse_command("redo 0").is_err());
+        assert!(parse_command("undo -1").is_err());
+        assert!(parse_command("redo abc").is_err());
         assert!(parse_command("exposure 13.0").is_err());
         assert!(parse_command("exposure NaN").is_err());
         assert!(parse_command("straighten 45").is_err());
@@ -1350,6 +1380,10 @@ mod tests {
             Action::CycleAspect,
             Action::FlipAspect,
             Action::ResetEdits,
+            Action::Undo(1),
+            Action::Undo(3),
+            Action::Redo(1),
+            Action::Redo(2),
             Action::Execute,
             Action::Reload,
             Action::OpenPath(PathBuf::from("/tmp/shoot")),

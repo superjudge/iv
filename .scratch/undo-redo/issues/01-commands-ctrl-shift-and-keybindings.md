@@ -1,6 +1,6 @@
 # 01: Commands, Ctrl+Shift key support, and keybindings
 
-Status: ready-for-agent
+Status: done
 
 ## Scope
 
