@@ -402,4 +402,27 @@ mod tests {
         assert_eq!(states[0].shoots[0].counts.total, 1);
         assert_eq!(states[0].shoots[1].counts.total, 0);
     }
+
+    #[test]
+    fn scan_library_discovers_trash_only_shoot_without_recursing_into_trash() {
+        let cache_dir = TempDir::new().unwrap();
+        let cache_path = cache_dir.path().join("library_cache.json");
+        let root_dir = TempDir::new().unwrap();
+        let lib = root_dir.path().join("Photos");
+
+        write_tiny_jpeg(&lib.join("2026/2026-12-31-all-trashed/trash/IMG_0001.JPG"));
+
+        let roots = vec![LibraryRoot {
+            name: "Main".to_string(),
+            path: lib.clone(),
+            ingest_default: false,
+        }];
+        let states = scan_library(&roots, &cache_path);
+        assert_eq!(states[0].shoots.len(), 1);
+        let shoot = &states[0].shoots[0];
+        assert_eq!(shoot.rel_path, "2026/2026-12-31-all-trashed");
+        assert_eq!(shoot.counts.total, 1);
+        assert_eq!(shoot.counts.trashed, 1);
+        assert_eq!(shoot.counts.unhandled, 0);
+    }
 }

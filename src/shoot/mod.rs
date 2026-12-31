@@ -207,7 +207,8 @@ fn is_visible_photo_entry(entry: &DirEntry) -> bool {
         .is_some_and(is_supported_ext)
 }
 
-/// Returns `true` if `dir` directly contains supported images, `.iv.json`, `selected/`, or `rejected/`.
+/// Returns `true` if `dir` directly contains supported images, `.iv.json`, `selected/`, `rejected/`,
+/// `trash/`, or a `delivered/` tree with viewable images.
 pub fn is_shoot_dir(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
@@ -224,7 +225,7 @@ pub fn is_shoot_dir(dir: &Path) -> bool {
         if name_str == MANIFEST_FILENAME && is_dir_entry_file(&entry) {
             return true;
         }
-        if (name_str == "selected" || name_str == "rejected") && is_dir_entry_dir(&entry) {
+        if matches!(name_str, "selected" | "rejected" | "trash") && is_dir_entry_dir(&entry) {
             return true;
         }
         if name_str == "delivered"
@@ -1403,6 +1404,10 @@ mod tests {
         let shoot_with_selected = TempDir::new().unwrap();
         std::fs::create_dir(shoot_with_selected.path().join("selected")).unwrap();
         assert!(is_shoot_dir(shoot_with_selected.path()));
+
+        let shoot_with_trash_only = TempDir::new().unwrap();
+        std::fs::create_dir(shoot_with_trash_only.path().join("trash")).unwrap();
+        assert!(is_shoot_dir(shoot_with_trash_only.path()));
 
         let dir = TempDir::new().unwrap();
         write_jpeg(&dir.path().join("A.JPG"), Some("2026:12:13 09:00:00"));
