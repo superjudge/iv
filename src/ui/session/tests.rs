@@ -1598,6 +1598,8 @@ fn ingest_session_handles_open_replan_modal_escape_and_execute_guards() {
         items: Vec::new(),
         video_count: 1,
         video_examples: vec!["CLIP.MOV".into()],
+        mtp_storages: Vec::new(),
+        active_mtp_storage_id: None,
     };
     let fx_scan = s.adopt_ingest_scan(&card, Ok(scan), roots, BTreeMap::new(), now);
     assert_eq!(s.ingest().unwrap().selected_root_idx, Some(1));
@@ -1714,6 +1716,7 @@ fn ingest_pre_culling_edits_raw_guard_replan_and_discard_confirmation() {
                     file_name: "A.JPG".into(),
                     size_bytes: 100,
                     mtime: None,
+                    mtp_handle: None,
                 }),
                 raw: None,
                 capture_time: None,
@@ -1732,6 +1735,7 @@ fn ingest_pre_culling_edits_raw_guard_replan_and_discard_confirmation() {
                     file_name: "B_RAW.RAF".into(),
                     size_bytes: 200,
                     mtime: None,
+                    mtp_handle: None,
                 }),
                 capture_time: None,
                 date_source: IngestDateSource::FileMtime,
@@ -1748,6 +1752,7 @@ fn ingest_pre_culling_edits_raw_guard_replan_and_discard_confirmation() {
                     file_name: "C.JPG".into(),
                     size_bytes: 100,
                     mtime: None,
+                    mtp_handle: None,
                 }),
                 raw: None,
                 capture_time: None,
@@ -1759,6 +1764,8 @@ fn ingest_pre_culling_edits_raw_guard_replan_and_discard_confirmation() {
         ],
         video_count: 0,
         video_examples: Vec::new(),
+        mtp_storages: Vec::new(),
+        active_mtp_storage_id: None,
     };
     let roots = vec![IngestTargetRoot {
         config_index: 0,
@@ -1864,6 +1871,7 @@ fn ingest_hides_handled_items_reveals_on_toggle_and_allows_remarking_skipped_tra
             file_name: format!("{name}.JPG"),
             size_bytes: 100,
             mtime: None,
+            mtp_handle: None,
         }),
         raw: None,
         capture_time: None,
@@ -1882,6 +1890,8 @@ fn ingest_hides_handled_items_reveals_on_toggle_and_allows_remarking_skipped_tra
         ],
         video_count: 0,
         video_examples: Vec::new(),
+        mtp_storages: Vec::new(),
+        active_mtp_storage_id: None,
     };
     let mut handled = BTreeMap::new();
     handled.insert("dcim/100/old_copy".into(), IngestDisposition::Copied);
@@ -1964,6 +1974,7 @@ fn ingest_batch_selection_range_and_named_shoot_commands() {
             file_name: format!("{name}.JPG"),
             size_bytes: 100,
             mtime: None,
+            mtp_handle: None,
         }),
         raw: None,
         capture_time: None,
@@ -1983,6 +1994,8 @@ fn ingest_batch_selection_range_and_named_shoot_commands() {
         ],
         video_count: 0,
         video_examples: Vec::new(),
+        mtp_storages: Vec::new(),
+        active_mtp_storage_id: None,
     };
     let roots = vec![IngestTargetRoot {
         config_index: 0,
@@ -2106,12 +2119,14 @@ fn sidebar_navigates_activates_refreshes_and_disconnects_ingest_sources() {
             root_path: PathBuf::from("/media/EOS_DIGITAL"),
             photo_count: 12,
             video_count: 1,
+            kind: crate::ingest::detect::IngestSourceKind::Mounted,
         },
         DetectedIngestSource {
             label: "FUJI_X100".into(),
             root_path: PathBuf::from("/media/FUJI_X100"),
             photo_count: 4,
             video_count: 0,
+            kind: crate::ingest::detect::IngestSourceKind::Mounted,
         },
     ]);
     let _ = s.adopt_library_scan(drives);
@@ -2603,6 +2618,7 @@ fn fifo_ingest_enqueue_hides_locks_resets_slug_and_restores_on_cancel_or_error()
             file_name: format!("{stem}.JPG"),
             size_bytes: 100,
             mtime: None,
+            mtp_handle: None,
         }),
         raw: None,
         capture_time: None,
@@ -2621,6 +2637,8 @@ fn fifo_ingest_enqueue_hides_locks_resets_slug_and_restores_on_cancel_or_error()
         ],
         video_count: 0,
         video_examples: Vec::new(),
+        mtp_storages: Vec::new(),
+        active_mtp_storage_id: None,
     };
     let _ = s.adopt_ingest_scan(
         Path::new("/card"),
@@ -3636,6 +3654,7 @@ fn undo_redo_boundaries_guards_and_ingest_history() {
                 file_name: "CARD1.JPG".into(),
                 size_bytes: 10,
                 mtime: None,
+                mtp_handle: None,
             }),
             raw: None,
             capture_time: None,
@@ -3646,6 +3665,8 @@ fn undo_redo_boundaries_guards_and_ingest_history() {
         }],
         video_count: 0,
         video_examples: Vec::new(),
+        mtp_storages: Vec::new(),
+        active_mtp_storage_id: None,
     };
     let mut handled = BTreeMap::new();
     handled.insert("dcim/100/card1".into(), IngestDisposition::Copied);

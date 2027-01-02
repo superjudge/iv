@@ -217,6 +217,7 @@ mod tests {
             file_name: name.to_string(),
             size_bytes: bytes.len() as u64,
             mtime: None,
+            mtp_handle: None,
         }
     }
 

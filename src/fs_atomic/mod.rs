@@ -23,17 +23,17 @@ pub(crate) use path_safety::{
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Removes a temporary file on drop unless `disarm()` is called after successful placement.
-struct TempPathGuard {
+pub(crate) struct TempPathGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl TempPathGuard {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -46,7 +46,7 @@ impl Drop for TempPathGuard {
     }
 }
 
-fn normalized_parent(path: &Path) -> Option<&Path> {
+pub(crate) fn normalized_parent(path: &Path) -> Option<&Path> {
     let parent = path.parent()?;
     if parent.as_os_str().is_empty() {
         Some(Path::new("."))
@@ -77,7 +77,7 @@ fn resolve_target(path: &Path) -> std::io::Result<(&Path, bool, &OsStr)> {
 
 /// Returns `(TempPathGuard, File)` in drop order so the file handle always closes
 /// before `TempPathGuard` attempts `remove_file` on early error returns (required on Windows).
-fn create_unique_temp_file(
+pub(crate) fn create_unique_temp_file(
     dir: &Path,
     file_name: &OsStr,
     suffix: &str,

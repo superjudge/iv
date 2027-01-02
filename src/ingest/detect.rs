@@ -6,13 +6,22 @@ use crate::decode::{is_jpeg_ext, is_raw_ext};
 
 use super::is_video_ext;
 
-/// A mounted volume containing a `DCIM/` directory discovered as a candidate **Ingest Source**.
+/// Transport kind of a discovered **Ingest Source**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IngestSourceKind {
+    #[default]
+    Mounted,
+    Mtp,
+}
+
+/// A mounted volume or passive USB MTP/PTP device discovered as a candidate **Ingest Source**.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedIngestSource {
     pub label: String,
     pub root_path: PathBuf,
     pub photo_count: usize,
     pub video_count: usize,
+    pub kind: IngestSourceKind,
 }
 
 /// A parsed mount table entry (from `/proc/mounts` on Linux).
@@ -243,6 +252,7 @@ pub fn inspect_ingest_source_dir(mount_path: &Path) -> Option<DetectedIngestSour
         root_path: mount_path.to_path_buf(),
         photo_count: photo_pairs.len(),
         video_count,
+        kind: IngestSourceKind::Mounted,
     })
 }
 

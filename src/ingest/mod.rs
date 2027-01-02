@@ -1,6 +1,7 @@
 pub mod detect;
 pub mod execute;
 pub mod history;
+pub mod mtp;
 pub mod plan;
 
 use std::collections::{BTreeMap, HashSet};
@@ -64,6 +65,7 @@ pub struct IngestFileRef {
     pub file_name: String,
     pub size_bytes: u64,
     pub mtime: Option<NaiveDateTime>,
+    pub mtp_handle: Option<u64>,
 }
 
 /// Origin of the capture date assigned to an [`IngestItem`].
@@ -116,6 +118,8 @@ pub struct IngestScan {
     pub items: Vec<IngestItem>,
     pub video_count: usize,
     pub video_examples: Vec<String>,
+    pub mtp_storages: Vec<mtp::MtpStorageInfo>,
+    pub active_mtp_storage_id: Option<u64>,
 }
 
 /// Read-only abstraction seam over an **Ingest Source** (mounted card today, PTP/MTP later).
@@ -199,6 +203,8 @@ impl IngestSource for MountedIngestSource {
             items,
             video_count,
             video_examples,
+            mtp_storages: Vec::new(),
+            active_mtp_storage_id: None,
         })
     }
 
@@ -302,6 +308,7 @@ fn walk_source_dir(
             file_name: name,
             size_bytes: meta.len(),
             mtime,
+            mtp_handle: None,
         };
 
         // Pair strictly within the same source subfolder (`rel_dir`).
@@ -387,7 +394,7 @@ fn build_ingest_item(rel_dir: PathBuf, stem_lower: String, builder: PairBuilder)
     }
 }
 
-fn compare_ingest_items(a: &IngestItem, b: &IngestItem) -> std::cmp::Ordering {
+pub(super) fn compare_ingest_items(a: &IngestItem, b: &IngestItem) -> std::cmp::Ordering {
     match (a.capture_time, b.capture_time) {
         (Some(ta), Some(tb)) => ta.cmp(&tb),
         (Some(_), None) => std::cmp::Ordering::Less,

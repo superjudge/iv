@@ -1032,12 +1032,14 @@ mod tests {
                 root_path: PathBuf::from("/media/EOS_DIGITAL"),
                 photo_count: 42,
                 video_count: 2,
+                kind: crate::ingest::detect::IngestSourceKind::Mounted,
             },
             DetectedIngestSource {
                 label: "FUJI_CARD_WITH_VERY_LONG_VOLUME_NAME".into(),
                 root_path: PathBuf::from("/media/FUJI_CARD"),
                 photo_count: 5,
                 video_count: 0,
+                kind: crate::ingest::detect::IngestSourceKind::Mounted,
             },
         ];
         let target = SidebarTarget::IngestSource(PathBuf::from("/media/EOS_DIGITAL"));

@@ -1,6 +1,6 @@
 # 01: Pure-Rust MTP Backend, Passive Detection, and Serialized Worker
 
-Status: ready-for-agent
+Status: done
 
 ## Scope
 
