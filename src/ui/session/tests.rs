@@ -3696,3 +3696,145 @@ fn undo_redo_boundaries_guards_and_ingest_history() {
     assert!(!s.ingest_open());
     assert_eq!(s.ingest_history.undo_len(), 0);
 }
+
+#[test]
+fn mtp_ingest_session_handles_busy_gvfs_retry_storage_switch_discard_and_lazy_exif() {
+    use crate::ingest::mtp::MtpStorageInfo;
+    use crate::ingest::{IngestDateSource, IngestFileRef, IngestItem};
+
+    let t0 = Instant::now();
+    let ctx = SessionCtx::at(t0);
+    let mut s = UiSession::new(Config::default(), None, Vec::new(), false);
+
+    // Open bare "mtp" shorthand.
+    let fx_open = s.apply_action(Action::OpenIngest(Some(PathBuf::from("mtp"))), ctx);
+    assert!(fx_open.commands.iter().any(|c| matches!(
+        c,
+        SessionCommand::OpenIngest { path: Some(p) } if p == &PathBuf::from("mtp")
+    )));
+
+    // Simulate GVFS busy error against canonical mtp://GR4-0001 URI.
+    let uri = PathBuf::from("mtp://GR4-0001");
+    let _ = s.adopt_ingest_scan_busy(
+        &uri,
+        "RICOH GR IV Monochrome is mounted by GVFS".into(),
+        vec!["mtp://RICOH_GR_IV_001/".into()],
+        t0,
+    );
+    assert!(s.ingest().unwrap().scan_busy);
+    assert_eq!(
+        s.ingest().unwrap().source_path.as_deref(),
+        Some(uri.as_path())
+    );
+    assert_eq!(
+        s.ingest().unwrap().scan_busy_gvfs_uris,
+        vec!["mtp://RICOH_GR_IV_001/"]
+    );
+
+    // Release GVFS & retry emits the expected command and clears busy state.
+    let fx_retry = s.apply_widget(WidgetEvent::IngestReleaseGvfsAndRetry, t0);
+    assert!(
+        fx_retry
+            .commands
+            .contains(&SessionCommand::ReleaseGvfsAndRetryIngest {
+                source_path: uri.clone(),
+                gvfs_uris: vec!["mtp://RICOH_GR_IV_001/".into()],
+            })
+    );
+    assert!(!s.ingest().unwrap().scan_busy);
+    assert!(s.ingest().unwrap().scanning);
+
+    // Adopt dual-storage scan (Internal Memory + microSD).
+    let storages = vec![
+        MtpStorageInfo {
+            id: 1,
+            label: "Internal Memory".into(),
+            free_bytes: 40_000,
+            total_bytes: 53_000,
+            has_dcim: true,
+        },
+        MtpStorageInfo {
+            id: 2,
+            label: "microSD".into(),
+            free_bytes: 100_000,
+            total_bytes: 128_000,
+            has_dcim: true,
+        },
+    ];
+    let scan = IngestScan {
+        source_label: "RICOH GR IV Monochrome (Internal Memory)".into(),
+        source_root: Some(uri.clone()),
+        items: vec![IngestItem {
+            id: "dcim/100ricoh/r0000001".into(),
+            rel_dir: PathBuf::from("DCIM/100RICOH"),
+            stem: "R0000001".into(),
+            jpeg: Some(IngestFileRef {
+                path: PathBuf::from("/tmp/cache/101_R0000001.JPG"),
+                file_name: "R0000001.JPG".into(),
+                size_bytes: 123,
+                mtime: None,
+                mtp_handle: Some(101),
+            }),
+            raw: None,
+            capture_time: None,
+            date_source: IngestDateSource::Unknown,
+            exif: ExifSummary::default(),
+            total_bytes: 123,
+            fingerprint: "fp-mtp-1".into(),
+        }],
+        video_count: 0,
+        video_examples: Vec::new(),
+        mtp_storages: storages,
+        active_mtp_storage_id: Some(1),
+    };
+    let _ = s.adopt_ingest_scan(&uri, Ok(scan), Vec::new(), BTreeMap::new(), t0);
+    assert!(s.ingest().unwrap().is_mtp);
+    assert_eq!(s.ingest().unwrap().active_mtp_storage_id, Some(1));
+    assert_eq!(s.ingest().unwrap().mtp_storages.len(), 2);
+
+    // Lazy EXIF hydration updates photo.exif without dirtying unexecuted state.
+    s.apply_ingest_exif(
+        "dcim/100ricoh/r0000001",
+        ExifHeader {
+            orientation: 1,
+            capture_time: None,
+            gps: None,
+            summary: ExifSummary {
+                make: Some("RICOH".into()),
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(
+        s.active_photo().unwrap().exif.make.as_deref(),
+        Some("RICOH")
+    );
+    assert!(!s.ingest_has_unexecuted_changes());
+
+    // Pre-ingest mark + switching storage triggers discard guard; cancel preserves work.
+    let _ = s.apply_action(Action::SetMark(Mark::Keep), ctx);
+    assert!(s.can_undo());
+    let fx_switch = s.apply_widget(WidgetEvent::IngestSelectMtpStorage(2), t0);
+    assert!(fx_switch.commands.is_empty());
+    assert_eq!(
+        s.ingest().unwrap().pending_discard,
+        Some(PendingIngestDiscard::SwitchMtpStorage(2))
+    );
+    let _ = s.apply_widget(WidgetEvent::IngestCancelDiscard, t0);
+    assert_eq!(s.ingest().unwrap().active_mtp_storage_id, Some(1));
+    assert!(s.can_undo());
+
+    // Confirming discard clears history and emits ScanMtpStorage(2).
+    let _ = s.apply_widget(WidgetEvent::IngestSelectMtpStorage(2), t0);
+    let fx_confirm = s.apply_widget(WidgetEvent::IngestConfirmDiscard, t0);
+    assert!(
+        fx_confirm
+            .commands
+            .contains(&SessionCommand::ScanMtpStorage {
+                source_path: uri,
+                storage_id: 2,
+            })
+    );
+    assert_eq!(s.ingest().unwrap().active_mtp_storage_id, Some(2));
+    assert!(!s.can_undo());
+}

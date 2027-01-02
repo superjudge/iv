@@ -119,6 +119,14 @@ pub enum SessionCommand {
     OpenIngest {
         path: Option<PathBuf>,
     },
+    ScanMtpStorage {
+        source_path: PathBuf,
+        storage_id: u64,
+    },
+    ReleaseGvfsAndRetryIngest {
+        source_path: PathBuf,
+        gvfs_uris: Vec<String>,
+    },
     ReplanIngest {
         target_root_name: String,
         target_root_path: PathBuf,
@@ -190,6 +198,8 @@ pub enum WidgetEvent {
     SetEdit(EditParams),
     EndEditDrag,
     IngestSelectRoot(usize),
+    IngestSelectMtpStorage(u64),
+    IngestReleaseGvfsAndRetry,
     IngestOpenPlanModal,
     IngestConfirmExecute,
     IngestCancelPlanModal,
@@ -1608,6 +1618,24 @@ impl UiSession {
                     }
                 }
             }
+            WidgetEvent::IngestSelectMtpStorage(storage_id) => {
+                self.request_switch_mtp_storage(storage_id, now, &mut effects);
+            }
+            WidgetEvent::IngestReleaseGvfsAndRetry => {
+                if let Some(ing) = &mut self.ingest
+                    && let Some(source_path) = ing.source_path.clone()
+                {
+                    let gvfs_uris = std::mem::take(&mut ing.scan_busy_gvfs_uris);
+                    ing.scan_busy = false;
+                    ing.scan_error = None;
+                    ing.scanning = true;
+                    effects.push_command(SessionCommand::ReleaseGvfsAndRetryIngest {
+                        source_path,
+                        gvfs_uris,
+                    });
+                    effects.repaint = true;
+                }
+            }
             WidgetEvent::IngestOpenPlanModal => {
                 self.open_ingest_plan_modal(now, &mut effects);
             }
@@ -1721,6 +1749,9 @@ impl UiSession {
                         }
                         PendingIngestDiscard::OpenNewIngest { path } => {
                             self.request_open_ingest(path, now, &mut effects);
+                        }
+                        PendingIngestDiscard::SwitchMtpStorage(storage_id) => {
+                            self.start_mtp_storage_switch(storage_id, &mut effects);
                         }
                     }
                 }

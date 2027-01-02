@@ -559,6 +559,8 @@ impl IvApp {
                 SessionCommand::OpenIngest { path } => {
                     self.start_ingest_open(path);
                 }
+                SessionCommand::ScanMtpStorage { .. }
+                | SessionCommand::ReleaseGvfsAndRetryIngest { .. } => {}
                 SessionCommand::ReplanIngest {
                     target_root_name,
                     target_root_path,

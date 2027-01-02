@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::decode::ExifHeader;
 use crate::ingest::IngestScan;
 use crate::ingest::execute::{IngestProgress, IngestSummary};
 use crate::ingest::history::IngestDisposition;
+use crate::ingest::mtp::{MtpStorageInfo, is_mtp_source_path};
 use crate::ingest::plan::{
     IngestItemDraft, IngestPlan, IngestTargetMode, IngestTargetRoot, default_ingest_root_index,
     normalize_shoot_slug,
@@ -23,6 +25,7 @@ pub enum PendingIngestDiscard {
     QuitApp,
     OpenShoot { path: PathBuf, hide_sidebar: bool },
     OpenNewIngest { path: Option<PathBuf> },
+    SwitchMtpStorage(u64),
 }
 
 /// Pure session state for the active **Ingest** view.
@@ -30,9 +33,14 @@ pub enum PendingIngestDiscard {
 pub struct IngestSessionState {
     pub source_path: Option<PathBuf>,
     pub source_label: String,
+    pub is_mtp: bool,
+    pub mtp_storages: Vec<MtpStorageInfo>,
+    pub active_mtp_storage_id: Option<u64>,
     pub scanning: bool,
     pub scan: Option<IngestScan>,
     pub scan_error: Option<String>,
+    pub scan_busy: bool,
+    pub scan_busy_gvfs_uris: Vec<String>,
     pub photos: Vec<PhotoItem>,
     pub active_idx: Option<usize>,
     pub filter: Filter,
@@ -67,13 +75,19 @@ impl IngestSessionState {
             .map(|s| s.to_string_lossy().into_owned())
             .or_else(|| source_path.as_ref().map(|p| p.display().to_string()))
             .unwrap_or_default();
+        let is_mtp = source_path.as_deref().is_some_and(is_mtp_source_path);
         let scanning = source_path.is_some();
         Self {
             source_path,
             source_label,
+            is_mtp,
+            mtp_storages: Vec::new(),
+            active_mtp_storage_id: None,
             scanning,
             scan: None,
             scan_error: None,
+            scan_busy: false,
+            scan_busy_gvfs_uris: Vec::new(),
             photos: Vec::new(),
             active_idx: None,
             filter: Filter::All,
@@ -481,14 +495,23 @@ impl UiSession {
         let Some(ing) = &mut self.ingest else {
             return effects;
         };
-        if ing.source_path.as_deref() != Some(source_path) {
+        let matches_source = ing.source_path.as_deref() == Some(source_path)
+            || ing
+                .source_path
+                .as_deref()
+                .is_some_and(|p| p == Path::new("mtp") && is_mtp_source_path(source_path));
+        if !matches_source {
             return effects;
         }
         self.ingest_history.clear();
         let Some(ing) = &mut self.ingest else {
             return effects;
         };
+        ing.source_path = Some(source_path.to_path_buf());
+        ing.is_mtp = is_mtp_source_path(source_path);
         ing.scanning = false;
+        ing.scan_busy = false;
+        ing.scan_busy_gvfs_uris.clear();
         ing.online_roots = online_roots;
         ing.selected_root_idx = default_ingest_root_index(&ing.online_roots);
         ing.plan = None;
@@ -529,6 +552,11 @@ impl UiSession {
             Ok(scan) => {
                 ing.source_label = scan.source_label.clone();
                 ing.scan_error = None;
+                ing.mtp_storages = scan.mtp_storages.clone();
+                ing.active_mtp_storage_id = scan.active_mtp_storage_id;
+                if !scan.mtp_storages.is_empty() {
+                    ing.is_mtp = true;
+                }
                 ing.photos = scan
                     .items
                     .iter()
@@ -589,6 +617,113 @@ impl UiSession {
         }
         effects.repaint = true;
         effects
+    }
+
+    /// Records an MTP `EBUSY` / GVFS contention failure so the UI can offer one-click release.
+    pub fn adopt_ingest_scan_busy(
+        &mut self,
+        source_path: &Path,
+        message: String,
+        gvfs_uris: Vec<String>,
+        now: Instant,
+    ) -> SessionEffects {
+        let mut effects = SessionEffects::default();
+        let Some(ing) = &mut self.ingest else {
+            return effects;
+        };
+        let matches_source = ing.source_path.as_deref() == Some(source_path)
+            || ing
+                .source_path
+                .as_deref()
+                .is_some_and(|p| p == Path::new("mtp") && is_mtp_source_path(source_path));
+        if !matches_source {
+            return effects;
+        }
+        ing.source_path = Some(source_path.to_path_buf());
+        ing.is_mtp = true;
+        ing.scanning = false;
+        ing.scan = None;
+        ing.photos.clear();
+        ing.active_idx = None;
+        ing.scan_error = Some(message.clone());
+        ing.scan_busy = true;
+        ing.scan_busy_gvfs_uris = gvfs_uris;
+        self.set_status(message, now);
+        effects.repaint = true;
+        effects
+    }
+
+    /// Requests switching the active MTP device storage (e.g. Internal Memory vs microSD).
+    /// Guards un-executed pre-ingest marks/edits with [`PendingIngestDiscard::SwitchMtpStorage`].
+    pub(super) fn request_switch_mtp_storage(
+        &mut self,
+        storage_id: u64,
+        _now: Instant,
+        effects: &mut SessionEffects,
+    ) {
+        let same_or_missing = self.ingest.as_ref().is_none_or(|ing| {
+            !ing.is_mtp
+                || ing.active_mtp_storage_id == Some(storage_id)
+                || ing.source_path.is_none()
+        });
+        if same_or_missing {
+            return;
+        }
+        if self.ingest_has_unexecuted_changes() {
+            self.prompt_ingest_discard(PendingIngestDiscard::SwitchMtpStorage(storage_id));
+            return;
+        }
+        self.start_mtp_storage_switch(storage_id, effects);
+    }
+
+    pub(super) fn start_mtp_storage_switch(
+        &mut self,
+        storage_id: u64,
+        effects: &mut SessionEffects,
+    ) {
+        let Some(ing) = &mut self.ingest else {
+            return;
+        };
+        let Some(source_path) = ing.source_path.clone() else {
+            return;
+        };
+        self.ingest_history.clear();
+        let Some(ing) = &mut self.ingest else {
+            return;
+        };
+        ing.scanning = true;
+        ing.active_mtp_storage_id = Some(storage_id);
+        ing.plan = None;
+        ing.plan_modal_open = false;
+        ing.pending_discard = None;
+        ing.unexecuted_dirty = false;
+        ing.plan_stale = false;
+        ing.selected_keys.clear();
+        ing.selection_anchor = None;
+        ing.selection_base.clear();
+        ing.scan_busy = false;
+        ing.scan_busy_gvfs_uris.clear();
+        self.exit_crop_mode();
+        effects.push_command(SessionCommand::ScanMtpStorage {
+            source_path,
+            storage_id,
+        });
+        effects.repaint = true;
+    }
+
+    /// Lazily hydrates full EXIF metadata for an **Ingest** item after its preview file is cached locally.
+    pub fn apply_ingest_exif(&mut self, item_id: &str, header: ExifHeader) {
+        let Some(ing) = &mut self.ingest else {
+            return;
+        };
+        if let Some(photo) = ing.photos.iter_mut().find(|p| p.key == item_id) {
+            if photo.capture_time.is_none() && header.capture_time.is_some() {
+                photo.capture_time = header.capture_time;
+            }
+            if photo.exif.is_empty() && !header.summary.is_empty() {
+                photo.exif = header.summary;
+            }
+        }
     }
 
     /// Adopts a newly computed dry-run [`IngestPlan`].

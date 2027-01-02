@@ -1,6 +1,6 @@
 # 02: UI Session Multi-Storage, GVFS Busy/Retry, and Lazy Ingest EXIF
 
-Status: ready-for-agent
+Status: done
 
 ## Scope
 

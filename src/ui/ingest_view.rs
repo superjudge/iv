@@ -16,6 +16,8 @@ use crate::ingest::plan::{IngestPlan, IngestRefusal, IngestTargetMode};
 pub enum IngestViewAction {
     None,
     SelectRoot(usize),
+    SelectMtpStorage(u64),
+    ReleaseGvfsAndRetry,
     OpenPlanModal,
     ConfirmExecute,
     CancelPlanModal,
@@ -226,6 +228,33 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
                 }
             });
 
+            if state.mtp_storages.len() >= 2 {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Storage:").size(11.5).color(SLATE_MUTED));
+                    for st in &state.mtp_storages {
+                        let is_active = state.active_mtp_storage_id == Some(st.id);
+                        let label = if st.total_bytes > 0 {
+                            format!("{} · {}", st.label, format_bytes(st.total_bytes))
+                        } else {
+                            st.label.clone()
+                        };
+                        if ui
+                            .selectable_label(is_active, label)
+                            .on_hover_text(format!(
+                                "Free: {} of {}",
+                                format_bytes(st.free_bytes),
+                                format_bytes(st.total_bytes)
+                            ))
+                            .clicked()
+                            && !is_active
+                        {
+                            action = IngestViewAction::SelectMtpStorage(st.id);
+                        }
+                    }
+                });
+            }
+
             if state.scan.is_some() {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -327,7 +356,11 @@ pub fn show_ingest_top_panel(ui: &mut egui::Ui, state: &IngestSessionState) -> I
 }
 
 /// Renders the centered placeholder when the **Ingest Source** is unset, scanning, failed, or empty.
-pub fn show_ingest_empty_or_status(ui: &mut egui::Ui, state: &IngestSessionState) {
+pub fn show_ingest_empty_or_status(
+    ui: &mut egui::Ui,
+    state: &IngestSessionState,
+) -> IngestViewAction {
+    let mut action = IngestViewAction::None;
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, CANVAS_BG);
     ui.centered_and_justified(|ui| {
@@ -341,7 +374,7 @@ pub fn show_ingest_empty_or_status(ui: &mut egui::Ui, state: &IngestSessionState
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Run :ingest <path> or drag a mounted camera card / folder here")
+                    RichText::new("Run :ingest <path>, :ingest mtp, or drag a camera card / folder here")
                         .monospace()
                         .size(12.0)
                         .color(SKY_ACCENT),
@@ -354,6 +387,44 @@ pub fn show_ingest_empty_or_status(ui: &mut egui::Ui, state: &IngestSessionState
                         .size(13.0)
                         .color(TEXT_MUTED_135),
                 );
+            } else if state.scan_busy {
+                Frame::NONE
+                    .fill(BANNER_WARN_BG)
+                    .stroke(Stroke::new(1.0, AMBER_DEEP))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                state
+                                    .scan_error
+                                    .as_deref()
+                                    .unwrap_or("MTP device is busy (claimed by another process)."),
+                            )
+                            .size(13.0)
+                            .color(BANNER_WARN_TITLE),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if !state.scan_busy_gvfs_uris.is_empty()
+                                && ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("Release GVFS & Retry")
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(PILL_ACTIVE_BG),
+                                    )
+                                    .on_hover_text("Unmount conflicting GVFS mount(s) via gio mount -u and reopen")
+                                    .clicked()
+                            {
+                                action = IngestViewAction::ReleaseGvfsAndRetry;
+                            }
+                            if ui.button("Retry").clicked() {
+                                action = IngestViewAction::ReleaseGvfsAndRetry;
+                            }
+                        });
+                    });
             } else if let Some(err) = &state.scan_error {
                 ui.label(
                     RichText::new(format!("Failed to scan source: {err}"))
@@ -369,6 +440,7 @@ pub fn show_ingest_empty_or_status(ui: &mut egui::Ui, state: &IngestSessionState
             }
         });
     });
+    action
 }
 
 /// Renders active **Ingest** modals (dry-run **Ingest Plan** and discard confirmation).
@@ -398,6 +470,7 @@ fn show_discard_modal(
         PendingIngestDiscard::QuitApp => "quit iv",
         PendingIngestDiscard::OpenShoot { .. } => "open another Shoot",
         PendingIngestDiscard::OpenNewIngest { .. } => "switch Ingest Sources",
+        PendingIngestDiscard::SwitchMtpStorage(_) => "switch MTP storage",
     };
 
     Window::new("Discard un-executed Ingest changes?")
