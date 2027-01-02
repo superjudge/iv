@@ -1,6 +1,6 @@
 # 04: End-to-End MTP Tests and README Documentation
 
-Status: ready-for-agent
+Status: done
 
 ## Scope
 

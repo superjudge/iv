@@ -98,7 +98,10 @@ iv ~/Pictures/2026-12-13
 # Open the Ingest view for a mounted camera card or local folder
 iv ingest /run/media/$USER/FUJI_CARD
 
-# Open the Ingest view without a source path (pick an auto-detected card in the UI)
+# Open the first connected USB/MTP camera (e.g. Ricoh GR IV Monochrome)
+iv ingest mtp
+
+# Open the Ingest view without a source path (pick an auto-detected card/camera in the UI)
 iv ingest
 
 # Stay attached to the terminal (useful for logging or debugging)
@@ -114,8 +117,8 @@ iv --version
 
 A **Shoot** is a directory of photos managed by `iv`. Its source files live in one of four physical **Slots**: the shoot root (unmarked), `selected/` (keep), `rejected/` (reject), and `trash/` (trash). Domain definitions live in [GLOSSARY.md](GLOSSARY.md).
 
-### Ingesting from Camera Cards
-Run `iv ingest [path]` or pick an auto-detected `DCIM/` source from the sidebar. You can browse, mark, and apply preview edits **before** copying: items marked `trash` are skipped during copy and remembered so re-inserting the card hides already-handled photos (toggle **Show handled** to reveal them). Use `m` / `V` / `:select all` to build a batch selection, keep the default date-based target (`YYYY/YYYY-MM-DD`) or set a **Named Shoot** slug (`:named-shoot lofoten-trip`), then press `<leader>x` / `:w` to review the dry-run **Ingest Plan** and enqueue the copy. Multiple selections can be queued back-to-back into a FIFO queue while you keep browsing.
+### Ingesting from Camera Cards & USB/MTP Cameras
+Run `iv ingest [path]` (or `iv ingest mtp` / `:ingest mtp`), or pick an auto-detected `DCIM/` card or `[MTP]` camera from the sidebar. For **MTP/PTP cameras** (such as the Ricoh GR IV Monochrome with Internal Memory + microSD), detection is passive—the USB session is only opened when you select the device, multi-storage cameras expose storage switcher pills in the header (defaulting to the first storage containing `DCIM/`), and if Linux GVFS has claimed the camera, `iv` shows a one-click **Release GVFS & Retry** button. You can browse via fast PTP thumbnails and on-demand local previews (reused during copy without extra USB transfers), mark, and apply preview edits **before** copying: items marked `trash` are skipped during copy and remembered so re-inserting the card or reconnecting the camera hides already-handled photos (toggle **Show handled** to reveal them). Use `m` / `V` / `:select all` to build a batch selection, keep the default date-based target (`YYYY/YYYY-MM-DD`) or set a **Named Shoot** slug (`:named-shoot lofoten-trip`), then press `<leader>x` / `:w` to review the dry-run **Ingest Plan** and enqueue the copy. Multiple selections can be queued back-to-back into a FIFO queue while you keep browsing; all **Ingest Sources** remain strictly read-only.
 
 ### Culling, Filtering & Undo/Redo
 Press `a` (or `p`) for **Keep**, `x` for **Reject**, `d` for **Trash**, and `U` to clear a **Mark**. With `auto_advance_on_mark = true` (default), marking moves straight to the next distinct photo. Narrow the active view with `<leader>fa` / `fu` / `fk` / `fr` / `ft`.

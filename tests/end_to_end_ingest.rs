@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDate, TimeZone};
@@ -978,4 +978,257 @@ fn headless_iv_app_ingest_undo_redo_and_enqueue_boundary() {
         assert!(Instant::now() < deadline, "timed out waiting for ingest");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn headless_iv_app_mtp_ingest_dual_storage_gvfs_retry_previews_exif_and_fifo_copy() {
+    use std::sync::Arc;
+
+    use iv::ingest::detect::IngestSourceKind;
+    use iv::ingest::mtp::{
+        MockMtpBackend, MockMtpDevice, MockMtpStorage, MtpDeviceDescriptor, MtpObjectMeta,
+        MtpStorageInfo, parse_mtp_datetime,
+    };
+    use iv::model::Mark;
+    use iv::ui::keymap::Action;
+    use iv::ui::session::PendingIngestDiscard;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let cache_path = dir.path().join("library_cache.json");
+
+    let dt = parse_mtp_datetime("20270102T093000").unwrap();
+    let jpg_1 = make_exif_jpeg(24, 16, "2027:01:02 09:30:00");
+    let jpg_2 = make_exif_jpeg(24, 16, "2027:01:02 09:35:00");
+    let dng_1 = b"fake-dng-monochrome-bytes".to_vec();
+    let thumb_1 = make_exif_jpeg(8, 6, "2027:01:02 09:30:00");
+
+    let backend = Arc::new(MockMtpBackend::new(vec![MockMtpDevice {
+        descriptor: MtpDeviceDescriptor {
+            device_key: "GR4-MONO-001".into(),
+            label: "RICOH GR IV Monochrome".into(),
+            manufacturer: "RICOH".into(),
+            model: "GR IV Monochrome".into(),
+            serial: Some("GR4-MONO-001".into()),
+            location_id: 9,
+            vendor_id: 0x05ca,
+            product_id: 0x0401,
+        },
+        storages: vec![
+            MockMtpStorage {
+                info: MtpStorageInfo {
+                    id: 1,
+                    label: "Internal Memory".into(),
+                    free_bytes: 40_000_000_000,
+                    total_bytes: 53_000_000_000,
+                    has_dcim: true,
+                },
+                objects: vec![
+                    (
+                        MtpObjectMeta {
+                            handle: 101,
+                            parent_handle: 10,
+                            storage_id: 1,
+                            file_name: "R0000001.JPG".into(),
+                            rel_dir: PathBuf::from("DCIM/100RICOH"),
+                            is_folder: false,
+                            size_bytes: jpg_1.len() as u64,
+                            capture_time: Some(dt),
+                        },
+                        jpg_1.clone(),
+                        Some(thumb_1.clone()),
+                    ),
+                    (
+                        MtpObjectMeta {
+                            handle: 102,
+                            parent_handle: 10,
+                            storage_id: 1,
+                            file_name: "R0000001.DNG".into(),
+                            rel_dir: PathBuf::from("DCIM/100RICOH"),
+                            is_folder: false,
+                            size_bytes: dng_1.len() as u64,
+                            capture_time: Some(dt),
+                        },
+                        dng_1.clone(),
+                        None,
+                    ),
+                    (
+                        MtpObjectMeta {
+                            handle: 103,
+                            parent_handle: 10,
+                            storage_id: 1,
+                            file_name: "R0000002.JPG".into(),
+                            rel_dir: PathBuf::from("DCIM/100RICOH"),
+                            is_folder: false,
+                            size_bytes: jpg_2.len() as u64,
+                            capture_time: Some(dt),
+                        },
+                        jpg_2.clone(),
+                        Some(thumb_1),
+                    ),
+                ],
+            },
+            MockMtpStorage {
+                info: MtpStorageInfo {
+                    id: 2,
+                    label: "microSD".into(),
+                    free_bytes: 100_000_000_000,
+                    total_bytes: 128_000_000_000,
+                    has_dcim: false,
+                },
+                objects: Vec::new(),
+            },
+        ],
+    }]));
+    backend.set_busy_gvfs_uris(vec!["mtp://RICOH_GR_IV_MONO_001/".into()]);
+
+    let cfg = Config {
+        library_roots: vec![LibraryRoot {
+            name: "Main".into(),
+            path: lib.clone(),
+            ingest_default: true,
+        }],
+        ..Default::default()
+    };
+
+    let mut app = IvApp::new_headless_with_mtp(None, cfg, None, cache_path, backend.clone());
+    app.refresh_ingest_sources();
+    assert_eq!(app.detected_sources().len(), 1);
+    assert_eq!(app.detected_sources()[0].kind, IngestSourceKind::Mtp);
+    assert_eq!(app.detected_sources()[0].label, "RICOH GR IV Monochrome");
+
+    // First open via :ingest mtp hits simulated GVFS EBUSY.
+    app.open_ingest(Some(PathBuf::from("mtp")));
+    assert!(app.ingest_state().unwrap().scan_busy);
+    assert_eq!(
+        app.ingest_state().unwrap().scan_busy_gvfs_uris,
+        vec!["mtp://RICOH_GR_IV_MONO_001/"]
+    );
+
+    // Release GVFS & retry -> auto-selects Internal Memory (has DCIM) without downloading RAW files.
+    // (Active-photo preview download for handle 101 starts immediately via RequestDecodeWindow.)
+    app.apply_widget(WidgetEvent::IngestReleaseGvfsAndRetry);
+    assert_eq!(backend.release_gvfs_calls(), 1);
+    assert!(!app.ingest_state().unwrap().scan_busy);
+    assert_eq!(app.ingest_state().unwrap().active_mtp_storage_id, Some(1));
+    assert_eq!(app.ingest_state().unwrap().photos.len(), 2);
+    assert!(app.ingest_state().unwrap().photos[0].jpeg_path.is_some());
+    assert!(app.ingest_state().unwrap().photos[0].raw_path.is_some());
+    assert_eq!(backend.download_calls_for(102), 0);
+
+    // Render single-photo view & grid -> triggers full preview + GetThumb.
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    out.textures_delta.clear();
+    let deadline_prev = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if backend.download_calls_for(101) == 1
+            && app.ingest_state().unwrap().photos[0]
+                .jpeg_path
+                .as_deref()
+                .is_some_and(Path::is_file)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_prev,
+            "timed out waiting for MTP preview download"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(backend.download_calls_for(101), 1);
+
+    app.apply_action(Action::ToggleGrid);
+    let mut out_grid = ctx.run_ui(egui::RawInput::default(), |ui| app.show_ui(ui));
+    out_grid.textures_delta.clear();
+    let deadline_thumb = Instant::now() + Duration::from_secs(5);
+    while backend.get_thumb_calls() == 0 {
+        app.poll_background();
+        assert!(
+            Instant::now() < deadline_thumb,
+            "timed out waiting for MTP GetThumb"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.apply_action(Action::ToggleGrid);
+
+    // Pre-ingest mark + storage switch triggers discard confirmation; cancel keeps state.
+    app.handle_key_event(key("a"));
+    assert_eq!(app.ingest_state().unwrap().photos[0].mark, Mark::Keep);
+    assert!(app.can_undo());
+    app.apply_widget(WidgetEvent::IngestSelectMtpStorage(2));
+    assert_eq!(
+        app.ingest_state().unwrap().pending_discard,
+        Some(PendingIngestDiscard::SwitchMtpStorage(2))
+    );
+    app.apply_widget(WidgetEvent::IngestCancelDiscard);
+    assert_eq!(app.ingest_state().unwrap().active_mtp_storage_id, Some(1));
+
+    // Undo and redo mark on camera item.
+    app.handle_key_event(key("u"));
+    assert_eq!(app.ingest_state().unwrap().photos[0].mark, Mark::Unmarked);
+    app.handle_key_event(KeyEvent {
+        key: "r".into(),
+        ctrl: true,
+        shift: false,
+        alt: false,
+    });
+    assert_eq!(app.ingest_state().unwrap().photos[0].mark, Mark::Keep);
+
+    // Confirm ingest -> copies R0000001.JPG (reusing cached preview: STILL 1 USB download!)
+    // plus R0000001.DNG and R0000002.JPG.
+    app.apply_action(Action::Execute);
+    app.apply_widget(WidgetEvent::IngestConfirmExecute);
+    let deadline_copy = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if !app.has_active_background_jobs() && !app.job_summaries().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_copy,
+            "timed out waiting for MTP ingest copy"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(backend.download_calls_for(101), 1);
+    assert_eq!(backend.download_calls_for(102), 1);
+    assert_eq!(backend.download_calls_for(103), 1);
+
+    let shoot_dir = lib.join("2027/2027-01-02");
+    assert_eq!(
+        std::fs::read(shoot_dir.join("selected/R0000001.JPG")).unwrap(),
+        jpg_1
+    );
+    assert_eq!(
+        std::fs::read(shoot_dir.join("selected/R0000001.DNG")).unwrap(),
+        dng_1
+    );
+    assert_eq!(
+        std::fs::read(shoot_dir.join("R0000002.JPG")).unwrap(),
+        jpg_2
+    );
+
+    // Re-opening camera hides already-ingested items via zero-download metadata fingerprints!
+    // (`app.show_ui` populated `egui_ctx`, so re-open scans asynchronously on `iv-mtp-scan`.)
+    app.open_ingest(Some(PathBuf::from("mtp://GR4-MONO-001")));
+    let deadline_rescan = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_background();
+        if app
+            .ingest_state()
+            .is_some_and(|s| !s.scanning && s.scan.is_some())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_rescan,
+            "timed out waiting for MTP re-open scan"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.ingest_state().unwrap().handled_count(), 2);
+    assert_eq!(backend.total_download_calls(), 3);
 }
