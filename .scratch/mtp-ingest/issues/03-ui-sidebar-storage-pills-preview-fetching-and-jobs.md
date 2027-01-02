@@ -1,6 +1,6 @@
 # 03: UI Host Wiring, Storage Switcher, Previews, GVFS Retry, and Shared Worker
 
-Status: ready-for-agent
+Status: done
 
 ## Scope
 

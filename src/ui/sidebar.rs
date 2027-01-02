@@ -471,7 +471,11 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                 && selected_target.is_some_and(|t| {
                                     matches!(t, SidebarTarget::IngestSource(p) if p == &source.root_path)
                                 });
-                            let badge = if source.video_count > 0 {
+                            let is_mtp = source.kind
+                                == crate::ingest::detect::IngestSourceKind::Mtp;
+                            let badge = if is_mtp {
+                                "MTP".to_string()
+                            } else if source.video_count > 0 {
                                 format!("{} +V", source.photo_count)
                             } else {
                                 format!("{}", source.photo_count)
@@ -495,7 +499,7 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                             } else {
                                 TEXT_LIGHT_205
                             };
-                            let count_color = if source.photo_count > 0 {
+                            let count_color = if is_mtp || source.photo_count > 0 {
                                 SKY_ACCENT
                             } else {
                                 TEXT_MUTED_130
@@ -513,13 +517,21 @@ pub fn show_library_sidebar(ui: &mut egui::Ui, input: &LibrarySidebarInput<'_>) 
                                 count_color,
                             );
 
-                            let tooltip = format!(
-                                "{}\n{}\nphotos: {} | videos: {}\nClick or Enter to open in Ingest",
-                                source.label,
-                                source.root_path.display(),
-                                source.photo_count,
-                                source.video_count,
-                            );
+                            let tooltip = if is_mtp {
+                                format!(
+                                    "{}\n{}\nUSB/MTP camera — click or Enter to open in Ingest",
+                                    source.label,
+                                    source.root_path.display(),
+                                )
+                            } else {
+                                format!(
+                                    "{}\n{}\nphotos: {} | videos: {}\nClick or Enter to open in Ingest",
+                                    source.label,
+                                    source.root_path.display(),
+                                    source.photo_count,
+                                    source.video_count,
+                                )
+                            };
                             if resp.on_hover_text(tooltip).clicked() {
                                 action = SidebarAction::OpenIngestSource(source.root_path.clone());
                             }

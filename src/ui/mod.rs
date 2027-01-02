@@ -16,6 +16,7 @@ mod tests;
 
 pub use input::translate_egui_events;
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,6 +35,10 @@ use crate::ingest::detect::{
 use crate::ingest::execute::IngestProgress;
 use crate::ingest::history::{
     IngestDisposition, ingest_history_path_for_cache, load_ingest_history, match_scan_history,
+};
+use crate::ingest::mtp::{
+    MtpBackend, MtpHost, MtpHostEvent, MtpScanError, RealMtpBackend, is_mtp_source_path,
+    parse_mtp_device_key,
 };
 use crate::ingest::plan::{online_ingest_roots, plan_ingest_batch_with_reservations};
 use crate::ingest::{IngestScan, IngestSource, MountedIngestSource};
@@ -111,15 +116,47 @@ impl HistogramCacheKey {
 
 type ExifScanBatch = (u64, PathBuf, Vec<(String, ExifHeader)>);
 
-type IngestScanResult = (
-    PathBuf,
-    Result<IngestScan, String>,
-    std::collections::BTreeMap<String, IngestDisposition>,
-);
+enum IngestScanOutcome {
+    Ok {
+        source_path: PathBuf,
+        scan: IngestScan,
+        handled: BTreeMap<String, IngestDisposition>,
+    },
+    Busy {
+        source_path: PathBuf,
+        message: String,
+        gvfs_uris: Vec<String>,
+    },
+    Err {
+        source_path: PathBuf,
+        message: String,
+    },
+}
 
 #[derive(Default)]
 struct IngestWorker {
-    scan_rx: Option<crossbeam_channel::Receiver<IngestScanResult>>,
+    scan_rx: Option<crossbeam_channel::Receiver<IngestScanOutcome>>,
+}
+
+#[derive(Default)]
+struct MtpPreviewState {
+    thumbs: HashMap<String, PathBuf>,
+    failed_thumbs: HashSet<String>,
+    full_ready: HashSet<String>,
+    full_errors: HashMap<String, String>,
+    in_flight_thumbs: HashSet<u64>,
+    in_flight_full: HashSet<u64>,
+}
+
+impl MtpPreviewState {
+    fn clear(&mut self) {
+        self.thumbs.clear();
+        self.failed_thumbs.clear();
+        self.full_ready.clear();
+        self.full_errors.clear();
+        self.in_flight_thumbs.clear();
+        self.in_flight_full.clear();
+    }
 }
 
 struct AppLaunchConfig<'a> {
@@ -131,6 +168,7 @@ struct AppLaunchConfig<'a> {
     library_cache_path: PathBuf,
     egui_ctx: Option<egui::Context>,
     sync_library_scan: bool,
+    mtp_backend: Arc<dyn MtpBackend>,
 }
 
 /// Main `iv` desktop application state implementing `eframe::App`.
@@ -152,6 +190,8 @@ pub struct IvApp {
     grid: GridState,
     histogram_cached: Option<(HistogramCacheKey, HistogramData)>,
     jobs: BackgroundJobs,
+    mtp_host: Arc<MtpHost>,
+    mtp_previews: MtpPreviewState,
     ingest_worker: IngestWorker,
     exif_scan_generation: Arc<AtomicU64>,
     exif_scan_rx: Option<crossbeam_channel::Receiver<ExifScanBatch>>,
@@ -190,6 +230,7 @@ impl IvApp {
             library_cache_path,
             egui_ctx: Some(cc.egui_ctx.clone()),
             sync_library_scan: false,
+            mtp_backend: Arc::new(RealMtpBackend),
         });
         if launch_target.is_none() {
             app.start_library_scan();
@@ -214,6 +255,28 @@ impl IvApp {
             library_cache_path,
             egui_ctx: None,
             sync_library_scan: true,
+            mtp_backend: Arc::new(RealMtpBackend),
+        })
+    }
+
+    /// Creates a headless `IvApp` with a custom [`MtpBackend`] (e.g., `MockMtpBackend` for tests).
+    pub fn new_headless_with_mtp(
+        launch_target: Option<PathBuf>,
+        config: Config,
+        config_error: Option<String>,
+        library_cache_path: PathBuf,
+        mtp_backend: Arc<dyn MtpBackend>,
+    ) -> Self {
+        Self::build_core(AppLaunchConfig {
+            launch_target: launch_target.as_deref(),
+            config,
+            config_path: PathBuf::from("config.toml"),
+            has_real_config_path: false,
+            config_error,
+            library_cache_path,
+            egui_ctx: None,
+            sync_library_scan: true,
+            mtp_backend,
         })
     }
 
@@ -233,6 +296,7 @@ impl IvApp {
             library_cache_path,
             egui_ctx: None,
             sync_library_scan: true,
+            mtp_backend: Arc::new(RealMtpBackend),
         })
     }
 
@@ -246,6 +310,7 @@ impl IvApp {
             library_cache_path,
             egui_ctx,
             sync_library_scan,
+            mtp_backend,
         } = cfg;
 
         let workers = std::thread::available_parallelism()
@@ -270,6 +335,14 @@ impl IvApp {
         if let Some(ctx_wake) = egui_ctx.clone() {
             decode_cache.set_repaint_callback(Arc::new(move || ctx_wake.request_repaint()));
         }
+        let mtp_host = Arc::new(MtpHost::with_preview_root(
+            mtp_backend,
+            offline_cache_dir.join("mtp_previews"),
+        ));
+        if let Some(ctx_wake) = egui_ctx.clone() {
+            mtp_host.set_repaint_callback(Arc::new(move || ctx_wake.request_repaint()));
+        }
+        let jobs = BackgroundJobs::with_mtp_host(egui_ctx.clone(), Arc::clone(&mtp_host));
         let mut app = Self {
             config_path,
             has_real_config_path,
@@ -287,7 +360,9 @@ impl IvApp {
             viewport: ViewportState::default(),
             grid: GridState::default(),
             histogram_cached: None,
-            jobs: BackgroundJobs::new(egui_ctx.clone()),
+            jobs,
+            mtp_host,
+            mtp_previews: MtpPreviewState::default(),
             ingest_worker: IngestWorker::default(),
             exif_scan_generation: Arc::new(AtomicU64::new(1)),
             exif_scan_rx: None,
@@ -559,8 +634,18 @@ impl IvApp {
                 SessionCommand::OpenIngest { path } => {
                     self.start_ingest_open(path);
                 }
-                SessionCommand::ScanMtpStorage { .. }
-                | SessionCommand::ReleaseGvfsAndRetryIngest { .. } => {}
+                SessionCommand::ScanMtpStorage {
+                    source_path,
+                    storage_id,
+                } => {
+                    self.start_mtp_scan(source_path, Some(storage_id), None);
+                }
+                SessionCommand::ReleaseGvfsAndRetryIngest {
+                    source_path,
+                    gvfs_uris,
+                } => {
+                    self.start_mtp_scan(source_path, None, Some(gvfs_uris));
+                }
                 SessionCommand::ReplanIngest {
                     target_root_name,
                     target_root_path,
@@ -893,22 +978,84 @@ impl IvApp {
 
         if let Some(rx) = &self.ingest_worker.scan_rx {
             match rx.try_recv() {
-                Ok((src_path, res, handled)) => {
+                Ok(outcome) => {
                     self.ingest_worker.scan_rx = None;
                     let online = online_ingest_roots(&self.session.config().library_roots);
-                    effects.merge(self.session.adopt_ingest_scan(
-                        &src_path,
-                        res,
-                        online,
-                        handled,
-                        Instant::now(),
-                    ));
+                    match outcome {
+                        IngestScanOutcome::Ok {
+                            source_path,
+                            scan,
+                            handled,
+                        } => {
+                            effects.merge(self.session.adopt_ingest_scan(
+                                &source_path,
+                                Ok(scan),
+                                online,
+                                handled,
+                                Instant::now(),
+                            ));
+                        }
+                        IngestScanOutcome::Busy {
+                            source_path,
+                            message,
+                            gvfs_uris,
+                        } => {
+                            effects.merge(self.session.adopt_ingest_scan_busy(
+                                &source_path,
+                                message,
+                                gvfs_uris,
+                                Instant::now(),
+                            ));
+                        }
+                        IngestScanOutcome::Err {
+                            source_path,
+                            message,
+                        } => {
+                            effects.merge(self.session.adopt_ingest_scan(
+                                &source_path,
+                                Err(message),
+                                online,
+                                BTreeMap::new(),
+                                Instant::now(),
+                            ));
+                        }
+                    }
                     updated = true;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.ingest_worker.scan_rx = None;
                 }
                 Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        for ev in self.mtp_host.poll_events() {
+            match ev {
+                MtpHostEvent::ThumbReady { item_id, path } => {
+                    self.mtp_previews.thumbs.insert(item_id, path.clone());
+                    self.decode_cache
+                        .request_thumbnail(path, self::grid::THUMB_REQUEST_EDGE);
+                    updated = true;
+                }
+                MtpHostEvent::ThumbFailed { item_id } => {
+                    self.mtp_previews.failed_thumbs.insert(item_id);
+                    updated = true;
+                }
+                MtpHostEvent::FullReady { item_id, path } => {
+                    self.mtp_previews.full_errors.remove(&item_id);
+                    self.mtp_previews.full_ready.insert(item_id.clone());
+                    self.decode_cache
+                        .ensure_full_requested(self.decode_generation, &path);
+                    if path.is_file() {
+                        let header = read_exif_header(&path);
+                        self.session.apply_ingest_exif(&item_id, header);
+                    }
+                    updated = true;
+                }
+                MtpHostEvent::FullFailed { item_id, error } => {
+                    self.mtp_previews.full_errors.insert(item_id, error);
+                    updated = true;
+                }
             }
         }
 
@@ -1160,6 +1307,11 @@ impl IvApp {
         self.start_source_scan();
     }
 
+    /// Triggers a passive mounted + USB/MTP **Ingest Source** scan immediately (useful in tests).
+    pub fn refresh_ingest_sources(&mut self) {
+        self.start_source_scan();
+    }
+
     fn start_source_scan(&mut self) {
         if let Some(candidates) = self.test_source_candidates.clone() {
             let sources = detect_ingest_sources_from_paths(&candidates);
@@ -1167,16 +1319,24 @@ impl IvApp {
             self.run_effects(effects);
             return;
         }
-        if self.egui_ctx.is_none() || self.sources_rx.is_some() {
+        if self.egui_ctx.is_none() {
+            let sources = self.mtp_host.detect_mtp_sources();
+            let effects = self.session.adopt_detected_sources(sources);
+            self.run_effects(effects);
+            return;
+        }
+        if self.sources_rx.is_some() {
             return;
         }
         let ctx = self.egui_ctx.clone();
+        let mtp_host = Arc::clone(&self.mtp_host);
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.sources_rx = Some(rx);
         std::thread::Builder::new()
             .name("iv-source-scan".to_string())
             .spawn(move || {
-                let sources = detect_mounted_ingest_sources();
+                let mut sources = detect_mounted_ingest_sources();
+                sources.extend(mtp_host.detect_mtp_sources());
                 let _ = tx.send(sources);
                 if let Some(c) = ctx {
                     c.request_repaint();
@@ -1224,12 +1384,18 @@ impl IvApp {
     }
 
     fn start_ingest_open(&mut self, path: Option<PathBuf>) {
+        self.mtp_previews.clear();
         let online_roots = online_ingest_roots(&self.session.config().library_roots);
         let Some(src_path) = path else {
             self.ingest_worker.scan_rx = None;
             self.session.set_ingest_online_roots(online_roots);
             return;
         };
+
+        if is_mtp_source_path(&src_path) {
+            self.start_mtp_scan(src_path, None, None);
+            return;
+        }
 
         let history_path = self.ingest_history_path.clone();
         // Run scan synchronously in headless mode for deterministic tests; background thread in GUI.
@@ -1261,21 +1427,166 @@ impl IvApp {
         let _ = std::thread::Builder::new()
             .name("iv-ingest-scan".to_string())
             .spawn(move || {
-                let res = MountedIngestSource::new(src_path.clone())
-                    .scan()
-                    .map_err(|e| e.to_string());
-                let handled = res
-                    .as_ref()
-                    .map(|scan| {
+                let outcome = match MountedIngestSource::new(src_path.clone()).scan() {
+                    Ok(scan) => {
                         let history = load_ingest_history(&history_path);
-                        match_scan_history(scan, &history)
-                    })
-                    .unwrap_or_default();
-                let _ = tx.send((src_path, res, handled));
+                        let handled = match_scan_history(&scan, &history);
+                        IngestScanOutcome::Ok {
+                            source_path: src_path,
+                            scan,
+                            handled,
+                        }
+                    }
+                    Err(err) => IngestScanOutcome::Err {
+                        source_path: src_path,
+                        message: err.to_string(),
+                    },
+                };
+                let _ = tx.send(outcome);
                 if let Some(c) = ctx {
                     c.request_repaint();
                 }
             });
+    }
+
+    fn start_mtp_scan(
+        &mut self,
+        src_path: PathBuf,
+        storage_id: Option<u64>,
+        release_gvfs_uris: Option<Vec<String>>,
+    ) {
+        self.mtp_previews.clear();
+        let online_roots = online_ingest_roots(&self.session.config().library_roots);
+        let history_path = self.ingest_history_path.clone();
+        let mtp_host = Arc::clone(&self.mtp_host);
+        let device_key = parse_mtp_device_key(&src_path)
+            .flatten()
+            .map(str::to_string);
+
+        let run_scan = move || -> IngestScanOutcome {
+            if let Some(uris) = release_gvfs_uris
+                && !uris.is_empty()
+                && let Err(err) = mtp_host.release_gvfs_sync(uris)
+            {
+                return IngestScanOutcome::Err {
+                    source_path: src_path,
+                    message: format!("Failed to release GVFS mount: {err}"),
+                };
+            }
+            match mtp_host.open_and_scan_sync(device_key, storage_id) {
+                Ok(opened) => {
+                    let history = load_ingest_history(&history_path);
+                    let handled = match_scan_history(&opened.scan, &history);
+                    IngestScanOutcome::Ok {
+                        source_path: opened.source_uri,
+                        scan: opened.scan,
+                        handled,
+                    }
+                }
+                Err(MtpScanError {
+                    message,
+                    busy: true,
+                    gvfs_uris,
+                }) => IngestScanOutcome::Busy {
+                    source_path: src_path,
+                    message,
+                    gvfs_uris,
+                },
+                Err(MtpScanError { message, .. }) => IngestScanOutcome::Err {
+                    source_path: src_path,
+                    message,
+                },
+            }
+        };
+
+        if self.egui_ctx.is_none() {
+            let outcome = run_scan();
+            let fx = match outcome {
+                IngestScanOutcome::Ok {
+                    source_path,
+                    scan,
+                    handled,
+                } => self.session.adopt_ingest_scan(
+                    &source_path,
+                    Ok(scan),
+                    online_roots,
+                    handled,
+                    Instant::now(),
+                ),
+                IngestScanOutcome::Busy {
+                    source_path,
+                    message,
+                    gvfs_uris,
+                } => self.session.adopt_ingest_scan_busy(
+                    &source_path,
+                    message,
+                    gvfs_uris,
+                    Instant::now(),
+                ),
+                IngestScanOutcome::Err {
+                    source_path,
+                    message,
+                } => self.session.adopt_ingest_scan(
+                    &source_path,
+                    Err(message),
+                    online_roots,
+                    BTreeMap::new(),
+                    Instant::now(),
+                ),
+            };
+            self.run_effects(fx);
+            return;
+        }
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.ingest_worker.scan_rx = Some(rx);
+        let ctx = self.egui_ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("iv-mtp-scan".to_string())
+            .spawn(move || {
+                let outcome = run_scan();
+                let _ = tx.send(outcome);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            });
+    }
+
+    fn mtp_handle_for_item(&self, item_id: &str) -> Option<(u64, PathBuf, u64)> {
+        let scan = self.session.ingest()?.scan.as_ref()?;
+        let item = scan.items.iter().find(|i| i.id == item_id)?;
+        let file = item.jpeg.as_ref().or(item.raw.as_ref())?;
+        let handle = file.mtp_handle?;
+        Some((handle, file.path.clone(), file.size_bytes))
+    }
+
+    fn ensure_mtp_full_requested(&mut self, item_id: &str, interactive: bool) {
+        if self.mtp_previews.full_ready.contains(item_id)
+            || self.mtp_previews.full_errors.contains_key(item_id)
+        {
+            return;
+        }
+        let Some((handle, dst_path, expected_size)) = self.mtp_handle_for_item(item_id) else {
+            return;
+        };
+        if !self.mtp_previews.in_flight_full.insert(handle) {
+            return;
+        }
+        if interactive {
+            self.mtp_host.request_full_interactive(
+                item_id.to_string(),
+                handle,
+                dst_path,
+                expected_size,
+            );
+        } else {
+            self.mtp_host.request_full_prefetch(
+                item_id.to_string(),
+                handle,
+                dst_path,
+                expected_size,
+            );
+        }
     }
 
     fn replan_ingest(&mut self, target_root_name: &str, target_root_path: &Path) {
@@ -1302,7 +1613,7 @@ impl IvApp {
         self.session.adopt_ingest_plan(plan);
     }
 
-    fn request_decode_window(&self) {
+    fn request_decode_window(&mut self) {
         let Some(photos_slice) = self.session.active_photos() else {
             return;
         };
@@ -1310,15 +1621,55 @@ impl IvApp {
         if filtered.is_empty() {
             return;
         }
-        let paths: Vec<Option<PathBuf>> = filtered
-            .iter()
-            .map(|&idx| photos_slice[idx].display_path().map(Path::to_path_buf))
-            .collect();
+        let is_mtp_ingest = self.session.ingest().is_some_and(|i| i.is_mtp);
         let active_pos = self
             .session
             .active_idx()
             .and_then(|idx| filtered.iter().position(|&p| p == idx))
             .unwrap_or(0);
+
+        if is_mtp_ingest {
+            let active_key = photos_slice
+                .get(filtered[active_pos])
+                .map(|p| p.key.clone());
+            let mut neighbor_keys = Vec::new();
+            if !self.session.ingest_executing() {
+                let start = active_pos.saturating_sub(1);
+                let end = (active_pos + 1).min(filtered.len() - 1);
+                for (pos, &idx) in filtered.iter().enumerate().take(end + 1).skip(start) {
+                    if pos != active_pos
+                        && let Some(p) = photos_slice.get(idx)
+                    {
+                        neighbor_keys.push(p.key.clone());
+                    }
+                }
+            }
+            let ready_paths: Vec<Option<PathBuf>> = filtered
+                .iter()
+                .map(|&idx| {
+                    let p = &photos_slice[idx];
+                    self.mtp_previews
+                        .full_ready
+                        .contains(&p.key)
+                        .then(|| p.display_path().map(Path::to_path_buf))
+                        .flatten()
+                })
+                .collect();
+            self.decode_cache
+                .request_window(self.decode_generation, active_pos, &ready_paths);
+            if let Some(key) = active_key {
+                self.ensure_mtp_full_requested(&key, true);
+            }
+            for key in neighbor_keys {
+                self.ensure_mtp_full_requested(&key, false);
+            }
+            return;
+        }
+
+        let paths: Vec<Option<PathBuf>> = filtered
+            .iter()
+            .map(|&idx| photos_slice[idx].display_path().map(Path::to_path_buf))
+            .collect();
         self.decode_cache
             .request_window(self.decode_generation, active_pos, &paths);
     }
@@ -1726,14 +2077,22 @@ impl IvApp {
                     || ingest_state.scan_error.is_some()
                     || ingest_state.photos.is_empty();
                 let modal_action = show_ingest_modals(&ctx, ingest_state);
-                if show_empty {
-                    show_ingest_empty_or_status(ui, ingest_state);
-                }
-                for ingest_action in [top_action, modal_action] {
+                let empty_action = if show_empty {
+                    show_ingest_empty_or_status(ui, ingest_state)
+                } else {
+                    IngestViewAction::None
+                };
+                for ingest_action in [top_action, empty_action, modal_action] {
                     match ingest_action {
                         IngestViewAction::None => {}
                         IngestViewAction::SelectRoot(idx) => {
                             self.apply_widget(WidgetEvent::IngestSelectRoot(idx));
+                        }
+                        IngestViewAction::SelectMtpStorage(storage_id) => {
+                            self.apply_widget(WidgetEvent::IngestSelectMtpStorage(storage_id));
+                        }
+                        IngestViewAction::ReleaseGvfsAndRetry => {
+                            self.apply_widget(WidgetEvent::IngestReleaseGvfsAndRetry);
                         }
                         IngestViewAction::OpenPlanModal => {
                             self.apply_widget(WidgetEvent::IngestOpenPlanModal);
@@ -1885,9 +2244,12 @@ impl IvApp {
                 let filtered = self.session.filtered_indices();
                 let scroll_flag = self.session.take_scroll_grid_to_active();
                 let active_idx = self.session.active_idx();
+                let is_mtp_ingest = self.session.ingest().is_some_and(|i| i.is_mtp);
                 let grid_out = {
                     let photos = self.session.active_photos().unwrap();
                     let selected_keys = self.session.ingest().map(|ing| &ing.selected_keys);
+                    let thumb_overrides = is_mtp_ingest.then_some(&self.mtp_previews.thumbs);
+                    let defer_keys = is_mtp_ingest.then_some(&self.mtp_previews.failed_thumbs);
                     show_grid_view_with_selection(
                         ui,
                         &mut self.grid,
@@ -1897,8 +2259,32 @@ impl IvApp {
                         active_idx,
                         scroll_flag,
                         selected_keys,
+                        thumb_overrides,
+                        defer_keys,
                     )
                 };
+                if is_mtp_ingest {
+                    let to_fetch: Vec<(String, u64)> = self
+                        .session
+                        .active_photos()
+                        .map(|photos| {
+                            grid_out
+                                .missing_mtp_indices
+                                .iter()
+                                .filter_map(|&idx| {
+                                    let p = photos.get(idx)?;
+                                    let (handle, _, _) = self.mtp_handle_for_item(&p.key)?;
+                                    Some((p.key.clone(), handle))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (item_id, handle) in to_fetch {
+                        if self.mtp_previews.in_flight_thumbs.insert(handle) {
+                            let _ = self.mtp_host.request_thumb(item_id, handle);
+                        }
+                    }
+                }
                 self.apply_widget(WidgetEvent::SetGridCols(grid_out.cols));
                 grid_pending_thumbs = grid_out.pending_thumbnails;
                 if let Some(clicked_idx) = grid_out.clicked_photo_idx {
@@ -1911,17 +2297,30 @@ impl IvApp {
             }
 
             if let Some(active) = self.session.active_photo().cloned() {
-                let display_path = active.display_path().map(Path::to_path_buf);
+                let is_mtp_ingest = self.session.ingest().is_some_and(|i| i.is_mtp);
+                let mtp_ready = !is_mtp_ingest || self.mtp_previews.full_ready.contains(&active.key);
+                if is_mtp_ingest && !mtp_ready {
+                    self.ensure_mtp_full_requested(&active.key, true);
+                }
+                let display_path = if mtp_ready {
+                    active.display_path().map(Path::to_path_buf)
+                } else {
+                    None
+                };
                 let cached_img = display_path
                     .as_deref()
                     .and_then(|p| self.decode_cache.get_full(p));
-                let decode_error = display_path
-                    .as_deref()
-                    .filter(|_| cached_img.is_none())
-                    .and_then(|p| self.decode_cache.get_full_error(p));
-                decode_pending_active =
-                    display_path.is_some() && cached_img.is_none() && decode_error.is_none();
-                if decode_pending_active && let Some(path) = display_path.as_deref() {
+                let decode_error = if !mtp_ready {
+                    self.mtp_previews.full_errors.get(&active.key).cloned()
+                } else {
+                    display_path
+                        .as_deref()
+                        .filter(|_| cached_img.is_none())
+                        .and_then(|p| self.decode_cache.get_full_error(p))
+                };
+                decode_pending_active = (!mtp_ready && decode_error.is_none())
+                    || (display_path.is_some() && cached_img.is_none() && decode_error.is_none());
+                if mtp_ready && decode_pending_active && let Some(path) = display_path.as_deref() {
                     self.decode_cache
                         .ensure_full_requested(self.decode_generation, path);
                 }

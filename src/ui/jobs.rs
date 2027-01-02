@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use crate::config::{ExportPreset, LibraryRoot};
 use crate::fs_atomic::is_fatal_storage_error;
 use crate::ingest::execute::{IngestProgress, IngestSummary, execute_ingest_with_history};
+use crate::ingest::mtp::{MtpHost, MtpIngestSource, is_mtp_source_path};
 use crate::ingest::plan::{IngestPlan, IngestReservations};
 use crate::ingest::{IngestError, MountedIngestSource};
 use crate::shoot::execute::{ExecuteProgress, execute_shoot};
@@ -269,7 +270,23 @@ pub trait JobExecutor: Send + Sync + 'static {
 
 /// Production [`JobExecutor`] invoking `execute_ingest_with_history`, `execute_shoot`,
 /// `cache_shoot_previews_with_progress`, and `cache_library_drive`.
-pub struct RealJobExecutor;
+pub struct RealJobExecutor {
+    mtp_host: Arc<MtpHost>,
+}
+
+impl Default for RealJobExecutor {
+    fn default() -> Self {
+        Self {
+            mtp_host: Arc::new(MtpHost::default()),
+        }
+    }
+}
+
+impl RealJobExecutor {
+    pub fn new(mtp_host: Arc<MtpHost>) -> Self {
+        Self { mtp_host }
+    }
+}
 
 impl JobExecutor for RealJobExecutor {
     fn run(
@@ -281,23 +298,44 @@ impl JobExecutor for RealJobExecutor {
         match spec {
             JobSpec::Ingest {
                 source_path,
+                source_label,
                 plan,
                 history_path,
                 item_keys,
-                ..
             } => {
                 let target_root_path = plan.target_root_path.clone();
                 let source_for_worker = source_path.clone();
+                let label_for_worker = source_label;
+                let mtp_host_for_worker = Arc::clone(&self.mtp_host);
                 let plan_for_worker = plan.clone();
+                let is_mtp = is_mtp_source_path(&source_path);
+                if is_mtp {
+                    self.mtp_host.set_copy_active(true);
+                }
                 let (tx, rx) = crossbeam_channel::unbounded::<IngestProgress>();
                 let worker = std::thread::spawn(move || {
-                    let source = MountedIngestSource::new(source_for_worker);
-                    execute_ingest_with_history(
-                        &source,
-                        &plan_for_worker,
-                        Some(tx),
-                        Some(&history_path),
-                    )
+                    if is_mtp {
+                        let source = MtpIngestSource::new(
+                            mtp_host_for_worker,
+                            source_for_worker,
+                            label_for_worker,
+                            None,
+                        );
+                        execute_ingest_with_history(
+                            &source,
+                            &plan_for_worker,
+                            Some(tx),
+                            Some(&history_path),
+                        )
+                    } else {
+                        let source = MountedIngestSource::new(source_for_worker);
+                        execute_ingest_with_history(
+                            &source,
+                            &plan_for_worker,
+                            Some(tx),
+                            Some(&history_path),
+                        )
+                    }
                 });
                 while let Ok(p) = rx.recv() {
                     on_progress(JobProgress {
@@ -306,7 +344,11 @@ impl JobExecutor for RealJobExecutor {
                         total: p.total,
                     });
                 }
-                match worker.join() {
+                let join_res = worker.join();
+                if is_mtp {
+                    self.mtp_host.set_copy_active(false);
+                }
+                match join_res {
                     Ok(Ok(summary)) => JobOutcome::Ingest {
                         source_path,
                         target_root_path,
@@ -315,8 +357,8 @@ impl JobExecutor for RealJobExecutor {
                         fatal_scope: None,
                     },
                     Ok(Err(err)) => {
-                        let fatal_source =
-                            matches!(&err, IngestError::SourceNotFound(_)) || !source_path.is_dir();
+                        let fatal_source = matches!(&err, IngestError::SourceNotFound(_))
+                            || (!is_mtp && !source_path.is_dir());
                         let fatal_target = matches!(
                             &err,
                             IngestError::Io(io_err) if is_fatal_storage_error(&target_root_path, io_err)
@@ -600,7 +642,11 @@ pub struct BackgroundJobs {
 
 impl BackgroundJobs {
     pub fn new(egui_ctx: Option<egui::Context>) -> Self {
-        Self::with_executor(egui_ctx, Arc::new(RealJobExecutor))
+        Self::with_executor(egui_ctx, Arc::new(RealJobExecutor::default()))
+    }
+
+    pub fn with_mtp_host(egui_ctx: Option<egui::Context>, mtp_host: Arc<MtpHost>) -> Self {
+        Self::with_executor(egui_ctx, Arc::new(RealJobExecutor::new(mtp_host)))
     }
 
     pub fn with_executor(egui_ctx: Option<egui::Context>, executor: Arc<dyn JobExecutor>) -> Self {

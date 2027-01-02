@@ -71,12 +71,13 @@ impl GridState {
 }
 
 /// Output from rendering the responsive thumbnail grid.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GridRenderOutput {
     pub cols: usize,
     pub clicked_photo_idx: Option<usize>,
     pub open_single: bool,
     pub pending_thumbnails: usize,
+    pub missing_mtp_indices: Vec<usize>,
 }
 
 /// Computes responsive column count for `available_width`.
@@ -140,10 +141,13 @@ pub fn show_grid_view(
         active_photo_idx,
         scroll_to_active,
         None,
+        None,
+        None,
     )
 }
 
-/// Renders the responsive thumbnail grid with optional batch-selection highlighting (used by **Ingest**).
+/// Renders the responsive thumbnail grid with optional batch-selection highlighting and MTP
+/// thumbnail overrides/deferrals (used by **Ingest**).
 #[allow(clippy::too_many_arguments)]
 pub fn show_grid_view_with_selection(
     ui: &mut egui::Ui,
@@ -154,6 +158,8 @@ pub fn show_grid_view_with_selection(
     active_photo_idx: Option<usize>,
     scroll_to_active: bool,
     selected_keys: Option<&HashSet<String>>,
+    thumb_overrides: Option<&HashMap<String, PathBuf>>,
+    defer_unready_keys: Option<&HashSet<String>>,
 ) -> GridRenderOutput {
     let available = ui.available_rect_before_wrap();
     ui.painter().rect_filled(available, 0.0, CANVAS_BG);
@@ -261,7 +267,28 @@ pub fn show_grid_view_with_selection(
                                 vec2(cell_w - 8.0, thumb_h - 6.0),
                             );
 
-                            if let Some(path) = photo.display_path() {
+                            let resolved_path = thumb_overrides
+                                .and_then(|map| map.get(&photo.key).map(|p| p.as_path()))
+                                .or_else(|| photo.display_path());
+                            let deferred = thumb_overrides
+                                .is_some_and(|map| !map.contains_key(&photo.key))
+                                && defer_unready_keys.is_some_and(|set| !set.contains(&photo.key));
+                            if deferred {
+                                out.missing_mtp_indices.push(photo_idx);
+                                out.pending_thumbnails += 1;
+                                ui.painter().rect_filled(
+                                    thumb_box,
+                                    CornerRadius::same(4),
+                                    Color32::from_rgb(30, 34, 42),
+                                );
+                                ui.painter().text(
+                                    thumb_box.center(),
+                                    Align2::CENTER_CENTER,
+                                    "…",
+                                    egui::FontId::proportional(14.0),
+                                    Color32::from_gray(120),
+                                );
+                            } else if let Some(path) = resolved_path {
                                 let tex_key = GridThumbKey::new(path.to_path_buf(), &photo.edit);
                                 let mut thumb_failed = false;
                                 if !state.textures.contains_key(&tex_key) {
